@@ -1,0 +1,229 @@
+import { Hono } from 'hono';
+import { z } from 'zod';
+import { SAMPLE_SCRIPTS } from '../../shared/sample-scripts.ts';
+import {
+  ensureSchema,
+  feedbackRowToRecord,
+  type Bindings,
+  type DbScriptFeedbackRow,
+  type DbScriptRow,
+} from '../db.ts';
+import {
+  checkAdminAuth,
+  checkRateLimit,
+  getClientIp,
+  sha256Hex,
+  verifyTurnstileToken,
+} from '../security.ts';
+
+const createFeedbackSchema = z.object({
+  authorName: z.string().trim().max(40).optional().default('匿名用户'),
+  aeVersion: z.string().trim().max(30).optional().default(''),
+  osPlatform: z.string().trim().max(24).optional().default(''),
+  verdict: z.enum(['works', 'issue', 'comment']).optional().default('works'),
+  content: z.string().trim().min(2, '反馈内容至少 2 个字').max(600, '反馈内容不能超过 600 字'),
+  turnstileToken: z.string().max(2048).optional(),
+});
+
+const manageFeedbackSchema = z.object({
+  isPinned: z.boolean().optional(),
+  authorReply: z.string().trim().max(500).nullable().optional(),
+});
+
+async function canModerateFeedback(
+  req: Request,
+  env: Bindings,
+  scriptRow: DbScriptRow | null,
+): Promise<boolean> {
+  const manageToken = req.headers.get('x-manage-token')?.trim();
+  if (manageToken && scriptRow?.manage_token_hash) {
+    if ((await sha256Hex(manageToken)) === scriptRow.manage_token_hash) {
+      return true;
+    }
+  }
+  const admin = checkAdminAuth(req, env);
+  return admin.ok;
+}
+
+export const feedbackRoutes = new Hono<{ Bindings: Bindings }>();
+
+feedbackRoutes.get('/:id/feedback', async (c) => {
+  const id = c.req.param('id');
+  await ensureSchema(c.env.DB);
+
+  const { results } = await c.env.DB.prepare(
+    `SELECT * FROM script_feedback
+     WHERE script_id = ?
+     ORDER BY is_pinned DESC, created_at DESC
+     LIMIT 80`,
+  )
+    .bind(id)
+    .all<DbScriptFeedbackRow>();
+
+  const items = (results ?? []).map(feedbackRowToRecord);
+  let worksCount = 0;
+  let issueCount = 0;
+  for (const it of items) {
+    if (it.verdict === 'works') worksCount++;
+    else if (it.verdict === 'issue') issueCount++;
+  }
+
+  return c.json({
+    feedback: items,
+    summary: {
+      total: items.length,
+      worksCount,
+      issueCount,
+    },
+  });
+});
+
+feedbackRoutes.post('/:id/feedback', async (c) => {
+  const id = c.req.param('id');
+  await ensureSchema(c.env.DB);
+
+  const isSample = SAMPLE_SCRIPTS.some((s) => s.id === id);
+  if (!isSample) {
+    const row = await c.env.DB.prepare('SELECT id, status FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ id: string; status: string }>();
+    if (!row || row.status === 'rejected') {
+      return c.json({ error: '脚本不存在或已被下架' }, 404);
+    }
+  }
+
+  const ip = getClientIp(c.req.raw);
+  const rl = await checkRateLimit(c.env.DB, ip, 'feedback', 6, 600);
+  if (!rl.allowed) {
+    return c.json(
+      { error: `提交反馈过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
+      429,
+      { 'Retry-After': String(rl.retryAfterSec) },
+    );
+  }
+
+  const rawBody = await c.req.json().catch(() => null);
+  const parsed = createFeedbackSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message || '反馈参数不合法' }, 400);
+  }
+
+  const tsCheck = await verifyTurnstileToken(c.env.TURNSTILE_SECRET_KEY, parsed.data.turnstileToken, ip);
+  if (!tsCheck.ok) {
+    return c.json({ error: tsCheck.error || '人机验证失败' }, 400);
+  }
+
+  const feedbackId = crypto.randomUUID();
+  const ipHash = await sha256Hex(`fb:${ip}`);
+  const now = new Date().toISOString();
+  const authorName = parsed.data.authorName || '匿名用户';
+
+  await c.env.DB.prepare(
+    `INSERT INTO script_feedback (
+      id, script_id, author_name, ae_version, os_platform, verdict, content,
+      is_pinned, author_reply, author_replied_at, ip_hash, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)`,
+  )
+    .bind(
+      feedbackId,
+      id,
+      authorName,
+      parsed.data.aeVersion,
+      parsed.data.osPlatform,
+      parsed.data.verdict,
+      parsed.data.content,
+      ipHash,
+      now,
+    )
+    .run();
+
+  return c.json(
+    {
+      item: {
+        id: feedbackId,
+        scriptId: id,
+        authorName,
+        aeVersion: parsed.data.aeVersion,
+        osPlatform: parsed.data.osPlatform,
+        verdict: parsed.data.verdict,
+        content: parsed.data.content,
+        isPinned: false,
+        authorReply: null,
+        authorRepliedAt: null,
+        createdAt: now,
+      },
+    },
+    201,
+  );
+});
+
+feedbackRoutes.patch('/:id/feedback/:feedbackId', async (c) => {
+  const id = c.req.param('id');
+  const feedbackId = c.req.param('feedbackId');
+  await ensureSchema(c.env.DB);
+
+  const scriptRow = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
+    .bind(id)
+    .first<DbScriptRow>();
+  if (!(await canModerateFeedback(c.req.raw, c.env, scriptRow))) {
+    return c.json({ error: '需要作者管理口令或管理员权限' }, 403);
+  }
+
+  const existing = await c.env.DB.prepare(
+    'SELECT * FROM script_feedback WHERE id = ? AND script_id = ?',
+  )
+    .bind(feedbackId, id)
+    .first<DbScriptFeedbackRow>();
+  if (!existing) return c.json({ error: '反馈记录不存在' }, 404);
+
+  const rawBody = await c.req.json().catch(() => null);
+  const parsed = manageFeedbackSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message || '参数不合法' }, 400);
+  }
+
+  const nextPinned = parsed.data.isPinned !== undefined ? (parsed.data.isPinned ? 1 : 0) : existing.is_pinned;
+  const hasReplyUpdate = parsed.data.authorReply !== undefined;
+  const nextReply = hasReplyUpdate ? parsed.data.authorReply || null : existing.author_reply;
+  const nextRepliedAt = hasReplyUpdate
+    ? nextReply
+      ? new Date().toISOString()
+      : null
+    : existing.author_replied_at;
+
+  await c.env.DB.prepare(
+    `UPDATE script_feedback
+     SET is_pinned = ?, author_reply = ?, author_replied_at = ?
+     WHERE id = ? AND script_id = ?`,
+  )
+    .bind(nextPinned, nextReply, nextRepliedAt, feedbackId, id)
+    .run();
+
+  return c.json({
+    item: feedbackRowToRecord({
+      ...existing,
+      is_pinned: nextPinned,
+      author_reply: nextReply,
+      author_replied_at: nextRepliedAt,
+    }),
+  });
+});
+
+feedbackRoutes.delete('/:id/feedback/:feedbackId', async (c) => {
+  const id = c.req.param('id');
+  const feedbackId = c.req.param('feedbackId');
+  await ensureSchema(c.env.DB);
+
+  const scriptRow = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
+    .bind(id)
+    .first<DbScriptRow>();
+  if (!(await canModerateFeedback(c.req.raw, c.env, scriptRow))) {
+    return c.json({ error: '需要作者管理口令或管理员权限' }, 403);
+  }
+
+  await c.env.DB.prepare('DELETE FROM script_feedback WHERE id = ? AND script_id = ?')
+    .bind(feedbackId, id)
+    .run();
+
+  return c.json({ ok: true, deletedId: feedbackId });
+});

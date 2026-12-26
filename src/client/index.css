@@ -1,0 +1,8 @@
+@import "tailwindcss";
+
+@layer base {
+  * {
+    scrollbar-width: thin;
+    scrollbar-color: #343440 #16161a;
+  }
+}

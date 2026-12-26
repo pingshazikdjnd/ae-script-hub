@@ -1,0 +1,242 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type { CompIR } from '../../shared/types.ts';
+import { formatTimecode } from '../renderer/comp-renderer.ts';
+
+const RECORD_MAX_SEC = 5;
+
+function triggerBlobDownload(blob: Blob, filename: string): void {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+interface UseCanvasMediaOptions {
+  comp: CompIR | null;
+  canvasRef: React.RefObject<HTMLCanvasElement | null>;
+  audioRef: React.RefObject<HTMLAudioElement | null>;
+  audioObjectUrl?: string | null;
+  isPlaying: boolean;
+  muted: boolean;
+  currentTime: number;
+  onRestartForRecord: () => void;
+}
+
+export function useCanvasMedia({
+  comp,
+  canvasRef,
+  audioRef,
+  audioObjectUrl,
+  isPlaying,
+  muted,
+  currentTime,
+  onRestartForRecord,
+}: UseCanvasMediaOptions) {
+  const [liveFftActive, setLiveFftActive] = useState(false);
+  const [recordingSecLeft, setRecordingSecLeft] = useState<number | null>(null);
+  const [exportNote, setExportNote] = useState<string | null>(null);
+
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const analyserRef = useRef<AnalyserNode | null>(null);
+  const audioSourceConnectedRef = useRef<HTMLAudioElement | null>(null);
+  const audioDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
+  const freqBinsRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
+
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const ensureWebAudioGraph = useCallback(() => {
+    const el = audioRef.current;
+    if (!el || !audioObjectUrl) return;
+    if (audioSourceConnectedRef.current === el) {
+      if (audioCtxRef.current?.state === 'suspended') {
+        void audioCtxRef.current.resume().catch(() => {});
+      }
+      return;
+    }
+    try {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = audioCtxRef.current ?? new AudioCtx();
+      audioCtxRef.current = ctx;
+
+      const source = ctx.createMediaElementSource(el);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 512;
+      analyser.smoothingTimeConstant = 0.78;
+
+      const streamDest = ctx.createMediaStreamDestination();
+      source.connect(analyser);
+      analyser.connect(ctx.destination);
+      analyser.connect(streamDest);
+
+      analyserRef.current = analyser;
+      audioDestRef.current = streamDest;
+      freqBinsRef.current = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+      audioSourceConnectedRef.current = el;
+    } catch {
+      // Ignore if browser restricts Web Audio in current context
+    }
+  }, [audioObjectUrl, audioRef]);
+
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+        recorderRef.current.stop();
+      }
+      if (audioCtxRef.current) {
+        void audioCtxRef.current.close().catch(() => {});
+        audioCtxRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el || !audioObjectUrl) {
+      setLiveFftActive(false);
+      return;
+    }
+    el.muted = muted;
+    if (isPlaying) {
+      ensureWebAudioGraph();
+      if (Math.abs(el.currentTime - currentTime) > 0.35) {
+        el.currentTime = currentTime;
+      }
+      el.play()
+        .then(() => setLiveFftActive(true))
+        .catch(() => setLiveFftActive(false));
+    } else {
+      el.pause();
+      setLiveFftActive(false);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isPlaying, muted, audioObjectUrl, ensureWebAudioGraph]);
+
+  const readLiveFreqBins = useCallback((): { bins: Uint8Array | null; sampleRate: number } => {
+    const audioEl = audioRef.current;
+    const sampleRate = audioCtxRef.current?.sampleRate || 44100;
+    if (audioObjectUrl && audioEl && !audioEl.paused && analyserRef.current && freqBinsRef.current) {
+      analyserRef.current.getByteFrequencyData(freqBinsRef.current);
+      let energySum = 0;
+      for (let i = 0; i < freqBinsRef.current.length; i += 4) energySum += freqBinsRef.current[i];
+      if (energySum > 0) {
+        return { bins: freqBinsRef.current, sampleRate };
+      }
+    }
+    return { bins: null, sampleRate };
+  }, [audioObjectUrl, audioRef]);
+
+  const exportPng = useCallback(() => {
+    const canvas = canvasRef.current;
+    if (!canvas || !comp) return;
+    canvas.toBlob((blob) => {
+      if (!blob) return;
+      const safe = comp.name.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_');
+      triggerBlobDownload(
+        blob,
+        `${safe}_${formatTimecode(currentTime, comp.frameRate).replace(/:/g, '-')}.png`,
+      );
+      setExportNote('已导出高清 PNG 帧');
+      setTimeout(() => setExportNote(null), 2200);
+    }, 'image/png');
+  }, [canvasRef, comp, currentTime]);
+
+  const stopRecording = useCallback(() => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
+      recorderRef.current.stop();
+    }
+    setRecordingSecLeft(null);
+  }, []);
+
+  const toggleRecordWebm = useCallback(() => {
+    if (recordingSecLeft !== null) {
+      stopRecording();
+      return;
+    }
+    const canvas = canvasRef.current;
+    if (!canvas || !comp || typeof MediaRecorder === 'undefined' || !canvas.captureStream) {
+      setExportNote('当前浏览器不支持 Canvas MediaRecorder 录屏');
+      setTimeout(() => setExportNote(null), 3000);
+      return;
+    }
+
+    try {
+      const videoStream = canvas.captureStream(30);
+      const tracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
+      if (audioObjectUrl && !muted && audioDestRef.current) {
+        ensureWebAudioGraph();
+        tracks.push(...audioDestRef.current.stream.getAudioTracks());
+      }
+      const combined = new MediaStream(tracks);
+
+      const candidates = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
+      const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
+      const recorder = new MediaRecorder(combined, mimeType ? { mimeType } : undefined);
+      const chunks: BlobPart[] = [];
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) chunks.push(ev.data);
+      };
+      recorder.onstop = () => {
+        const blob = new Blob(chunks, { type: mimeType || 'video/webm' });
+        if (blob.size > 0) {
+          const safe = comp.name.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_');
+          triggerBlobDownload(blob, `${safe}_preview.webm`);
+          setExportNote('已导出 WebM 预览视频');
+          setTimeout(() => setExportNote(null), 2500);
+        }
+        recorderRef.current = null;
+      };
+
+      onRestartForRecord();
+      recorder.start(200);
+      recorderRef.current = recorder;
+
+      const startedAt = Date.now();
+      setRecordingSecLeft(RECORD_MAX_SEC);
+      recordTimerRef.current = setInterval(() => {
+        const elapsed = (Date.now() - startedAt) / 1000;
+        const left = Math.max(0, RECORD_MAX_SEC - elapsed);
+        if (left <= 0.05) {
+          stopRecording();
+        } else {
+          setRecordingSecLeft(Number(left.toFixed(1)));
+        }
+      }, 150);
+    } catch {
+      setExportNote('启动录屏失败，请重试');
+      setTimeout(() => setExportNote(null), 2500);
+    }
+  }, [
+    recordingSecLeft,
+    stopRecording,
+    canvasRef,
+    comp,
+    audioObjectUrl,
+    muted,
+    ensureWebAudioGraph,
+    onRestartForRecord,
+  ]);
+
+  return {
+    liveFftActive,
+    recordingSecLeft,
+    exportNote,
+    ensureWebAudioGraph,
+    readLiveFreqBins,
+    exportPng,
+    toggleRecordWebm,
+  };
+}
