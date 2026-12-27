@@ -1,8 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SAMPLE_SCRIPTS } from '../src/shared/sample-scripts.ts';
 import type { CompIR, LayerIR, SandboxSnapshot, VirtualAssetsInput } from '../src/shared/types.ts';
+import { ScriptUIRenderer } from '../src/client/components/ScriptUIRenderer.tsx';
 import { bootAeSandboxEngine } from '../src/client/sandbox/ae-engine.ts';
 import {
   AeSandboxClient,
@@ -943,6 +946,71 @@ describe('client security, concurrency & renderer regression suite', () => {
 
     expect(() =>
       renderCompFrame(mockCtx, comp, 0, exprCtx, detectSpectrumLayers(comp), () => {}),
+    ).not.toThrow();
+  });
+
+  it('sanitizes array/malformed uiRoot and non-array node.items so ScriptUIRenderer never throws', () => {
+    const wl = collectVirtualAssetWhitelist();
+
+    // 1. Array root is clamped to null
+    const arrayRootSnap = sanitizeSnapshotAssets(
+      { uiRoot: [] } as unknown as SandboxSnapshot,
+      wl,
+    );
+    expect(arrayRootSnap.uiRoot).toBeNull();
+    expect(() =>
+      renderToStaticMarkup(
+        React.createElement(ScriptUIRenderer, { root: arrayRootSnap.uiRoot, onEvent: () => {} }),
+      ),
+    ).not.toThrow();
+
+    // 2. Non-array items & malformed child/text fields are normalized cleanly
+    const malformedUiSnap = sanitizeSnapshotAssets(
+      {
+        uiRoot: {
+          id: '1',
+          type: 'dropdownlist',
+          visible: true,
+          items: 123,
+          children: [null, []],
+        },
+        comps: [],
+        logs: [],
+      } as unknown as SandboxSnapshot,
+      wl,
+    );
+    expect(malformedUiSnap.uiRoot).not.toBeNull();
+    expect(malformedUiSnap.uiRoot?.items).toBeUndefined();
+    expect(malformedUiSnap.uiRoot?.enabled).toBe(true);
+    expect(malformedUiSnap.uiRoot?.children).toEqual([]);
+
+    const dropdownHtml = renderToStaticMarkup(
+      React.createElement(ScriptUIRenderer, { root: malformedUiSnap.uiRoot, onEvent: () => {} }),
+    );
+    expect(dropdownHtml).toContain('<select');
+
+    // 3. Listbox with object text / invalid items & mixed child array renders cleanly
+    const listboxSnap = sanitizeSnapshotAssets(
+      {
+        uiRoot: {
+          id: 'box-1',
+          type: 'panel',
+          visible: true,
+          text: { evil: true },
+          children: [
+            { id: 'lb', type: 'listbox', visible: true, items: { bad: 1 } },
+            { id: 'st', type: 'statictext', visible: true, text: 456 },
+          ],
+        },
+      } as unknown as SandboxSnapshot,
+      wl,
+    );
+    expect(listboxSnap.uiRoot?.children[0]?.items).toBeUndefined();
+    expect(listboxSnap.uiRoot?.children[1]?.text).toBe('456');
+    expect(() =>
+      renderToStaticMarkup(
+        React.createElement(ScriptUIRenderer, { root: listboxSnap.uiRoot, onEvent: () => {} }),
+      ),
     ).not.toThrow();
   });
 });

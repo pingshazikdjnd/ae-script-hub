@@ -237,10 +237,13 @@ export const App: React.FC = () => {
       const localSample = SAMPLE_SCRIPTS.find((s) => s.id === id);
       if (localSample) {
         replaceBundled({});
+        activeScriptIdRef.current = localSample.id;
+        editorSourceRef.current = localSample.source;
         setActiveScript(localSample);
         setEditorSource(localSample.source);
         setActiveCodeFile(localSample.filename);
         setIsDirty(false);
+        studioInitializedRef.current = true;
         void executeSource(
           localSample.source,
           mergeVirtualAssets({}, userVirtualAssetsRef.current, emptyCleared),
@@ -258,10 +261,13 @@ export const App: React.FC = () => {
           return;
         }
         replaceBundled({});
+        activeScriptIdRef.current = data.script.id;
+        editorSourceRef.current = data.script.source;
         setActiveScript(data.script);
         setEditorSource(data.script.source);
         setActiveCodeFile(data.script.filename);
         setIsDirty(false);
+        studioInitializedRef.current = true;
 
         const bundled = await loadBundledPreviewAssets(data.script, controller.signal);
         if (seq !== loadSeqRef.current || controller.signal.aborted || !mountedRef.current) {
@@ -285,12 +291,10 @@ export const App: React.FC = () => {
     const pendingAdminTarget = pendingAdminScriptIdRef.current;
     if (pendingAdminTarget) {
       pendingAdminScriptIdRef.current = null;
-      studioInitializedRef.current = true;
       void loadScriptById(pendingAdminTarget, false);
     } else if (studioInitializedRef.current) {
       void executeSource(editorSourceRef.current, effectiveVirtualAssetsRef.current);
     } else {
-      studioInitializedRef.current = true;
       const deepId = parseScriptIdFromPath(window.location.pathname);
       if (deepId) {
         void loadScriptById(deepId, false);

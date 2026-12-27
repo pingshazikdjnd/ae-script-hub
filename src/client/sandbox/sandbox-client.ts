@@ -4,6 +4,7 @@ import type {
   LayerIR,
   LayerTransformIR,
   SandboxSnapshot,
+  ScriptUIControlType,
   ScriptUINode,
   UIEventPayload,
   VirtualAssetsInput,
@@ -178,11 +179,11 @@ function isValidLayerTransform(transform: unknown): transform is LayerTransformI
 }
 
 function sanitizeUiTree(root: ScriptUINode | null | undefined): ScriptUINode | null {
-  if (!root || typeof root !== 'object') return null;
+  if (!isRecordObject(root)) return null;
   let nodeCount = 0;
 
-  const cloneBounded = (node: ScriptUINode, level: number): ScriptUINode | null => {
-    if (!node || typeof node !== 'object') return null;
+  const cloneBounded = (node: unknown, level: number): ScriptUINode | null => {
+    if (!isRecordObject(node)) return null;
     if (level > MAX_UI_TREE_DEPTH || nodeCount >= MAX_UI_TREE_NODES) return null;
     nodeCount++;
     const nextChildren: ScriptUINode[] = [];
@@ -193,8 +194,37 @@ function sanitizeUiTree(root: ScriptUINode | null | undefined): ScriptUINode | n
         if (cloned) nextChildren.push(cloned);
       }
     }
+    const safeId =
+      typeof node.id === 'string' && node.id ? node.id : `ui_${nodeCount}`;
+    const safeType: ScriptUIControlType =
+      typeof node.type === 'string' && node.type
+        ? (node.type as ScriptUIControlType)
+        : 'group';
+    const safeText =
+      node.text === undefined
+        ? undefined
+        : typeof node.text === 'string'
+          ? node.text
+          : String(node.text);
+    const safeTitle =
+      node.title === undefined
+        ? undefined
+        : typeof node.title === 'string'
+          ? node.title
+          : String(node.title);
+    const safeItems = Array.isArray(node.items)
+      ? node.items.slice(0, 200).map(String)
+      : undefined;
+
     return {
-      ...node,
+      ...(node as unknown as ScriptUINode),
+      id: safeId,
+      type: safeType,
+      text: safeText,
+      title: safeTitle,
+      items: safeItems,
+      visible: typeof node.visible === 'boolean' ? node.visible : true,
+      enabled: typeof node.enabled === 'boolean' ? node.enabled : true,
       children: nextChildren,
     };
   };

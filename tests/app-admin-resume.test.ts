@@ -185,7 +185,8 @@ vi.mock('../src/client/components/StudioHeader.tsx', () => ({
 import { App } from '../src/client/App.tsx';
 import { AdminDashboard } from '../src/client/components/AdminDashboard.tsx';
 import { CodeEditor } from '../src/client/components/CodeEditor.tsx';
-import { StudioTopBar } from '../src/client/components/StudioHeader.tsx';
+import { ScriptUIRenderer } from '../src/client/components/ScriptUIRenderer.tsx';
+import { ScriptActionHeader, StudioTopBar } from '../src/client/components/StudioHeader.tsx';
 
 function findVNode(root: unknown, predicate: (node: MockVNode) => boolean): MockVNode | null {
   if (!root || typeof root !== 'object') return null;
@@ -224,6 +225,34 @@ function renderApp(): unknown {
   return tree;
 }
 
+function mountStrictModeApp(): unknown {
+  hookState.stateIdx = 0;
+  hookState.refIdx = 0;
+  hookState.cbIdx = 0;
+  hookState.memoIdx = 0;
+  hookState.effectIdx = 0;
+  const tree = App({});
+  // StrictMode pass 1: run initial effects
+  for (const eff of hookState.effects) {
+    if (eff.pending) {
+      eff.pending = false;
+      const nextCleanup = eff.create();
+      eff.cleanup = typeof nextCleanup === 'function' ? nextCleanup : undefined;
+    }
+  }
+  // StrictMode simulated unmount: run all cleanups cleanly without clearing refs
+  for (const eff of hookState.effects) {
+    eff.cleanup?.();
+    eff.cleanup = undefined;
+  }
+  // StrictMode pass 2: re-run all effects against the same committed ref bags
+  for (const eff of hookState.effects) {
+    const nextCleanup = eff.create();
+    eff.cleanup = typeof nextCleanup === 'function' ? nextCleanup : undefined;
+  }
+  return tree;
+}
+
 function unmountApp(): void {
   for (const eff of hookState.effects) {
     eff.cleanup?.();
@@ -237,7 +266,7 @@ function unmountApp(): void {
 }
 
 async function flushMicrotasks(): Promise<void> {
-  for (let i = 0; i < 6; i++) {
+  for (let i = 0; i < 8; i++) {
     await Promise.resolve();
   }
 }
@@ -249,7 +278,76 @@ describe('App /admin round-trip sandbox & route recovery', () => {
     vi.unstubAllGlobals();
   });
 
-  it('replays unsaved editorSource in new sandbox when returning without openScriptId and loads openScriptId after new sandbox is ready', async () => {
+  it('re-fetches deep link /s/:id cleanly under React StrictMode double-mount', async () => {
+    const popListeners = new Set<() => void>();
+    const fakeWindow = {
+      location: { pathname: '/s/remote-123', origin: 'https://ae.example.com' },
+      history: { pushState: vi.fn() },
+      addEventListener: vi.fn((type: string, cb: () => void) => {
+        if (type === 'popstate') popListeners.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: () => void) => {
+        if (type === 'popstate') popListeners.delete(cb);
+      }),
+    };
+
+    const remoteScriptDetail = {
+      ...SAMPLE_SCRIPTS[0],
+      id: 'remote-123',
+      title: 'Remote Community Script',
+      filename: 'remote-123.jsx',
+      source: '// remote-123 loaded cleanly\nvar target = 123;',
+      isSample: false,
+      files: [],
+    };
+
+    const scriptFetchSignals: AbortSignal[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : String(input);
+      if (url === '/api/scripts/remote-123') {
+        const sig = init?.signal;
+        if (sig) scriptFetchSignals.push(sig);
+        if (scriptFetchSignals.length === 1) {
+          // Simulate pending first StrictMode request aborted on cleanup
+          return new Promise<Response>((_resolve, reject) => {
+            sig?.addEventListener('abort', () => reject(new DOMException('Aborted', 'AbortError')), {
+              once: true,
+            });
+          });
+        }
+        return new Response(JSON.stringify({ script: remoteScriptDetail }), { status: 200 });
+      }
+      if (url === '/api/scripts') {
+        return new Response(JSON.stringify({ scripts: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+
+    vi.stubGlobal('window', fakeWindow);
+    vi.stubGlobal('localStorage', { getItem: () => '{}', setItem: () => {} });
+    vi.stubGlobal('fetch', fetchMock);
+
+    mountStrictModeApp();
+    await flushMicrotasks();
+    const tree = renderApp();
+
+    // First StrictMode mount request was aborted; second mount re-issued request without aborting
+    expect(scriptFetchSignals).toHaveLength(2);
+    expect(scriptFetchSignals[0].aborted).toBe(true);
+    expect(scriptFetchSignals[1].aborted).toBe(false);
+
+    expect(sandboxInstances).toHaveLength(2);
+    expect(sandboxInstances[0].disposed).toBe(true);
+    expect(sandboxInstances[1].disposed).toBe(false);
+    expect(sandboxInstances[1].runs).toEqual([remoteScriptDetail.source]);
+
+    const actionHeader = findVNode(tree, (n) => n.type === ScriptActionHeader);
+    expect((actionHeader?.props.script as { id?: string })?.id).toBe('remote-123');
+    expect(findVNode(tree, (n) => n.type === CodeEditor)?.props.value).toBe(remoteScriptDetail.source);
+  });
+
+  it('replays unsaved editorSource & enables handleUiEvent on direct return, loads openScriptId, and handles popstate from /admin', async () => {
+    const popListeners = new Set<() => void>();
     const pushStateSpy = vi.fn((_data: unknown, _unused: string, url?: string | URL | null) => {
       if (typeof url === 'string') {
         fakeWindow.location.pathname = url;
@@ -258,8 +356,12 @@ describe('App /admin round-trip sandbox & route recovery', () => {
     const fakeWindow = {
       location: { pathname: `/s/${SAMPLE_SCRIPTS[0].id}`, origin: 'https://ae.example.com' },
       history: { pushState: pushStateSpy },
-      addEventListener: vi.fn(),
-      removeEventListener: vi.fn(),
+      addEventListener: vi.fn((type: string, cb: () => void) => {
+        if (type === 'popstate') popListeners.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: () => void) => {
+        if (type === 'popstate') popListeners.delete(cb);
+      }),
     };
 
     vi.stubGlobal('window', fakeWindow);
@@ -299,6 +401,7 @@ describe('App /admin round-trip sandbox & route recovery', () => {
     (adminView1!.props.onBackToStudio as (openScriptId?: string) => void)();
     tree = renderApp();
     await flushMicrotasks();
+    tree = renderApp();
 
     expect(sandboxInstances).toHaveLength(2);
     expect(sandboxInstances[1].disposed).toBe(false);
@@ -309,21 +412,29 @@ describe('App /admin round-trip sandbox & route recovery', () => {
         ?.props.children,
     ).toContain(' *');
 
+    // Interactive ScriptUI click must dispatch cleanly into rebuilt sandbox #2
+    const uiRenderer = findVNode(tree, (n) => n.type === ScriptUIRenderer);
+    expect(uiRenderer).not.toBeNull();
+    await (uiRenderer!.props.onEvent as (ev: { type: 'click'; nodeId: string }) => Promise<void>)({
+      type: 'click',
+      nodeId: 'btn-1',
+    });
+    expect(sandboxInstances[1].sendUiEvent).toHaveBeenCalledWith({ type: 'click', nodeId: 'btn-1' });
+
     // 5. Enter /admin again -> disposes sandbox #2
     (findVNode(tree, (n) => n.type === StudioTopBar)!.props.onOpenAdmin as () => void)();
     tree = renderApp();
     expect(sandboxInstances[1].disposed).toBe(true);
 
-    // 6. Click "预览" on sample[1] (`openScriptId`) -> does NOT run while sandbox is null, waits until sandbox #3 is ready
+    // 6. Browser popstate back from /admin to /s/<sample[1]> waits for sandbox #3 before running
     const targetSample = SAMPLE_SCRIPTS[1];
-    const adminView2 = findVNode(tree, (n) => n.type === AdminDashboard);
-    (adminView2!.props.onBackToStudio as (openScriptId?: string) => void)(targetSample.id);
+    fakeWindow.location.pathname = `/s/${targetSample.id}`;
+    for (const cb of popListeners) cb();
     expect(sandboxInstances).toHaveLength(2);
     expect(sandboxInstances[1].run).toHaveBeenCalledTimes(1);
 
     tree = renderApp();
     await flushMicrotasks();
-    // Flush one more render so editorSource state from loadScriptById reflects on props
     tree = renderApp();
 
     expect(sandboxInstances).toHaveLength(3);
@@ -334,5 +445,24 @@ describe('App /admin round-trip sandbox & route recovery', () => {
       findVNode(tree, (n) => n.type === 'button' && JSON.stringify(n.props.children).includes('脚本源码'))
         ?.props.children,
     ).not.toContain(' *');
+
+    // 7. Re-enter /admin and test Preview button (onBackToStudio(openScriptId)) too
+    (findVNode(tree, (n) => n.type === StudioTopBar)!.props.onOpenAdmin as () => void)();
+    tree = renderApp();
+    expect(sandboxInstances[2].disposed).toBe(true);
+
+    const previewTarget = SAMPLE_SCRIPTS[0];
+    const adminView2 = findVNode(tree, (n) => n.type === AdminDashboard);
+    (adminView2!.props.onBackToStudio as (openScriptId?: string) => void)(previewTarget.id);
+    expect(sandboxInstances).toHaveLength(3);
+    expect(sandboxInstances[2].run).toHaveBeenCalledTimes(1);
+
+    tree = renderApp();
+    await flushMicrotasks();
+    tree = renderApp();
+
+    expect(sandboxInstances).toHaveLength(4);
+    expect(sandboxInstances[3].runs).toEqual([previewTarget.source]);
+    expect(findVNode(tree, (n) => n.type === CodeEditor)?.props.value).toBe(previewTarget.source);
   });
 });

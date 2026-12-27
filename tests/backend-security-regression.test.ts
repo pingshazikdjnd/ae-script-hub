@@ -1579,4 +1579,80 @@ describe('backend security & data consistency regression suite', () => {
     ).toBe(versionsCountBefore);
     expect(Array.from(h.r2Store.keys()).sort()).toEqual(r2KeysBefore);
   });
+
+  it('clears description to empty string on PATCH { description: "" } while preserving title, status, and ai_audit_json', async () => {
+    const h = createTestHarness({
+      AI: {
+        run: async () => ({
+          response: JSON.stringify({
+            verdict: 'safe',
+            confidence: 0.99,
+            summary: 'Audited Safe Summary',
+            tags: ['CLEAN'],
+            reasons: ['clean'],
+          }),
+        }),
+      },
+    });
+    const pendingWaitUntil: Promise<unknown>[] = [];
+    const execCtx = {
+      waitUntil(p: Promise<unknown>) {
+        pendingWaitUntil.push(p);
+      },
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+
+    const upRes = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Keep Original Title',
+          description: 'Initial Non-Empty Description',
+          filename: 'clear_desc.jsx',
+          source: 'var a = 1;',
+        }),
+      }),
+      h.env,
+      execCtx,
+    );
+    expect(upRes.status).toBe(201);
+    const { script, manageToken } = (await upRes.json()) as {
+      script: { id: string };
+      manageToken: string;
+    };
+    await Promise.all(pendingWaitUntil);
+
+    const beforeRow = h.rawDb
+      .prepare('SELECT title, description, status, ai_audit_json FROM scripts WHERE id = ?')
+      .get(script.id) as { title: string; description: string; status: string; ai_audit_json: string };
+    expect(beforeRow.status).toBe('published');
+    expect(beforeRow.description).toBe('Initial Non-Empty Description');
+
+    const clearRes = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Manage-Token': manageToken },
+        body: JSON.stringify({ description: '' }),
+      }),
+      h.env,
+      execCtx,
+    );
+    expect(clearRes.status).toBe(200);
+    const clearBody = (await clearRes.json()) as {
+      script: { title: string; description: string; status: string; aiAudit: { summary: string } | null };
+    };
+    expect(clearBody.script.description).toBe('');
+    expect(clearBody.script.title).toBe('Keep Original Title');
+    expect(clearBody.script.status).toBe('published');
+    expect(clearBody.script.aiAudit?.summary).toBe('Audited Safe Summary');
+
+    const afterRow = h.rawDb
+      .prepare('SELECT title, description, status, ai_audit_json FROM scripts WHERE id = ?')
+      .get(script.id) as { title: string; description: string; status: string; ai_audit_json: string };
+    expect(afterRow.description).toBe('');
+    expect(afterRow.title).toBe('Keep Original Title');
+    expect(afterRow.status).toBe('published');
+    expect(afterRow.ai_audit_json).toBe(beforeRow.ai_audit_json);
+  });
 });
