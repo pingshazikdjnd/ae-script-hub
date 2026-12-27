@@ -14,7 +14,10 @@ const RISK_WEIGHT: Record<RiskLevel, number> = {
   critical: 85,
 };
 
-const BENIGN_LOCAL_TOOLS = /\b(node(\.exe)?|ffmpeg(\.exe)?|ffprobe(\.exe)?|python3?(\.exe)?)\b/i;
+const BENIGN_TOOL_START =
+  /^\s*["']?(node(?:\.exe)?|ffmpeg(?:\.exe)?|ffprobe(?:\.exe)?|python3?(?:\.exe)?)(?:["']?(?:\s|$))/i;
+const INLINE_EXEC_FLAGS = /(?:^|\s)(?:-e|-c|\/c|--eval)(?=["'\s=]|$)/i;
+const SHELL_CHAINING_OR_NL = /&&|\|\||[;|`<>]|\$\(|\r|\n/;
 const DANGEROUS_SHELL_INDICATORS =
   /\b(powershell|pwsh|encodedcommand|cmd\.exe|certutil|bitsadmin|curl\s+|wget\s+|invoke-webrequest|iwr\s+|bash\s+-c|sh\s+-c|rm\s+-rf|reg\s+add|schtasks|mshta|wscript|cscript)\b|https?:\/\//i;
 
@@ -39,6 +42,48 @@ function getLineSnippet(lines: string[], lineNumber: number): string {
   return raw.trim().slice(0, 140);
 }
 
+function extractStaticStringArg(node: unknown): string | null {
+  if (!node || typeof node !== 'object') return null;
+  const n = node as Record<string, unknown>;
+  if (n.type === 'Literal' && typeof n.value === 'string') {
+    return n.value;
+  }
+  if (n.type === 'TemplateLiteral') {
+    const exprs = Array.isArray(n.expressions) ? n.expressions : [];
+    const quasis = Array.isArray(n.quasis) ? n.quasis : [];
+    if (exprs.length === 0 && quasis.length === 1) {
+      const val = (quasis[0] as { value?: { cooked?: string; raw?: string } }).value;
+      return val?.cooked ?? val?.raw ?? '';
+    }
+    return null;
+  }
+  if (n.type === 'BinaryExpression' && n.operator === '+') {
+    const left = extractStaticStringArg(n.left);
+    const right = extractStaticStringArg(n.right);
+    if (left !== null && right !== null) {
+      return left + right;
+    }
+    return null;
+  }
+  return null;
+}
+
+function isBenignCommandString(cmd: string): boolean {
+  return (
+    BENIGN_TOOL_START.test(cmd) &&
+    !DANGEROUS_SHELL_INDICATORS.test(cmd) &&
+    !INLINE_EXEC_FLAGS.test(cmd) &&
+    !SHELL_CHAINING_OR_NL.test(cmd)
+  );
+}
+
+function isBenignCallSystemArgs(args: unknown): boolean {
+  if (!Array.isArray(args) || args.length !== 1) return false;
+  const cmd = extractStaticStringArg(args[0]);
+  if (cmd === null) return false;
+  return isBenignCommandString(cmd);
+}
+
 function memberPath(node: unknown): string {
   if (!node || typeof node !== 'object') return '';
   const n = node as Record<string, unknown>;
@@ -46,31 +91,37 @@ function memberPath(node: unknown): string {
   if (n.type === 'ThisExpression') return 'this';
   if (n.type === 'MemberExpression') {
     const obj = memberPath(n.object);
-    const prop = n.computed
-      ? n.property && (n.property as Record<string, unknown>).type === 'Literal'
-        ? String((n.property as Record<string, unknown>).value ?? '')
-        : '[expr]'
-      : memberPath(n.property);
+    let prop = '';
+    if (n.computed) {
+      const staticProp = extractStaticStringArg(n.property);
+      prop = staticProp !== null ? staticProp : '[expr]';
+    } else {
+      prop = memberPath(n.property);
+    }
     return obj ? `${obj}.${prop}` : prop;
   }
   return '';
 }
 
-function walkAst(node: unknown, visitor: (n: Record<string, unknown>) => void): void {
+function walkAst(
+  node: unknown,
+  visitor: (n: Record<string, unknown>, parent: Record<string, unknown> | null) => void,
+  parent: Record<string, unknown> | null = null,
+): void {
   if (!node || typeof node !== 'object') return;
   if (Array.isArray(node)) {
-    for (const item of node) walkAst(item, visitor);
+    for (const item of node) walkAst(item, visitor, parent);
     return;
   }
   const obj = node as Record<string, unknown>;
   if (typeof obj.type === 'string') {
-    visitor(obj);
+    visitor(obj, parent);
   }
   for (const key of Object.keys(obj)) {
     if (key === 'loc' || key === 'start' || key === 'end') continue;
     const val = obj[key];
     if (val && typeof val === 'object') {
-      walkAst(val, visitor);
+      walkAst(val, visitor, obj);
     }
   }
 }
@@ -125,6 +176,95 @@ function classifyBundle(
   }
 
   return { riskLevel: 'low', classification: 'safe' };
+}
+
+function hasDangerousShellOption(argNode: unknown): boolean {
+  if (!argNode || typeof argNode !== 'object') return false;
+  const obj = argNode as Record<string, unknown>;
+  if (obj.type === 'ObjectExpression' && Array.isArray(obj.properties)) {
+    for (const prop of obj.properties) {
+      if (!prop || typeof prop !== 'object') continue;
+      const p = prop as Record<string, unknown>;
+      const keyName =
+        p.key && typeof p.key === 'object'
+          ? String((p.key as Record<string, unknown>).name ?? (p.key as Record<string, unknown>).value ?? '')
+          : '';
+      if (keyName === 'shell') {
+        if (
+          p.value &&
+          (p.value as Record<string, unknown>).type === 'Literal' &&
+          (p.value as Record<string, unknown>).value === false
+        ) {
+          continue;
+        }
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isCompChildProcessBenign(compAst: unknown): boolean {
+  const allStrings = collectStringLiterals(compAst);
+  for (const s of allStrings) {
+    if (DANGEROUS_SHELL_INDICATORS.test(s) || INLINE_EXEC_FLAGS.test(s)) {
+      return false;
+    }
+  }
+
+  let hasVerifiedBenignCall = false;
+  let hasUnsafeConstruct = false;
+
+  walkAst(compAst, (node) => {
+    if (hasUnsafeConstruct) return;
+    if (node.type === 'CallExpression') {
+      const callee = memberPath(node.callee);
+      const args = Array.isArray(node.arguments) ? node.arguments : [];
+      if (callee === 'eval' || callee === 'Function') {
+        hasUnsafeConstruct = true;
+        return;
+      }
+      if (
+        node.callee &&
+        (node.callee as Record<string, unknown>).type === 'MemberExpression' &&
+        (node.callee as Record<string, unknown>).computed &&
+        extractStaticStringArg((node.callee as Record<string, unknown>).property) === null
+      ) {
+        hasUnsafeConstruct = true;
+        return;
+      }
+      if (/(^|\.)(exec|execSync)$/i.test(callee)) {
+        const cmd = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
+        if (cmd !== null && isBenignCommandString(cmd)) {
+          hasVerifiedBenignCall = true;
+        } else {
+          hasUnsafeConstruct = true;
+        }
+      } else if (/(^|\.)(execFile|execFileSync|spawn|spawnSync)$/i.test(callee)) {
+        const bin = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
+        const binName = bin ? (bin.trim().split(/[\\/]/).pop() ?? '') : '';
+        const binOk =
+          bin !== null && /^(node(\.exe)?|ffmpeg(\.exe)?|ffprobe(\.exe)?|python3?(\.exe)?)$/i.test(binName);
+        const optsNode =
+          args.length >= 3
+            ? args[2]
+            : args.length === 2 && (args[1] as Record<string, unknown>)?.type === 'ObjectExpression'
+              ? args[1]
+              : null;
+        if (binOk && !hasDangerousShellOption(optsNode)) {
+          hasVerifiedBenignCall = true;
+        } else {
+          hasUnsafeConstruct = true;
+        }
+      } else if (/(^|\.)fork$/i.test(callee)) {
+        hasUnsafeConstruct = true;
+      }
+    } else if (node.type === 'NewExpression' && memberPath(node.callee) === 'Function') {
+      hasUnsafeConstruct = true;
+    }
+  });
+
+  return hasVerifiedBenignCall && !hasUnsafeConstruct;
 }
 
 export interface CompanionJsInput {
@@ -196,18 +336,43 @@ export function scanScriptBundle(
       allowReturnOutsideFunction: true,
     });
 
-    walkAst(ast, (node) => {
+    const systemAliases = new Set<string>(['system']);
+    const callSystemAliases = new Set<string>();
+    walkAst(ast, (n) => {
+      if (n.type === 'VariableDeclarator' && n.id && (n.id as Record<string, unknown>).type === 'Identifier' && n.init) {
+        const name = String((n.id as Record<string, unknown>).name ?? '');
+        const target = memberPath(n.init);
+        if (systemAliases.has(target)) systemAliases.add(name);
+        if (target === 'system.callSystem' || callSystemAliases.has(target)) callSystemAliases.add(name);
+      } else if (
+        n.type === 'AssignmentExpression' &&
+        n.left &&
+        (n.left as Record<string, unknown>).type === 'Identifier' &&
+        n.right
+      ) {
+        const name = String((n.left as Record<string, unknown>).name ?? '');
+        const target = memberPath(n.right);
+        if (systemAliases.has(target)) systemAliases.add(name);
+        if (target === 'system.callSystem' || callSystemAliases.has(target)) callSystemAliases.add(name);
+      }
+    });
+
+    walkAst(ast, (node, parent) => {
       const loc = node.loc as { start?: { line?: number } } | undefined;
       const line = loc?.start?.line ?? 1;
 
       if (node.type === 'CallExpression') {
         const calleePath = memberPath(node.callee);
+        const calleeNode = node.callee as Record<string, unknown> | undefined;
+        const isComputedMemberCallee = Boolean(calleeNode?.type === 'MemberExpression' && calleeNode.computed);
+        const computedCalleeObj = isComputedMemberCallee ? memberPath(calleeNode?.object) : '';
+        const computedPropResolved = isComputedMemberCallee ? extractStaticStringArg(calleeNode?.property) : null;
 
-        if (/(^|\.)callSystem$/i.test(calleePath)) {
-          const contextWindow = entryLines.slice(Math.max(0, line - 4), line).join(' ');
-          const argText = collectStringLiterals(node.arguments).join(' ') + ' ' + contextWindow;
-          const isDangerous = DANGEROUS_SHELL_INDICATORS.test(argText);
-          const isBenignLocalTool = !isDangerous && BENIGN_LOCAL_TOOLS.test(argText);
+        if (/(^|\.)callSystem$/i.test(calleePath) || callSystemAliases.has(calleePath)) {
+          const isBenignLocalTool =
+            !callSystemAliases.has(calleePath) &&
+            /(^|\.)callSystem$/i.test(calleePath) &&
+            isBenignCallSystemArgs(node.arguments);
 
           if (isBenignLocalTool) {
             requirements.add('需本机安装 Node.js / FFmpeg 等命令行工具');
@@ -218,7 +383,7 @@ export function scanScriptBundle(
               'system_exec',
               'medium',
               '调用本地 CLI 工具 (system.callSystem)',
-              '检测到脚本调用本地 node/ffmpeg 等配套工具执行辅助处理（未命中高危 Shell/外连特征，属高权限本地工具）。',
+              '检测到脚本调用本地 node/ffmpeg 等配套工具执行辅助处理（实参为受限纯字面量且无内联执行参数）。',
               line,
             );
           } else {
@@ -229,10 +394,35 @@ export function scanScriptBundle(
               'system_exec',
               'critical',
               '高危系统命令执行 (system.callSystem)',
-              '直接执行系统 Shell / PowerShell 或未知命令，存在极高的木马下载、系统篡改或数据窃取风险。',
+              '存在动态参数、内联执行参数或高危系统 Shell 命令调用，存在木马下载、系统篡改或数据窃取风险。',
               line,
             );
           }
+        } else if (isComputedMemberCallee && computedPropResolved === null && systemAliases.has(computedCalleeObj)) {
+          hasDangerousShell = true;
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'system_exec',
+            'critical',
+            '计算属性绕过调用 (system[...])',
+            '检测到通过动态计算属性访问 system 对象方法，疑似刻意绕过静态安全审计。',
+            line,
+          );
+        } else if (
+          isComputedMemberCallee &&
+          computedPropResolved === null &&
+          ['$', 'app', 'window', 'global', 'this'].includes(computedCalleeObj)
+        ) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `动态计算属性调用 (${computedCalleeObj}[...])`,
+            '检测到通过动态属性名调用敏感全局对象方法，可能用于隐藏恶意调用。',
+            line,
+          );
         } else if (calleePath === 'eval') {
           pushFinding(
             entryFilename,
@@ -241,6 +431,26 @@ export function scanScriptBundle(
             'high',
             '动态代码执行 (eval)',
             '动态求值常被用于隐藏恶意载荷或绕过静态代码审查。',
+            line,
+          );
+        } else if (calleePath === '$.evalFile' || /(^|\.)evalFile$/i.test(calleePath)) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `外部脚本动态求值 (${calleePath})`,
+            '检测到 $.evalFile 调用，可动态加载并执行外部脚本文件。',
+            line,
+          );
+        } else if (calleePath === 'app.executeCommand' || /(^|\.)executeCommand$/i.test(calleePath)) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'ae_dom',
+            'high',
+            `执行 AE 菜单命令 (${calleePath})`,
+            '检测到 app.executeCommand 调用，需人工确认触发的命令 ID 是否安全。',
             line,
           );
         } else if (/(^|\.)execute$/i.test(calleePath)) {
@@ -298,6 +508,16 @@ export function scanScriptBundle(
             '脚本可主动连接外部服务器，存在上传本地隐私数据或拉取远程代码风险。',
             line,
           );
+        } else if (ctor === 'ExternalObject' || /(^|\.)ExternalObject$/i.test(ctor)) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'system_exec',
+            'high',
+            '加载原生动态链接库 (new ExternalObject)',
+            '尝试通过 ExtendScript ExternalObject 加载本地原生二进制库，存在高权限执行风险。',
+            line,
+          );
         } else if (ctor === 'File' || ctor === 'Folder') {
           requirements.add('需在 AE 首选项开启「允许脚本写入文件和访问网络」');
           pushFinding(
@@ -333,7 +553,21 @@ export function scanScriptBundle(
       }
 
       if (node.type === 'MemberExpression') {
-        if (memberPath(node).startsWith('app.project')) {
+        const mPath = memberPath(node);
+        const isDirectCallee = parent?.type === 'CallExpression' && parent.callee === node;
+        if (!isDirectCallee && /(^|\.)callSystem$/i.test(mPath)) {
+          hasDangerousShell = true;
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'system_exec',
+            'critical',
+            '疑似别名/间接引用 system.callSystem',
+            '检测到未直接调用的 system.callSystem 引用（可能被赋值给别名变量或数组间接调用），存在审计绕过风险。',
+            line,
+          );
+        }
+        if (mPath.startsWith('app.project')) {
           hasCompOps = true;
           permissions.add('ae_dom');
         }
@@ -358,26 +592,36 @@ export function scanScriptBundle(
     parserMode = 'regex-fallback';
     entryLines.forEach((rawLine, idx) => {
       const line = idx + 1;
-      if (/system\.callSystem\s*\(/i.test(rawLine)) {
-        const isDangerous = DANGEROUS_SHELL_INDICATORS.test(rawLine);
-        const isBenign = !isDangerous && BENIGN_LOCAL_TOOLS.test(rawLine);
+      if (/\bcallSystem\b/i.test(rawLine)) {
+        const litMatch = rawLine.match(/callSystem\s*\(\s*(['"])([^'"]*)\1\s*\)/i);
+        const isBenign = Boolean(litMatch && isBenignCommandString(litMatch[2]));
         if (isBenign) {
           requirements.add('需本机安装 Node.js / FFmpeg 等命令行工具');
           pushFinding(entryFilename, entryLines, 'system_exec', 'medium', '调用本地 CLI 工具 (system.callSystem)', '正则降级扫描命中本地工具调用。', line);
         } else {
           hasDangerousShell = true;
-          pushFinding(entryFilename, entryLines, 'system_exec', 'critical', '高危系统命令执行 (system.callSystem)', '正则降级扫描命中系统 Shell 调用。', line);
+          pushFinding(entryFilename, entryLines, 'system_exec', 'critical', '高危系统命令执行 (system.callSystem)', '正则降级扫描命中系统 Shell 调用或动态参数。', line);
         }
+      }
+      if (/system\s*\[/i.test(rawLine)) {
+        hasDangerousShell = true;
+        pushFinding(entryFilename, entryLines, 'system_exec', 'critical', '计算属性绕过调用 (system[...])', '正则降级扫描命中 system 计算属性访问。', line);
       }
       if (/new\s+Socket\s*\(/i.test(rawLine)) {
         pushFinding(entryFilename, entryLines, 'network', 'high', '创建网络套接字 (new Socket)', '脚本尝试建立外部网络连接。', line);
+      }
+      if (/new\s+ExternalObject\s*\(/i.test(rawLine)) {
+        pushFinding(entryFilename, entryLines, 'system_exec', 'high', '加载原生动态链接库 (new ExternalObject)', '尝试加载原生本地扩展库。', line);
       }
       if (/new\s+(File|Folder)\s*\(/i.test(rawLine)) {
         requirements.add('需在 AE 首选项开启「允许脚本写入文件和访问网络」');
         pushFinding(entryFilename, entryLines, 'filesystem', 'medium', '访问本地文件系统 (File/Folder)', '脚本读写本地磁盘。', line);
       }
-      if (/\beval\s*\(|new\s+Function\s*\(/i.test(rawLine)) {
-        pushFinding(entryFilename, entryLines, 'dynamic_eval', 'high', '动态代码执行 (eval / Function)', '存在动态执行字符串代码的风险。', line);
+      if (/\beval\s*\(|new\s+Function\s*\(|\$\.evalFile\s*\(/i.test(rawLine)) {
+        pushFinding(entryFilename, entryLines, 'dynamic_eval', 'high', '动态代码执行 (eval / Function / evalFile)', '存在动态执行外部或字符串代码的风险。', line);
+      }
+      if (/app\.executeCommand\s*\(/i.test(rawLine)) {
+        pushFinding(entryFilename, entryLines, 'ae_dom', 'high', '执行 AE 菜单命令 (app.executeCommand)', '存在触发内置菜单命令风险。', line);
       }
       if (/new\s+Window\s*\(|instanceof\s+Panel/.test(rawLine)) {
         hasScriptUI = true;
@@ -398,70 +642,118 @@ export function scanScriptBundle(
     totalBytes += new TextEncoder().encode(comp.source).byteLength;
     requirements.add(`需将配套脚本 ${comp.name} 置于同一目录`);
 
+    let compAst: acorn.Node | null = null;
     try {
-      const compAst = acorn.parse(comp.source, {
+      compAst = acorn.parse(comp.source, {
         ecmaVersion: 2022,
-        sourceType: 'script',
+        sourceType: 'module',
         locations: true,
-        allowReturnOutsideFunction: true,
       });
+    } catch {
+      try {
+        compAst = acorn.parse(comp.source, {
+          ecmaVersion: 2022,
+          sourceType: 'script',
+          locations: true,
+          allowReturnOutsideFunction: true,
+        });
+      } catch {
+        compAst = null;
+      }
+    }
+
+    if (compAst) {
+      const childProcessBenign = isCompChildProcessBenign(compAst);
+      const inspectModuleRef = (mod: string, line: number, via: string) => {
+        if (/^(node:)?(http|https|http2|net|tls|dgram|dns)$/i.test(mod)) {
+          pushFinding(
+            comp.name,
+            compLines,
+            'network',
+            'high',
+            `配套 JS 引入网络模块 ${via}("${mod}")`,
+            '配套脚本具备网络通信能力，存在外传本地数据或拉取远程载荷风险。',
+            line,
+          );
+        } else if (/^(node:)?child_process$/i.test(mod)) {
+          if (childProcessBenign) {
+            requirements.add('配套脚本需调用本机 FFmpeg / Node 子进程');
+            pushFinding(
+              comp.name,
+              compLines,
+              'system_exec',
+              'medium',
+              `配套 JS 引入子进程模块 ${via}("${mod}")`,
+              '配套脚本调用本地子进程（全文件 AST 校验通过：仅限受限本地工具且无高危 Shell 特征）。',
+              line,
+            );
+          } else {
+            hasDangerousShell = true;
+            pushFinding(
+              comp.name,
+              compLines,
+              'system_exec',
+              'critical',
+              `配套 JS 引入高危子进程模块 ${via}("${mod}")`,
+              '配套 Node 脚本可直接执行任意系统命令或存在未受控调用参数，请严格核查。',
+              line,
+            );
+          }
+        } else if (/^(node:)?fs(\/promises)?$/i.test(mod)) {
+          pushFinding(
+            comp.name,
+            compLines,
+            'filesystem',
+            'low',
+            `配套 JS 读写本地文件 ${via}("${mod}")`,
+            '配套脚本会读取输入素材或输出烘焙数据文件。',
+            line,
+          );
+        }
+      };
 
       walkAst(compAst, (node) => {
         const loc = node.loc as { start?: { line?: number } } | undefined;
         const line = loc?.start?.line ?? 1;
 
-        if (node.type === 'CallExpression') {
+        if (node.type === 'ImportDeclaration') {
+          const srcNode = node.source as Record<string, unknown> | undefined;
+          const mod = srcNode && srcNode.type === 'Literal' && typeof srcNode.value === 'string' ? srcNode.value : '';
+          if (mod) inspectModuleRef(mod, line, 'import');
+        } else if (node.type === 'ImportExpression') {
+          const mod = extractStaticStringArg(node.source);
+          if (mod) {
+            inspectModuleRef(mod, line, 'import()');
+          } else {
+            pushFinding(
+              comp.name,
+              compLines,
+              'dynamic_eval',
+              'high',
+              '配套 JS 动态导入模块 import(...)',
+              '检测到非常量动态 import()，可能用于绕过模块审查。',
+              line,
+            );
+          }
+        } else if (node.type === 'CallExpression') {
           const callee = memberPath(node.callee);
           if (callee === 'require') {
-            const mod = collectStringLiterals(node.arguments)[0] ?? '';
-            if (/^(node:)?(http|https|http2|net|tls|dgram|dns)$/i.test(mod)) {
+            const args = Array.isArray(node.arguments) ? node.arguments : [];
+            const mod = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
+            if (mod) {
+              inspectModuleRef(mod, line, 'require');
+            } else {
               pushFinding(
                 comp.name,
                 compLines,
-                'network',
+                'dynamic_eval',
                 'high',
-                `配套 JS 引入网络模块 require("${mod}")`,
-                '配套脚本具备网络通信能力，存在外传本地数据或拉取远程载荷风险。',
-                line,
-              );
-            } else if (/^(node:)?child_process$/i.test(mod)) {
-              const snippet = comp.source.slice(0, 4000);
-              const benignExec = !DANGEROUS_SHELL_INDICATORS.test(snippet) && BENIGN_LOCAL_TOOLS.test(snippet);
-              if (benignExec) {
-                requirements.add('配套脚本需调用本机 FFmpeg / Node 子进程');
-                pushFinding(
-                  comp.name,
-                  compLines,
-                  'system_exec',
-                  'medium',
-                  `配套 JS 引入子进程模块 require("${mod}")`,
-                  '配套脚本调用本地子进程（检测到 ffmpeg/node 等媒体处理特征）。',
-                  line,
-                );
-              } else {
-                hasDangerousShell = true;
-                pushFinding(
-                  comp.name,
-                  compLines,
-                  'system_exec',
-                  'critical',
-                  `配套 JS 引入高危子进程模块 require("${mod}")`,
-                  '配套 Node 脚本可直接执行任意系统命令，请严格核查调用参数。',
-                  line,
-                );
-              }
-            } else if (/^(node:)?fs(\/promises)?$/i.test(mod)) {
-              pushFinding(
-                comp.name,
-                compLines,
-                'filesystem',
-                'low',
-                `配套 JS 读写本地文件 require("${mod}")`,
-                '配套脚本会读取输入素材或输出烘焙数据文件。',
+                '配套 JS 动态加载 require(...)',
+                '检测到非常量动态 require()，可能用于隐藏危险依赖。',
                 line,
               );
             }
-          } else if (callee === 'fetch') {
+          } else if (callee === 'fetch' || /(^|\.)fetch$/i.test(callee)) {
             pushFinding(
               comp.name,
               compLines,
@@ -482,17 +774,51 @@ export function scanScriptBundle(
               line,
             );
           }
+        } else if (node.type === 'NewExpression' && memberPath(node.callee) === 'Function') {
+          pushFinding(
+            comp.name,
+            compLines,
+            'dynamic_eval',
+            'high',
+            '配套 JS 动态构造函数 new Function',
+            '存在隐藏恶意逻辑风险。',
+            line,
+          );
         }
       });
-    } catch {
-      // Regex fallback for ES modules or non-standard syntax in companion JS
+    } else {
+      // Regex fallback for non-standard syntax in companion JS
       compLines.forEach((rawLine, idx) => {
         const line = idx + 1;
-        if (/require\(['"](node:)?(http|https|net|tls)['"]\)|\bfetch\s*\(/i.test(rawLine)) {
+        if (
+          /(?:require|import)\s*\(\s*['"](node:)?(http|https|http2|net|tls|dgram|dns)['"]\s*\)|\bfrom\s*['"](node:)?(http|https|http2|net|tls|dgram|dns)['"]|\bfetch\s*\(/i.test(
+            rawLine,
+          )
+        ) {
           pushFinding(comp.name, compLines, 'network', 'high', '配套 JS 疑似网络请求', '检测到网络模块或 fetch 调用。', line);
         }
-        if (/require\(['"](node:)?child_process['"]\)/i.test(rawLine)) {
-          pushFinding(comp.name, compLines, 'system_exec', 'medium', '配套 JS 引入 child_process', '配套脚本调用本机子进程。', line);
+        if (
+          /(?:require|import)\s*\(\s*['"](node:)?child_process['"]\s*\)|\bfrom\s*['"](node:)?child_process['"]/i.test(
+            rawLine,
+          )
+        ) {
+          hasDangerousShell = true;
+          pushFinding(
+            comp.name,
+            compLines,
+            'system_exec',
+            'critical',
+            '配套 JS 引入高危子进程模块 child_process',
+            '正则降级模式检测到 child_process 引入，存在任意命令执行风险。',
+            line,
+          );
+        }
+        if (
+          /(?:require|import)\s*\(\s*['"](node:)?fs(\/promises)?['"]\s*\)|\bfrom\s*['"](node:)?fs(\/promises)?['"]/i.test(
+            rawLine,
+          )
+        ) {
+          pushFinding(comp.name, compLines, 'filesystem', 'low', '配套 JS 读写本地文件 fs', '检测到 fs 模块引入。', line);
         }
         if (/\beval\s*\(|new\s+Function\s*\(/i.test(rawLine)) {
           pushFinding(comp.name, compLines, 'dynamic_eval', 'high', '配套 JS 动态执行代码', '检测到 eval/Function 调用。', line);

@@ -1,5 +1,6 @@
 import { Hono } from 'hono';
-import { scanScriptBundle, type CompanionJsInput } from '../shared/static-scanner.ts';
+import { z } from 'zod';
+import { scanScriptBundle } from '../shared/static-scanner.ts';
 import { SAMPLE_SCRIPTS } from '../shared/sample-scripts.ts';
 import {
   ensureSchema,
@@ -15,6 +16,24 @@ import { feedbackRoutes } from './routes/feedback.ts';
 import { scriptsRoutes } from './routes/scripts.ts';
 import { versionsRoutes } from './routes/versions.ts';
 import { vfxRoutes } from './routes/vfx.ts';
+import { checkRateLimit, getClientIp } from './security.ts';
+
+const AUDIT_PREVIEW_MAX_BODY_BYTES = 2 * 1024 * 1024;
+
+const auditPreviewSchema = z.object({
+  source: z.string().max(1024 * 1024, '主脚本不能超过 1MB'),
+  filename: z.string().trim().min(1).max(120).optional().default('script.jsx'),
+  companions: z
+    .array(
+      z.object({
+        name: z.string().trim().min(1).max(120),
+        source: z.string().max(1024 * 1024),
+      }),
+    )
+    .max(10, '附属文件最多 10 个')
+    .optional()
+    .default([]),
+});
 
 const app = new Hono<{ Bindings: Bindings }>();
 
@@ -51,18 +70,42 @@ app.get('/api/config', (c) => {
 });
 
 app.post('/api/audit/preview', async (c) => {
-  const body = (await c.req.json().catch(() => ({}))) as {
-    source?: string;
-    filename?: string;
-    companions?: CompanionJsInput[];
-  };
-  if (typeof body.source !== 'string') {
-    return c.json({ error: '缺少 source 字段' }, 400);
+  const rawLen = c.req.header('content-length');
+  if (rawLen !== undefined) {
+    const len = Number(rawLen);
+    if (Number.isFinite(len) && len > AUDIT_PREVIEW_MAX_BODY_BYTES) {
+      return c.json({ error: '请求体过大，预检上限为 2MB' }, 413);
+    }
   }
+
+  await ensureSchema(c.env.DB);
+  const ip = getClientIp(c.req.raw);
+  const rl = await checkRateLimit(c.env.DB, ip, 'audit_preview', 30, 600);
+  if (!rl.allowed) {
+    return c.json(
+      { error: `预检请求过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
+      429,
+      { 'Retry-After': String(rl.retryAfterSec) },
+    );
+  }
+
+  const rawBody = await c.req.json().catch(() => null);
+  const parsed = auditPreviewSchema.safeParse(rawBody);
+  if (!parsed.success) {
+    return c.json({ error: parsed.error.issues[0]?.message || '预检参数不合法' }, 400);
+  }
+
+  const totalChars =
+    parsed.data.source.length +
+    parsed.data.companions.reduce((sum, item) => sum + item.source.length, 0);
+  if (totalChars > AUDIT_PREVIEW_MAX_BODY_BYTES) {
+    return c.json({ error: '代码总长度超出 2MB 上限' }, 413);
+  }
+
   const report = scanScriptBundle(
-    body.source,
-    body.filename || 'script.jsx',
-    Array.isArray(body.companions) ? body.companions : [],
+    parsed.data.source,
+    parsed.data.filename,
+    parsed.data.companions,
   );
   return c.json({ report });
 });

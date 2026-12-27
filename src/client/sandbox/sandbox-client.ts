@@ -7,6 +7,118 @@ interface PendingRequest {
 }
 
 const EXECUTION_TIMEOUT_MS = 5000;
+const SAFE_DATA_IMAGE_URL_RE = /^data:image\/(png|jpeg|webp|gif);base64,/i;
+
+type ReadyStatus = 'ready' | 'cancelled' | 'timeout';
+
+function makeCancelledSnapshot(): SandboxSnapshot {
+  return {
+    uiRoot: null,
+    comps: [],
+    activeCompId: null,
+    logs: [],
+    executionMs: 0,
+    isolationMode: 'iframe-worker-csp',
+    cancelled: true,
+  };
+}
+
+function makeTimeoutSnapshot(message: string, error: string): SandboxSnapshot {
+  return {
+    uiRoot: null,
+    comps: [],
+    activeCompId: null,
+    logs: [
+      {
+        level: 'security',
+        message,
+        timestamp: Date.now(),
+      },
+    ],
+    executionMs: EXECUTION_TIMEOUT_MS,
+    isolationMode: 'iframe-worker-csp',
+    error,
+  };
+}
+
+export interface AssetUrlWhitelist {
+  imageUrls: ReadonlySet<string>;
+  videoUrls: ReadonlySet<string>;
+}
+
+function isWhitelistedImageScheme(url: unknown): url is string {
+  if (typeof url !== 'string' || !url) return false;
+  if (/^data:image\/svg/i.test(url)) return false;
+  if (/^(?:https?:|javascript:|\/\/|\.|\/)/i.test(url.trim())) return false;
+  return (
+    (SAFE_DATA_IMAGE_URL_RE.test(url.trim()) && !/[<>"']/.test(url)) ||
+    url.startsWith('blob:')
+  );
+}
+
+function isWhitelistedVideoScheme(url: unknown): url is string {
+  if (typeof url !== 'string' || !url) return false;
+  return url.startsWith('blob:') || (/^\/api\/(?:vfx|scripts)\//.test(url) && !url.includes('..'));
+}
+
+export function collectVirtualAssetWhitelist(virtualAssets?: VirtualAssetsInput): AssetUrlWhitelist {
+  const imageUrls = new Set<string>();
+  const videoUrls = new Set<string>();
+  if (virtualAssets) {
+    if (isWhitelistedImageScheme(virtualAssets.coverDataUrl)) {
+      imageUrls.add(virtualAssets.coverDataUrl);
+    }
+    if (isWhitelistedVideoScheme(virtualAssets.videoUrl)) {
+      videoUrls.add(virtualAssets.videoUrl);
+    }
+    if (virtualAssets.videos) {
+      for (const meta of Object.values(virtualAssets.videos)) {
+        if (meta && isWhitelistedVideoScheme(meta.url)) {
+          videoUrls.add(meta.url);
+        }
+      }
+    }
+  }
+  return { imageUrls, videoUrls };
+}
+
+export function sanitizeSnapshotAssets(
+  snapshot: SandboxSnapshot,
+  whitelist: AssetUrlWhitelist,
+): SandboxSnapshot {
+  if (!Array.isArray(snapshot.comps) || snapshot.comps.length === 0) {
+    return snapshot;
+  }
+  return {
+    ...snapshot,
+    comps: snapshot.comps.map((comp) => ({
+      ...comp,
+      layers: Array.isArray(comp.layers)
+        ? comp.layers.map((layer) => {
+            let safeImage: string | undefined = undefined;
+            if (typeof layer.imageDataUrl === 'string' && layer.imageDataUrl) {
+              if (
+                isWhitelistedImageScheme(layer.imageDataUrl) &&
+                (SAFE_DATA_IMAGE_URL_RE.test(layer.imageDataUrl.trim()) ||
+                  whitelist.imageUrls.has(layer.imageDataUrl))
+              ) {
+                safeImage = layer.imageDataUrl;
+              }
+            }
+            const safeVideo =
+              typeof layer.videoUrl === 'string' && whitelist.videoUrls.has(layer.videoUrl)
+                ? layer.videoUrl
+                : undefined;
+            return {
+              ...layer,
+              imageDataUrl: safeImage,
+              videoUrl: safeVideo,
+            };
+          })
+        : [],
+    })),
+  };
+}
 
 /**
  * Null-origin `<iframe sandbox="allow-scripts">` host document.
@@ -32,18 +144,31 @@ function buildSandboxIframeSrcdoc(): string {
     var msg = ev.data;
     if (!msg || !msg.__aeshHost) return;
 
+    if (msg.kind === 'dispose') {
+      if (worker) {
+        try { worker.terminate(); } catch (e) {}
+        worker = null;
+      }
+      fallbackHandler = null;
+      return;
+    }
+
     if (msg.kind === 'init' && !ready) {
       ready = true;
       var engineSrc = msg.engineSrc;
       var workerBootstrap =
-        'var __engine = ' + engineSrc + ';\\n' +
-        'try { self.fetch = undefined; self.XMLHttpRequest = undefined; self.WebSocket = undefined; self.importScripts = undefined; } catch(e) {}\\n' +
-        '__engine(function(out){ self.postMessage(out); }, function(cb){ self.onmessage = function(e){ cb(e.data); }; }, "iframe-worker-csp");';
+        '(function(){\\n' +
+        '  var __postMessage = self.postMessage.bind(self);\\n' +
+        '  var __engine = ' + engineSrc + ';\\n' +
+        '  try { self.fetch = undefined; self.XMLHttpRequest = undefined; self.WebSocket = undefined; self.importScripts = undefined; self.EventSource = undefined; self.postMessage = undefined; } catch(e) {}\\n' +
+        '  __engine(function(out){ __postMessage(out); }, function(cb){ self.onmessage = function(e){ cb(e.data); }; }, "iframe-worker-csp");\\n' +
+        '})();';
 
       try {
         var blob = new Blob([workerBootstrap], { type: 'text/javascript' });
         var url = URL.createObjectURL(blob);
         worker = new Worker(url);
+        try { URL.revokeObjectURL(url); } catch (e) {}
         worker.onmessage = function(we) { sendToParent(we.data); };
         worker.onerror = function(err) {
           sendToParent({
@@ -84,18 +209,24 @@ function buildSandboxIframeSrcdoc(): string {
 
 export class AeSandboxClient {
   private iframe: HTMLIFrameElement | null = null;
-  private readyPromise: Promise<void> | null = null;
-  private resolveReady: (() => void) | null = null;
+  private sandboxEpoch = 0;
+  private readyPromise: Promise<ReadyStatus> | null = null;
+  private resolveReady: ((status: ReadyStatus) => void) | null = null;
+  private readyTimer: ReturnType<typeof setTimeout> | null = null;
   private reqId = 1;
   private pending = new Map<number, PendingRequest>();
   private messageListener: ((ev: MessageEvent) => void) | null = null;
+  private activeWhitelist: AssetUrlWhitelist = {
+    imageUrls: new Set<string>(),
+    videoUrls: new Set<string>(),
+  };
 
-  private ensureSandbox(): Promise<void> {
+  private ensureSandbox(expectedEpoch: number): Promise<ReadyStatus> {
     if (this.iframe && this.readyPromise) {
       return this.readyPromise;
     }
 
-    this.readyPromise = new Promise<void>((resolve) => {
+    this.readyPromise = new Promise<ReadyStatus>((resolve) => {
       this.resolveReady = resolve;
     });
 
@@ -105,14 +236,26 @@ export class AeSandboxClient {
     iframe.setAttribute('aria-hidden', 'true');
     iframe.srcdoc = buildSandboxIframeSrcdoc();
 
+    this.readyTimer = setTimeout(() => {
+      this.readyTimer = null;
+      if (expectedEpoch !== this.sandboxEpoch) return;
+      if (this.resolveReady) {
+        const res = this.resolveReady;
+        this.resolveReady = null;
+        res('timeout');
+      }
+      this.resetSandbox();
+    }, EXECUTION_TIMEOUT_MS);
+
     const listener = (ev: MessageEvent) => {
-      if (!this.iframe || ev.source !== this.iframe.contentWindow) return;
+      if (expectedEpoch !== this.sandboxEpoch) return;
+      if (!this.iframe || this.iframe !== iframe || ev.source !== iframe.contentWindow) return;
       const msg = ev.data as { __aeshSandbox?: boolean; payload?: Record<string, unknown> } | null;
       if (!msg || !msg.__aeshSandbox || !msg.payload) return;
 
       const payload = msg.payload;
       if (payload.kind === 'boot') {
-        this.iframe.contentWindow?.postMessage(
+        iframe.contentWindow?.postMessage(
           {
             __aeshHost: true,
             kind: 'init',
@@ -124,7 +267,11 @@ export class AeSandboxClient {
       }
 
       if (payload.kind === 'ready') {
-        this.resolveReady?.();
+        if (this.readyTimer) {
+          clearTimeout(this.readyTimer);
+          this.readyTimer = null;
+        }
+        this.resolveReady?.('ready');
         this.resolveReady = null;
         return;
       }
@@ -137,11 +284,12 @@ export class AeSandboxClient {
       if (entry) {
         clearTimeout(entry.timer);
         this.pending.delete(requestId);
-        entry.resolve(snapshot);
+        entry.resolve(sanitizeSnapshotAssets(snapshot, this.activeWhitelist));
       } else if (requestId === -1) {
+        const sanitized = sanitizeSnapshotAssets(snapshot, this.activeWhitelist);
         for (const [, p] of this.pending) {
           clearTimeout(p.timer);
-          p.resolve(snapshot);
+          p.resolve(sanitized);
         }
         this.pending.clear();
         this.resetSandbox();
@@ -157,16 +305,38 @@ export class AeSandboxClient {
   }
 
   private resetSandbox(): void {
+    this.sandboxEpoch += 1;
+    if (this.readyTimer) {
+      clearTimeout(this.readyTimer);
+      this.readyTimer = null;
+    }
+    if (this.pending.size > 0) {
+      const cancelled = makeCancelledSnapshot();
+      for (const [, p] of this.pending) {
+        clearTimeout(p.timer);
+        p.resolve(cancelled);
+      }
+      this.pending.clear();
+    }
+    if (this.resolveReady) {
+      const resolve = this.resolveReady;
+      this.resolveReady = null;
+      resolve('cancelled');
+    }
+    this.readyPromise = null;
     if (this.messageListener) {
       window.removeEventListener('message', this.messageListener);
       this.messageListener = null;
     }
     if (this.iframe) {
+      try {
+        this.iframe.contentWindow?.postMessage({ __aeshHost: true, kind: 'dispose' }, '*');
+      } catch {
+        // Ignore teardown postMessage failure
+      }
       this.iframe.remove();
       this.iframe = null;
     }
-    this.readyPromise = null;
-    this.resolveReady = null;
   }
 
   private async dispatch(
@@ -174,32 +344,43 @@ export class AeSandboxClient {
       | { kind: 'run'; source: string; virtualAssets?: VirtualAssetsInput }
       | { kind: 'ui_event'; event: UIEventPayload },
   ): Promise<SandboxSnapshot> {
-    await this.ensureSandbox();
+    const epoch = this.sandboxEpoch;
+    const readyStatus = await this.ensureSandbox(epoch);
+    if (readyStatus === 'cancelled' || epoch !== this.sandboxEpoch) {
+      return makeCancelledSnapshot();
+    }
+    if (readyStatus === 'timeout') {
+      return makeTimeoutSnapshot(
+        `双层强隔离沙箱初始化超过 ${EXECUTION_TIMEOUT_MS}ms，已自动销毁容器并取消执行。`,
+        '沙箱初始化超时',
+      );
+    }
+
+    const iframeWin = this.iframe?.contentWindow;
+    if (!iframeWin) {
+      return makeCancelledSnapshot();
+    }
+
     const requestId = this.reqId++;
 
     return new Promise<SandboxSnapshot>((resolve) => {
       const timer = setTimeout(() => {
         this.pending.delete(requestId);
+        if (epoch !== this.sandboxEpoch) {
+          resolve(makeCancelledSnapshot());
+          return;
+        }
         this.resetSandbox();
-        resolve({
-          uiRoot: null,
-          comps: [],
-          activeCompId: null,
-          logs: [
-            {
-              level: 'security',
-              message: `双层强隔离沙箱执行超过 ${EXECUTION_TIMEOUT_MS}ms（疑似死循环或重度阻塞），已自动强制销毁隔离容器。`,
-              timestamp: Date.now(),
-            },
-          ],
-          executionMs: EXECUTION_TIMEOUT_MS,
-          isolationMode: 'iframe-worker-csp',
-          error: '执行超时，沙箱已强制终止',
-        });
+        resolve(
+          makeTimeoutSnapshot(
+            `双层强隔离沙箱执行超过 ${EXECUTION_TIMEOUT_MS}ms（疑似死循环或重度阻塞），已自动强制销毁隔离容器。`,
+            '执行超时，沙箱已强制终止',
+          ),
+        );
       }, EXECUTION_TIMEOUT_MS);
 
       this.pending.set(requestId, { resolve, timer });
-      this.iframe?.contentWindow?.postMessage(
+      iframeWin.postMessage(
         {
           __aeshHost: true,
           kind: 'exec',
@@ -213,6 +394,7 @@ export class AeSandboxClient {
   run(source: string, virtualAssets?: VirtualAssetsInput): Promise<SandboxSnapshot> {
     // Always spin up a fresh null-origin iframe + worker to prevent cross-script state leaks
     this.resetSandbox();
+    this.activeWhitelist = collectVirtualAssetWhitelist(virtualAssets);
     return this.dispatch({ kind: 'run', source, virtualAssets });
   }
 
@@ -221,10 +403,6 @@ export class AeSandboxClient {
   }
 
   dispose(): void {
-    for (const [, p] of this.pending) {
-      clearTimeout(p.timer);
-    }
-    this.pending.clear();
     this.resetSandbox();
   }
 }

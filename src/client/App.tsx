@@ -19,7 +19,11 @@ import { UploadModal } from './components/UploadModal.tsx';
 import { CodeEditor, type HighlightedLine, type JumpRequest } from './components/CodeEditor.tsx';
 import { VirtualAssetsBar } from './components/VirtualAssetsBar.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
-import { AuthorManageModal, saveLocalManageToken } from './components/AuthorManageModal.tsx';
+import {
+  AuthorManageModal,
+  getLocalManageToken,
+  saveLocalManageToken,
+} from './components/AuthorManageModal.tsx';
 import { EmbedCodeModal } from './components/EmbedCodeModal.tsx';
 import { EmbedView } from './components/EmbedView.tsx';
 import { FeedbackPanel } from './components/FeedbackPanel.tsx';
@@ -39,11 +43,71 @@ import {
   type HealthStatus,
 } from './components/StudioHeader.tsx';
 import {
+  collectBlobUrls,
   getTier,
   loadBundledPreviewAssets,
+  mergeVirtualAssets,
   parseEmbedIdFromPath,
   parseScriptIdFromPath,
+  revokeUnusedBlobUrls,
 } from './utils/bundle-assets.ts';
+
+function extractUserAssetOverrides(
+  next: VirtualAssetsInput,
+  bundled: VirtualAssetsInput,
+  prevUser: VirtualAssetsInput,
+): VirtualAssetsInput {
+  const user: VirtualAssetsInput = {};
+  if (
+    prevUser.coverDataUrl !== undefined ||
+    next.coverDataUrl !== bundled.coverDataUrl ||
+    next.coverName !== bundled.coverName
+  ) {
+    user.coverDataUrl = next.coverDataUrl;
+    user.coverName = next.coverName;
+    user.coverWidth = next.coverWidth;
+    user.coverHeight = next.coverHeight;
+  }
+  if (
+    prevUser.lrcText !== undefined ||
+    next.lrcText !== bundled.lrcText ||
+    next.lrcName !== bundled.lrcName
+  ) {
+    user.lrcText = next.lrcText;
+    user.lrcName = next.lrcName;
+  }
+  if (
+    prevUser.audioName !== undefined ||
+    next.audioName !== bundled.audioName ||
+    next.audioDuration !== bundled.audioDuration
+  ) {
+    user.audioName = next.audioName;
+    user.audioDuration = next.audioDuration;
+  }
+  if (
+    prevUser.videoUrl !== undefined ||
+    next.videoUrl !== bundled.videoUrl ||
+    next.videoName !== bundled.videoName
+  ) {
+    user.videoUrl = next.videoUrl;
+    user.videoName = next.videoName;
+    user.videoWidth = next.videoWidth;
+    user.videoHeight = next.videoHeight;
+    user.videoDuration = next.videoDuration;
+  }
+  if (next.videos) {
+    const userVideos: Record<string, NonNullable<VirtualAssetsInput['videos']>[string]> = {};
+    for (const [k, v] of Object.entries(next.videos)) {
+      if (prevUser.videos?.[k] !== undefined || bundled.videos?.[k]?.url !== v.url) {
+        userVideos[k] = v;
+      }
+    }
+    if (Object.keys(userVideos).length > 0) {
+      user.videos = userVideos;
+    }
+  }
+  return user;
+}
 
 type InspectorTab = 'code' | 'security' | 'versions' | 'feedback' | 'console';
 
@@ -60,6 +124,7 @@ export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<SandboxSnapshot | null>(null);
   const [running, setRunning] = useState(false);
   const [reauditing, setReauditing] = useState(false);
+  const [reauditError, setReauditError] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('code');
   const [searchQuery, setSearchQuery] = useState('');
   const [sidebarFilter, setSidebarFilter] = useState<SidebarFilter>('all');
@@ -95,28 +160,58 @@ export const App: React.FC = () => {
   const [jumpRequest, setJumpRequest] = useState<JumpRequest | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
-  const [virtualAssets, setVirtualAssets] = useState<VirtualAssetsInput>({});
+  const [userVirtualAssets, setUserVirtualAssets] = useState<VirtualAssetsInput>({});
+  const [bundledAssets, setBundledAssets] = useState<VirtualAssetsInput>({});
+  const effectiveVirtualAssets = useMemo(
+    () => mergeVirtualAssets(bundledAssets, userVirtualAssets),
+    [bundledAssets, userVirtualAssets],
+  );
   const [audioObjectUrl, setAudioObjectUrl] = useState<string | null>(null);
-  const virtualAssetsRef = useRef<VirtualAssetsInput>({});
-  virtualAssetsRef.current = virtualAssets;
 
+  const userVirtualAssetsRef = useRef<VirtualAssetsInput>({});
+  userVirtualAssetsRef.current = userVirtualAssets;
+  const bundledAssetsRef = useRef<VirtualAssetsInput>({});
+  bundledAssetsRef.current = bundledAssets;
+  const effectiveVirtualAssetsRef = useRef<VirtualAssetsInput>({});
+  effectiveVirtualAssetsRef.current = effectiveVirtualAssets;
+  const audioObjectUrlRef = useRef<string | null>(null);
+  audioObjectUrlRef.current = audioObjectUrl;
+  const activeScriptIdRef = useRef<string>(activeScript.id);
+  activeScriptIdRef.current = activeScript.id;
+
+  const mountedRef = useRef(true);
+  const loadSeqRef = useRef(0);
+  const execSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
   const sandboxRef = useRef<AeSandboxClient | null>(null);
 
   useEffect(() => {
-    if (embedScriptId) return;
+    if (embedScriptId || isAdminRoute) return;
     const client = new AeSandboxClient();
     sandboxRef.current = client;
     return () => {
       client.dispose();
       sandboxRef.current = null;
     };
-  }, [embedScriptId]);
+  }, [embedScriptId, isAdminRoute]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (audioObjectUrl) URL.revokeObjectURL(audioObjectUrl);
+      mountedRef.current = false;
+      loadAbortRef.current?.abort();
+      const allBlobs = new Set([
+        ...collectBlobUrls(userVirtualAssetsRef.current),
+        ...collectBlobUrls(bundledAssetsRef.current),
+      ]);
+      for (const url of allBlobs) {
+        URL.revokeObjectURL(url);
+      }
+      if (audioObjectUrlRef.current) {
+        URL.revokeObjectURL(audioObjectUrlRef.current);
+      }
     };
-  }, [audioObjectUrl]);
+  }, []);
 
   const fetchScriptsList = useCallback(async () => {
     try {
@@ -130,7 +225,7 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (embedScriptId) return;
+    if (embedScriptId || isAdminRoute) return;
     void fetchScriptsList();
     fetch('/api/health')
       .then((r) => (r.ok ? r.json() : null))
@@ -145,19 +240,37 @@ export const App: React.FC = () => {
         if (cfg?.turnstileSiteKey) setTurnstileSiteKey(cfg.turnstileSiteKey);
       })
       .catch(() => {});
-  }, [embedScriptId, fetchScriptsList]);
+  }, [embedScriptId, isAdminRoute, fetchScriptsList]);
 
   const executeSource = useCallback(async (source: string, assetsOverride?: VirtualAssetsInput) => {
     if (!sandboxRef.current) return;
+    const execSeq = ++execSeqRef.current;
     setRunning(true);
-    const snap = await sandboxRef.current.run(source, assetsOverride ?? virtualAssetsRef.current);
-    setSnapshot(snap);
-    setRunning(false);
+    try {
+      const snap = await sandboxRef.current.run(
+        source,
+        assetsOverride ?? effectiveVirtualAssetsRef.current,
+      );
+      if (!mountedRef.current || snap.cancelled || execSeq !== execSeqRef.current) {
+        return;
+      }
+      setSnapshot(snap);
+    } finally {
+      if (mountedRef.current && execSeq === execSeqRef.current) {
+        setRunning(false);
+      }
+    }
   }, []);
 
   const loadScriptById = useCallback(
     async (id: string, syncUrl = true) => {
+      const seq = ++loadSeqRef.current;
+      loadAbortRef.current?.abort();
+      const controller = new AbortController();
+      loadAbortRef.current = controller;
+
       setSelectedId(id);
+      setReauditError(null);
       if (syncUrl && typeof window !== 'undefined') {
         const targetPath = `/s/${encodeURIComponent(id)}`;
         if (window.location.pathname !== targetPath) {
@@ -165,80 +278,64 @@ export const App: React.FC = () => {
         }
       }
 
+      const replaceBundled = (nextBundled: VirtualAssetsInput) => {
+        revokeUnusedBlobUrls(bundledAssetsRef.current, nextBundled, userVirtualAssetsRef.current);
+        bundledAssetsRef.current = nextBundled;
+        setBundledAssets(nextBundled);
+      };
+
       const localSample = SAMPLE_SCRIPTS.find((s) => s.id === id);
       if (localSample) {
+        replaceBundled({});
         setActiveScript(localSample);
         setEditorSource(localSample.source);
         setActiveCodeFile(localSample.filename);
         setIsDirty(false);
-        void executeSource(localSample.source);
+        void executeSource(
+          localSample.source,
+          mergeVirtualAssets({}, userVirtualAssetsRef.current),
+        );
         return;
       }
 
       try {
-        const res = await fetch(`/api/scripts/${encodeURIComponent(id)}`);
+        const res = await fetch(`/api/scripts/${encodeURIComponent(id)}`, {
+          signal: controller.signal,
+        });
         if (!res.ok) return;
         const data = (await res.json()) as { script: ScriptDetail };
+        if (seq !== loadSeqRef.current || controller.signal.aborted || !mountedRef.current) {
+          return;
+        }
+        replaceBundled({});
         setActiveScript(data.script);
         setEditorSource(data.script.source);
         setActiveCodeFile(data.script.filename);
         setIsDirty(false);
 
-        const bundled = await loadBundledPreviewAssets(data.script);
-        const mergedAssets: VirtualAssetsInput = {
-          ...bundled,
-          ...(virtualAssetsRef.current.coverDataUrl
-            ? {
-                coverDataUrl: virtualAssetsRef.current.coverDataUrl,
-                coverName: virtualAssetsRef.current.coverName,
-                coverWidth: virtualAssetsRef.current.coverWidth,
-                coverHeight: virtualAssetsRef.current.coverHeight,
-              }
-            : {}),
-          ...(virtualAssetsRef.current.lrcText
-            ? {
-                lrcText: virtualAssetsRef.current.lrcText,
-                lrcName: virtualAssetsRef.current.lrcName,
-              }
-            : {}),
-          ...(virtualAssetsRef.current.audioName
-            ? {
-                audioName: virtualAssetsRef.current.audioName,
-                audioDuration: virtualAssetsRef.current.audioDuration,
-              }
-            : {}),
-          ...(virtualAssetsRef.current.videoUrl?.startsWith('blob:')
-            ? {
-                videoUrl: virtualAssetsRef.current.videoUrl,
-                videoName: virtualAssetsRef.current.videoName,
-                videoWidth: virtualAssetsRef.current.videoWidth,
-                videoHeight: virtualAssetsRef.current.videoHeight,
-                videoDuration: virtualAssetsRef.current.videoDuration,
-                videos: {
-                  ...(bundled.videos ?? {}),
-                  ...(virtualAssetsRef.current.videos ?? {}),
-                },
-              }
-            : {}),
-        };
-        if (bundled.coverDataUrl || bundled.lrcText || bundled.videoUrl) setVirtualAssets(mergedAssets);
+        const bundled = await loadBundledPreviewAssets(data.script, controller.signal);
+        if (seq !== loadSeqRef.current || controller.signal.aborted || !mountedRef.current) {
+          return;
+        }
+        replaceBundled(bundled);
+        const mergedAssets = mergeVirtualAssets(bundled, userVirtualAssetsRef.current);
         void executeSource(data.script.source, mergedAssets);
       } catch {
-        // Ignore transient fetch errors
+        // Ignore transient fetch errors or aborted loads
       }
     },
     [executeSource],
   );
 
   useEffect(() => {
-    if (embedScriptId) return;
+    if (embedScriptId || isAdminRoute) return;
     const deepId = parseScriptIdFromPath(window.location.pathname);
     if (deepId) {
       void loadScriptById(deepId, false);
     } else {
-      void executeSource(SAMPLE_SCRIPTS[0].source);
+      void loadScriptById(activeScriptIdRef.current, false);
     }
-  }, [embedScriptId, executeSource, loadScriptById]);
+  }, [embedScriptId, isAdminRoute, loadScriptById]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -265,41 +362,86 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (activeScript.status !== 'auditing' || activeScript.isSample) return;
+    let disposed = false;
+    const targetId = activeScript.id;
+    const controller = new AbortController();
+
     const timer = setInterval(async () => {
       try {
-        const res = await fetch(`/api/scripts/${encodeURIComponent(activeScript.id)}`);
-        if (!res.ok) return;
+        const res = await fetch(`/api/scripts/${encodeURIComponent(targetId)}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok || disposed || activeScriptIdRef.current !== targetId) return;
         const data = (await res.json()) as { script: ScriptDetail };
+        if (disposed || activeScriptIdRef.current !== targetId) return;
         if (data.script.status !== 'auditing') {
           setActiveScript(data.script);
           void fetchScriptsList();
         }
       } catch {
-        // Retry next tick
+        // Retry next tick unless cancelled
       }
     }, 1500);
-    return () => clearInterval(timer);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      controller.abort();
+    };
   }, [activeScript.id, activeScript.status, activeScript.isSample, fetchScriptsList]);
 
   const handleUiEvent = useCallback(async (event: UIEventPayload) => {
     if (!sandboxRef.current) return;
-    setSnapshot(await sandboxRef.current.sendUiEvent(event));
+    const execSeq = ++execSeqRef.current;
+    const snap = await sandboxRef.current.sendUiEvent(event);
+    if (!mountedRef.current || snap.cancelled || execSeq !== execSeqRef.current) {
+      return;
+    }
+    setSnapshot(snap);
   }, []);
 
   const handleReaudit = useCallback(async () => {
     if (activeScript.isSample) return;
+    const targetId = activeScript.id;
     setReauditing(true);
+    setReauditError(null);
     try {
-      const res = await fetch(`/api/scripts/${encodeURIComponent(activeScript.id)}/reaudit`, {
+      const token = getLocalManageToken(targetId);
+      const headers: Record<string, string> = {};
+      if (token) headers['X-Manage-Token'] = token;
+
+      const res = await fetch(`/api/scripts/${encodeURIComponent(targetId)}/reaudit`, {
         method: 'POST',
+        headers,
       });
+      if (!mountedRef.current || activeScriptIdRef.current !== targetId) return;
+
       if (res.ok) {
         const data = (await res.json()) as { script: ScriptDetail };
+        if (!mountedRef.current || activeScriptIdRef.current !== targetId) return;
         setActiveScript(data.script);
         void fetchScriptsList();
+      } else {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!mountedRef.current || activeScriptIdRef.current !== targetId) return;
+        if (res.status === 401 || res.status === 403) {
+          setReauditError(
+            errBody.error ||
+              '重新审毒需要管理员权限或本脚本作者管理口令（请在「作者管理」中保存口令后再试）。',
+          );
+        } else if (res.status === 429) {
+          setReauditError(errBody.error || '重新审毒操作过于频繁，请稍后再试。');
+        } else {
+          setReauditError(errBody.error || `重新审毒失败 (${res.status})`);
+        }
+      }
+    } catch {
+      if (mountedRef.current && activeScriptIdRef.current === targetId) {
+        setReauditError('重新审毒请求网络异常，请稍后重试。');
       }
     } finally {
-      setReauditing(false);
+      if (mountedRef.current && activeScriptIdRef.current === targetId) {
+        setReauditing(false);
+      }
     }
   }, [activeScript.id, activeScript.isSample, fetchScriptsList]);
 
@@ -368,12 +510,18 @@ export const App: React.FC = () => {
   }, [activeScript.id]);
 
   const handleUploaded = async (created: ScriptDetail, manageToken?: string) => {
+    const seq = ++loadSeqRef.current;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+
     setScripts((prev) => [created, ...prev.filter((x) => x.id !== created.id)]);
     setSelectedId(created.id);
     setActiveScript(created);
     setEditorSource(created.source);
     setActiveCodeFile(created.filename);
     setIsDirty(false);
+    setReauditError(null);
     setInspectorTab('security');
     if (manageToken) {
       saveLocalManageToken(created.id, manageToken);
@@ -381,13 +529,17 @@ export const App: React.FC = () => {
       setCopiedToken(false);
     }
     window.history.pushState(null, '', `/s/${encodeURIComponent(created.id)}`);
-    const bundled = await loadBundledPreviewAssets(created);
-    if (bundled.coverDataUrl || bundled.lrcText || bundled.videoUrl) {
-      setVirtualAssets(bundled);
-      void executeSource(created.source, bundled);
-    } else {
-      void executeSource(created.source);
-    }
+    const prevBundled = bundledAssetsRef.current;
+    bundledAssetsRef.current = {};
+    setBundledAssets({});
+    revokeUnusedBlobUrls(prevBundled, userVirtualAssetsRef.current);
+
+    const bundled = await loadBundledPreviewAssets(created, controller.signal);
+    if (seq !== loadSeqRef.current || controller.signal.aborted || !mountedRef.current) return;
+    revokeUnusedBlobUrls(bundledAssetsRef.current, bundled, userVirtualAssetsRef.current);
+    bundledAssetsRef.current = bundled;
+    setBundledAssets(bundled);
+    void executeSource(created.source, mergeVirtualAssets(bundled, userVirtualAssetsRef.current));
   };
 
   const handleAuthorUpdated = (updated: ScriptDetail) => {
@@ -429,44 +581,52 @@ export const App: React.FC = () => {
   );
 
   const handleVirtualAssetsChange = (next: VirtualAssetsInput, nextAudioUrl?: string | null) => {
-    const prevVideoUrl = virtualAssetsRef.current.videoUrl;
-    if (prevVideoUrl && prevVideoUrl.startsWith('blob:') && prevVideoUrl !== next.videoUrl) {
-      URL.revokeObjectURL(prevVideoUrl);
-    }
-    setVirtualAssets(next);
+    const prevEffective = effectiveVirtualAssetsRef.current;
+    const nextUser = extractUserAssetOverrides(
+      next,
+      bundledAssetsRef.current,
+      userVirtualAssetsRef.current,
+    );
+    const nextEffective = mergeVirtualAssets(bundledAssetsRef.current, nextUser);
+    revokeUnusedBlobUrls(prevEffective, nextEffective);
+
+    userVirtualAssetsRef.current = nextUser;
+    setUserVirtualAssets(nextUser);
     if (nextAudioUrl !== undefined) {
       setAudioObjectUrl((prev) => {
         if (prev && prev !== nextAudioUrl) URL.revokeObjectURL(prev);
         return nextAudioUrl;
       });
     }
-    void executeSource(editorSource, next);
+    void executeSource(editorSource, nextEffective);
   };
 
   const handleVirtualAssetsReset = () => {
-    const prevVideoUrl = virtualAssetsRef.current.videoUrl;
-    if (prevVideoUrl && prevVideoUrl.startsWith('blob:')) {
-      URL.revokeObjectURL(prevVideoUrl);
-    }
-    setVirtualAssets({});
+    const prevEffective = effectiveVirtualAssetsRef.current;
+    const nextEffective = mergeVirtualAssets(bundledAssetsRef.current, {});
+    revokeUnusedBlobUrls(prevEffective, nextEffective);
+
+    userVirtualAssetsRef.current = {};
+    setUserVirtualAssets({});
     setAudioObjectUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
       return null;
     });
-    void executeSource(editorSource, {});
+    void executeSource(editorSource, nextEffective);
   };
 
   const handleUseVfxInSandbox = (clip: VfxClipRecord) => {
     const videoUrl = `/api/vfx/${encodeURIComponent(clip.id)}/video`;
-    const nextAssets: VirtualAssetsInput = {
-      ...virtualAssetsRef.current,
+    const prevEffective = effectiveVirtualAssetsRef.current;
+    const nextUser: VirtualAssetsInput = {
+      ...userVirtualAssetsRef.current,
       videoUrl,
       videoName: `${clip.title} (短片库)`,
       videoWidth: clip.width,
       videoHeight: clip.height,
       videoDuration: clip.durationSec,
       videos: {
-        ...(virtualAssetsRef.current.videos ?? {}),
+        ...(userVirtualAssetsRef.current.videos ?? {}),
         [clip.filename]: {
           url: videoUrl,
           name: clip.title,
@@ -476,10 +636,14 @@ export const App: React.FC = () => {
         },
       },
     };
-    setVirtualAssets(nextAssets);
+    const nextEffective = mergeVirtualAssets(bundledAssetsRef.current, nextUser);
+    revokeUnusedBlobUrls(prevEffective, nextEffective);
+
+    userVirtualAssetsRef.current = nextUser;
+    setUserVirtualAssets(nextUser);
     setIsVfxRoute(false);
     window.history.pushState(null, '', `/s/${encodeURIComponent(activeScript.id)}`);
-    void executeSource(editorSource, nextAssets);
+    void executeSource(editorSource, nextEffective);
   };
 
   const highlightedLinesForActiveFile = useMemo<HighlightedLine[]>(() => {
@@ -501,13 +665,10 @@ export const App: React.FC = () => {
     return (
       <AdminDashboard
         onBackToStudio={(openScriptId) => {
+          const targetId = openScriptId || activeScript.id;
+          window.history.pushState(null, '', `/s/${encodeURIComponent(targetId)}`);
           setIsAdminRoute(false);
           void fetchScriptsList();
-          if (openScriptId) {
-            void loadScriptById(openScriptId, true);
-          } else {
-            window.history.pushState(null, '', `/s/${encodeURIComponent(activeScript.id)}`);
-          }
         }}
       />
     );
@@ -618,7 +779,7 @@ export const App: React.FC = () => {
                 )}
               </div>
               <VirtualAssetsBar
-                assets={virtualAssets}
+                assets={effectiveVirtualAssets}
                 onChange={handleVirtualAssetsChange}
                 onReset={handleVirtualAssetsReset}
               />
@@ -777,15 +938,22 @@ export const App: React.FC = () => {
               )}
 
               {inspectorTab === 'security' && (
-                <SecurityReportPanel
-                  staticReport={liveStaticReport}
-                  aiAudit={isDirty ? null : activeScript.aiAudit}
-                  status={activeScript.status}
-                  canReaudit={!activeScript.isSample && !isDirty}
-                  reauditing={reauditing}
-                  onReaudit={() => void handleReaudit()}
-                  onJumpToLine={handleJumpToLine}
-                />
+                <div className="space-y-3">
+                  {reauditError && (
+                    <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                      {reauditError}
+                    </div>
+                  )}
+                  <SecurityReportPanel
+                    staticReport={liveStaticReport}
+                    aiAudit={isDirty ? null : activeScript.aiAudit}
+                    status={activeScript.status}
+                    canReaudit={!activeScript.isSample && !isDirty}
+                    reauditing={reauditing}
+                    onReaudit={() => void handleReaudit()}
+                    onJumpToLine={handleJumpToLine}
+                  />
+                </div>
               )}
 
               {inspectorTab === 'versions' && (

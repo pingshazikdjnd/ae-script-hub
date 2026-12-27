@@ -22,7 +22,62 @@ import {
   verifyTurnstileToken,
 } from '../security.ts';
 
+const VFX_MAX_BODY_BYTES = 17 * 1024 * 1024;
 const VALID_BLEND_HINTS = new Set<VfxBlendHint>(['screen_add', 'luma_matte', 'alpha', 'normal']);
+const ALLOWED_POSTER_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+
+function detectVideoContainer(
+  bytes: Uint8Array,
+): 'mp4_mov' | 'webm' | null {
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x1a &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0xdf &&
+    bytes[3] === 0xa3
+  ) {
+    return 'webm';
+  }
+  if (
+    bytes.length >= 8 &&
+    bytes[4] === 0x66 &&
+    bytes[5] === 0x74 &&
+    bytes[6] === 0x79 &&
+    bytes[7] === 0x70
+  ) {
+    return 'mp4_mov';
+  }
+  return null;
+}
+
+function detectPosterMime(bytes: Uint8Array): 'image/jpeg' | 'image/png' | 'image/webp' | null {
+  if (bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x50 &&
+    bytes[2] === 0x4e &&
+    bytes[3] === 0x47
+  ) {
+    return 'image/png';
+  }
+  if (
+    bytes.length >= 12 &&
+    bytes[0] === 0x52 &&
+    bytes[1] === 0x49 &&
+    bytes[2] === 0x46 &&
+    bytes[3] === 0x46 &&
+    bytes[8] === 0x57 &&
+    bytes[9] === 0x45 &&
+    bytes[10] === 0x42 &&
+    bytes[11] === 0x50
+  ) {
+    return 'image/webp';
+  }
+  return null;
+}
 
 function isUploadedFile(entry: unknown): entry is File {
   return (
@@ -34,9 +89,8 @@ function isUploadedFile(entry: unknown): entry is File {
   );
 }
 
-function guessVideoMime(filename: string, provided?: string): string {
-  if (provided && provided.startsWith('video/')) return provided;
-  if (/\.webm$/i.test(filename)) return 'video/webm';
+function resolveVideoMime(filename: string, container: 'mp4_mov' | 'webm'): string {
+  if (container === 'webm') return 'video/webm';
   if (/\.mov$/i.test(filename)) return 'video/quicktime';
   return 'video/mp4';
 }
@@ -66,6 +120,14 @@ vfxRoutes.get('/', async (c) => {
 vfxRoutes.post('/', async (c) => {
   if (c.env.PUBLIC_UPLOAD_ENABLED === 'false') {
     return c.json({ error: '当前已暂停公开投稿' }, 403);
+  }
+
+  const rawLen = c.req.header('content-length');
+  if (rawLen !== undefined) {
+    const len = Number(rawLen);
+    if (Number.isFinite(len) && len > VFX_MAX_BODY_BYTES) {
+      return c.json({ error: '请求体过大，特效短片上传上限为 17MB' }, 413);
+    }
   }
 
   await ensureSchema(c.env.DB);
@@ -123,58 +185,108 @@ vfxRoutes.post('/', async (c) => {
     return c.json({ error: check.error }, 400);
   }
 
+  let posterBytes: Uint8Array | null = null;
+  let posterContentType: 'image/jpeg' | 'image/png' | 'image/webp' | null = null;
+  const posterEntry: unknown = form.get('poster');
+  if (isUploadedFile(posterEntry) && posterEntry.size > 0) {
+    if (posterEntry.size > VFX_MAX_POSTER_BYTES) {
+      return c.json(
+        { error: `封面图不能超过 ${Math.round(VFX_MAX_POSTER_BYTES / 1024)} KB` },
+        400,
+      );
+    }
+    const declaredPosterMime = (posterEntry.type || '').split(';')[0].trim().toLowerCase();
+    if (declaredPosterMime && !ALLOWED_POSTER_MIMES.has(declaredPosterMime)) {
+      return c.json({ error: '封面图仅支持 JPEG / PNG / WebP 格式' }, 400);
+    }
+    posterBytes = new Uint8Array(await posterEntry.arrayBuffer());
+    const detectedPosterMime = detectPosterMime(posterBytes);
+    if (!detectedPosterMime || (declaredPosterMime && declaredPosterMime !== detectedPosterMime)) {
+      return c.json({ error: '封面图文件头校验失败，请上传有效的 JPEG / PNG / WebP 图片' }, 400);
+    }
+    posterContentType = detectedPosterMime;
+  }
+
   const id = crypto.randomUUID();
   const safeName = sanitizeFilename(videoEntry.name, false);
-  const mimeType = guessVideoMime(safeName, videoEntry.type);
-  const videoR2Key = `vfx/${id}/${safeName}`;
-  const videoBytes = await videoEntry.arrayBuffer();
 
-  await c.env.SCRIPTS_BUCKET.put(videoR2Key, videoBytes, {
-    httpMetadata: { contentType: mimeType },
-    customMetadata: { vfxId: id, filename: safeName },
-  });
-
-  let posterR2Key: string | null = null;
-  const posterEntry: unknown = form.get('poster');
-  if (isUploadedFile(posterEntry) && posterEntry.size > 0 && posterEntry.size <= VFX_MAX_POSTER_BYTES) {
-    posterR2Key = `vfx/${id}/poster.jpg`;
-    await c.env.SCRIPTS_BUCKET.put(posterR2Key, await posterEntry.arrayBuffer(), {
-      httpMetadata: { contentType: posterEntry.type || 'image/jpeg' },
-      customMetadata: { vfxId: id, role: 'poster' },
-    });
+  const headSlice =
+    typeof videoEntry.slice === 'function'
+      ? new Uint8Array(await videoEntry.slice(0, 16).arrayBuffer())
+      : new Uint8Array(await videoEntry.arrayBuffer()).subarray(0, 16);
+  const detectedContainer = detectVideoContainer(headSlice);
+  const expectsWebm = /\.webm$/i.test(safeName);
+  if (!detectedContainer || (expectsWebm ? detectedContainer !== 'webm' : detectedContainer !== 'mp4_mov')) {
+    return c.json({ error: '视频文件头魔数校验失败，请上传有效的 MP4 / MOV / WebM 视频文件' }, 400);
   }
+
+  const mimeType = resolveVideoMime(safeName, detectedContainer);
+  const videoR2Key = `vfx/${id}/${safeName}`;
+  const videoByteSize = videoEntry.size;
 
   const manageToken = generateManageToken();
   const manageTokenHash = await sha256Hex(manageToken);
   const now = new Date().toISOString();
 
-  await c.env.DB.prepare(
-    `INSERT INTO vfx_clips (
-      id, title, description, author, filename, mime_type, r2_key, poster_r2_key,
-      byte_size, duration_sec, width, height, blend_hint, tags_json, status,
-      manage_token_hash, downloads_count, likes_count, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, 0, 0, ?, ?)`,
-  )
-    .bind(
-      id,
-      title,
-      description,
-      author,
-      safeName,
-      mimeType,
-      videoR2Key,
-      posterR2Key,
-      videoBytes.byteLength,
-      Math.round(durationSec * 100) / 100,
-      width,
-      height,
-      blendHint,
-      JSON.stringify(tags),
-      manageTokenHash,
-      now,
-      now,
+  const writtenKeys: string[] = [];
+  let posterR2Key: string | null = null;
+  try {
+    const putVideoOptions: R2PutOptions = {
+      httpMetadata: { contentType: mimeType },
+      customMetadata: { vfxId: id, filename: safeName },
+    };
+    if (typeof FixedLengthStream === 'function' && typeof videoEntry.stream === 'function') {
+      const { readable, writable } = new FixedLengthStream(videoByteSize);
+      const putPromise = c.env.SCRIPTS_BUCKET.put(videoR2Key, readable, putVideoOptions);
+      const pipePromise = videoEntry.stream().pipeTo(writable);
+      await Promise.all([putPromise, pipePromise]);
+    } else if (typeof videoEntry.stream === 'function') {
+      await c.env.SCRIPTS_BUCKET.put(videoR2Key, videoEntry.stream(), putVideoOptions);
+    } else {
+      await c.env.SCRIPTS_BUCKET.put(videoR2Key, await videoEntry.arrayBuffer(), putVideoOptions);
+    }
+    writtenKeys.push(videoR2Key);
+
+    if (posterBytes && posterContentType) {
+      posterR2Key = `vfx/${id}/poster.jpg`;
+      await c.env.SCRIPTS_BUCKET.put(posterR2Key, posterBytes, {
+        httpMetadata: { contentType: posterContentType },
+        customMetadata: { vfxId: id, role: 'poster' },
+      });
+      writtenKeys.push(posterR2Key);
+    }
+
+    await c.env.DB.prepare(
+      `INSERT INTO vfx_clips (
+        id, title, description, author, filename, mime_type, r2_key, poster_r2_key,
+        byte_size, duration_sec, width, height, blend_hint, tags_json, status,
+        manage_token_hash, downloads_count, likes_count, created_at, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'published', ?, 0, 0, ?, ?)`,
     )
-    .run();
+      .bind(
+        id,
+        title,
+        description,
+        author,
+        safeName,
+        mimeType,
+        videoR2Key,
+        posterR2Key,
+        videoByteSize,
+        Math.round(durationSec * 100) / 100,
+        width,
+        height,
+        blendHint,
+        JSON.stringify(tags),
+        manageTokenHash,
+        now,
+        now,
+      )
+      .run();
+  } catch (err) {
+    await Promise.all(writtenKeys.map((k) => c.env.SCRIPTS_BUCKET.delete(k).catch(() => {})));
+    throw err;
+  }
 
   const clip = vfxRowToRecord({
     id,
@@ -185,7 +297,7 @@ vfxRoutes.post('/', async (c) => {
     mime_type: mimeType,
     r2_key: videoR2Key,
     poster_r2_key: posterR2Key,
-    byte_size: videoBytes.byteLength,
+    byte_size: videoByteSize,
     duration_sec: Math.round(durationSec * 100) / 100,
     width,
     height,
@@ -214,9 +326,18 @@ vfxRoutes.get('/:id/video', async (c) => {
 
   const rangeHeader = c.req.header('range') ?? null;
   const totalSize = Number(row.byte_size ?? 0);
-  const parsedRange = parseByteRange(rangeHeader, totalSize);
 
-  if (parsedRange) {
+  if (rangeHeader !== null) {
+    const parsedRange = parseByteRange(rangeHeader, totalSize);
+    if (!parsedRange) {
+      return new Response(null, {
+        status: 416,
+        headers: {
+          'Content-Range': `bytes */${totalSize}`,
+          'Accept-Ranges': 'bytes',
+        },
+      });
+    }
     const length = parsedRange.end - parsedRange.start + 1;
     const obj = await c.env.SCRIPTS_BUCKET.get(row.r2_key, {
       range: { offset: parsedRange.start, length },
@@ -257,9 +378,22 @@ vfxRoutes.get('/:id/poster', async (c) => {
   }
   const obj = await c.env.SCRIPTS_BUCKET.get(row.poster_r2_key);
   if (!obj) return c.notFound();
+  const storedMime = (obj.httpMetadata?.contentType || '').split(';')[0].trim().toLowerCase();
+  if (storedMime && !ALLOWED_POSTER_MIMES.has(storedMime)) {
+    return new Response(null, {
+      status: 415,
+      headers: {
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
+      },
+    });
+  }
+  const safePosterMime = storedMime && ALLOWED_POSTER_MIMES.has(storedMime) ? storedMime : 'image/jpeg';
   return new Response(obj.body, {
     headers: {
-      'Content-Type': obj.httpMetadata?.contentType || 'image/jpeg',
+      'Content-Type': safePosterMime,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
       'Cache-Control': 'public, max-age=86400',
     },
   });
@@ -275,6 +409,9 @@ vfxRoutes.get('/:id/download', async (c) => {
     return c.json({ error: '特效短片不存在或已隐藏' }, 404);
   }
 
+  const obj = await c.env.SCRIPTS_BUCKET.get(row.r2_key);
+  if (!obj) return c.json({ error: 'R2 视频文件丢失' }, 404);
+
   const inc = c.env.DB.prepare('UPDATE vfx_clips SET downloads_count = downloads_count + 1 WHERE id = ?')
     .bind(id)
     .run()
@@ -284,9 +421,6 @@ vfxRoutes.get('/:id/download', async (c) => {
   } catch {
     await inc;
   }
-
-  const obj = await c.env.SCRIPTS_BUCKET.get(row.r2_key);
-  if (!obj) return c.json({ error: 'R2 视频文件丢失' }, 404);
 
   return new Response(obj.body, {
     headers: {

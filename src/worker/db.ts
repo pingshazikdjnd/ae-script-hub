@@ -32,6 +32,8 @@ export interface Bindings {
   TURNSTILE_SECRET_KEY?: string;
   ADMIN_SECRET?: string;
   ALLOW_LOCAL_ADMIN?: string;
+  CF_ACCESS_TEAM_DOMAIN?: string;
+  CF_ACCESS_AUD?: string;
 }
 
 export interface DbScriptRow {
@@ -112,10 +114,55 @@ export interface DbVfxClipRow {
 export const UPLOAD_RATE_LIMIT = 5;
 export const UPLOAD_RATE_WINDOW_SEC = 600;
 
-let schemaReady = false;
+let schemaPromise: Promise<void> | null = null;
 
-export async function ensureSchema(db: D1Database): Promise<void> {
-  if (schemaReady) return;
+export function resetSchemaForTest(): void {
+  schemaPromise = null;
+}
+
+async function tryAddColumn(db: D1Database, sql: string): Promise<void> {
+  try {
+    await db.prepare(sql).run();
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (/duplicate column/i.test(msg)) {
+      return;
+    }
+    throw err;
+  }
+}
+
+export function isUniqueConstraintError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  return /unique/i.test(msg);
+}
+
+export function getBundleZipCacheKey(scriptId: string, versionStamp: string): string {
+  const safeStamp = versionStamp.replace(/[^a-zA-Z0-9._-]/g, '_');
+  return `scripts/${scriptId}/cache/bundle_${safeStamp}.zip`;
+}
+
+export async function deleteBundleZipCache(
+  bucket: R2Bucket,
+  scriptId: string,
+  knownStamp?: string,
+): Promise<void> {
+  if (knownStamp) {
+    await bucket.delete(getBundleZipCacheKey(scriptId, knownStamp)).catch(() => {});
+  }
+  if (typeof bucket.list === 'function') {
+    try {
+      const listed = await bucket.list({ prefix: `scripts/${scriptId}/cache/` });
+      if (listed.objects.length > 0) {
+        await Promise.all(listed.objects.map((obj) => bucket.delete(obj.key).catch(() => {})));
+      }
+    } catch {
+      // Ignore list errors during best-effort cache cleanup
+    }
+  }
+}
+
+async function runSchemaMigrations(db: D1Database): Promise<void> {
   await db
     .prepare(
       `CREATE TABLE IF NOT EXISTS scripts (
@@ -144,22 +191,10 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     )
     .run();
 
-  try {
-    await db.prepare(`ALTER TABLE scripts ADD COLUMN files_json TEXT NOT NULL DEFAULT '[]'`).run();
-  } catch {
-    // Already exists
-  }
-  try {
-    await db.prepare(`ALTER TABLE scripts ADD COLUMN manage_token_hash TEXT`).run();
-  } catch {
-    // Already exists
-  }
+  await tryAddColumn(db, `ALTER TABLE scripts ADD COLUMN files_json TEXT NOT NULL DEFAULT '[]'`);
+  await tryAddColumn(db, `ALTER TABLE scripts ADD COLUMN manage_token_hash TEXT`);
   for (const col of ['views_count', 'downloads_count', 'likes_count']) {
-    try {
-      await db.prepare(`ALTER TABLE scripts ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`).run();
-    } catch {
-      // Already exists
-    }
+    await tryAddColumn(db, `ALTER TABLE scripts ADD COLUMN ${col} INTEGER NOT NULL DEFAULT 0`);
   }
 
   await db
@@ -169,9 +204,18 @@ export async function ensureSchema(db: D1Database): Promise<void> {
         action TEXT NOT NULL,
         window_start INTEGER NOT NULL,
         count INTEGER NOT NULL DEFAULT 1,
+        expires_at INTEGER NOT NULL DEFAULT 0,
         PRIMARY KEY (ip_hash, action, window_start)
       )`,
     )
+    .run();
+
+  await tryAddColumn(db, `ALTER TABLE rate_limits ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0`);
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_rate_limits_window ON rate_limits(window_start)`)
+    .run();
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_rate_limits_expires ON rate_limits(expires_at)`)
     .run();
 
   await db
@@ -195,6 +239,13 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     .prepare(
       `CREATE INDEX IF NOT EXISTS idx_script_versions_script
        ON script_versions (script_id, version_number DESC)`,
+    )
+    .run();
+
+  await db
+    .prepare(
+      `CREATE UNIQUE INDEX IF NOT EXISTS idx_script_versions_uniq
+       ON script_versions (script_id, version_number)`,
     )
     .run();
 
@@ -257,14 +308,32 @@ export async function ensureSchema(db: D1Database): Promise<void> {
        ON vfx_clips (status, created_at DESC)`,
     )
     .run();
+}
 
-  schemaReady = true;
+export async function ensureSchema(db: D1Database): Promise<void> {
+  if (!schemaPromise) {
+    schemaPromise = runSchemaMigrations(db).catch((err) => {
+      schemaPromise = null;
+      throw err;
+    });
+  }
+  return schemaPromise;
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
 }
 
 export function normalizeStaticReport(
   raw: Partial<StaticScanReport>,
   filename: string,
 ): StaticScanReport {
+  const rawStats = raw.stats && typeof raw.stats === 'object' ? raw.stats : undefined;
   return {
     classification:
       raw.classification ??
@@ -276,29 +345,33 @@ export function normalizeStaticReport(
             ? 'privileged'
             : 'safe'),
     riskLevel: raw.riskLevel ?? 'low',
-    score: raw.score ?? 0,
-    parserMode: raw.parserMode ?? 'ast',
+    score: typeof raw.score === 'number' && Number.isFinite(raw.score) ? raw.score : 0,
+    parserMode: raw.parserMode === 'regex-fallback' ? 'regex-fallback' : 'ast',
     isJsxbin: Boolean(raw.isJsxbin),
-    permissions: raw.permissions ?? [],
-    requirements: raw.requirements ?? [],
-    scannedFiles: raw.scannedFiles ?? [filename],
-    findings: raw.findings ?? [],
-    stats: raw.stats ?? {
-      lines: 0,
-      bytes: 0,
-      hasScriptUI: false,
-      hasCompOps: false,
-      directives: [],
+    permissions: Array.isArray(raw.permissions) ? raw.permissions : [],
+    requirements: Array.isArray(raw.requirements) ? raw.requirements : [],
+    scannedFiles: Array.isArray(raw.scannedFiles) ? raw.scannedFiles : [filename],
+    findings: Array.isArray(raw.findings) ? raw.findings : [],
+    stats: {
+      lines: typeof rawStats?.lines === 'number' ? rawStats.lines : 0,
+      bytes: typeof rawStats?.bytes === 'number' ? rawStats.bytes : 0,
+      hasScriptUI: Boolean(rawStats?.hasScriptUI),
+      hasCompOps: Boolean(rawStats?.hasCompOps),
+      directives: Array.isArray(rawStats?.directives) ? rawStats.directives : [],
     },
   };
 }
 
 export function rowToRecord(row: DbScriptRow): ScriptRecord {
-  const parsedStatic = JSON.parse(row.static_report_json || '{}') as Partial<StaticScanReport>;
+  const rawStatic = safeJsonParse<Partial<StaticScanReport> | null>(row.static_report_json, null);
+  const parsedStatic = rawStatic && typeof rawStatic === 'object' ? rawStatic : {};
   const staticReport = normalizeStaticReport(parsedStatic, row.filename);
-  const aiAudit = row.ai_audit_json ? (JSON.parse(row.ai_audit_json) as AiAuditResult) : null;
-  const tags = JSON.parse(row.tags_json || '[]') as string[];
-  const files = JSON.parse(row.files_json || '[]') as BundleFileMeta[];
+  const rawAi = row.ai_audit_json ? safeJsonParse<AiAuditResult | null>(row.ai_audit_json, null) : null;
+  const aiAudit = rawAi && typeof rawAi === 'object' ? rawAi : null;
+  const rawTags = safeJsonParse<unknown>(row.tags_json, []);
+  const tags = Array.isArray(rawTags) ? rawTags.map(String) : [];
+  const rawFiles = safeJsonParse<unknown>(row.files_json, []);
+  const files = Array.isArray(rawFiles) ? (rawFiles as BundleFileMeta[]) : [];
 
   return {
     id: row.id,
@@ -335,9 +408,14 @@ export function rowToRecord(row: DbScriptRow): ScriptRecord {
 }
 
 export function sanitizeFilename(name: string, enforceJsx = false): string {
-  const base = name.split(/[\\/]/).pop() || 'file';
-  const cleaned = base.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_').slice(0, 80);
-  if (!cleaned) return enforceJsx ? 'script.jsx' : 'asset.bin';
+  const base = (name || '').split(/[\\/]/).pop() || '';
+  const cleaned = base
+    .replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_')
+    .replace(/^\.+/, '')
+    .slice(0, 80);
+  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    return enforceJsx ? 'script.jsx' : 'asset.bin';
+  }
   if (enforceJsx && !/\.(jsx|jsxbin|js)$/i.test(cleaned)) return `${cleaned}.jsx`;
   return cleaned;
 }
@@ -421,7 +499,7 @@ export async function deleteVfxClipAndFiles(env: Bindings, row: DbVfxClipRow): P
 
 export async function deleteScriptAndFiles(env: Bindings, row: DbScriptRow): Promise<void> {
   const record = rowToRecord(row);
-  const keys = new Set<string>([row.r2_key]);
+  const keys = new Set<string>([row.r2_key, `scripts/${row.id}/bundle/${row.filename}`]);
   for (const f of record.files ?? []) {
     if (f.r2Key) keys.add(f.r2Key);
   }
@@ -435,6 +513,7 @@ export async function deleteScriptAndFiles(env: Bindings, row: DbScriptRow): Pro
   } catch {
     // Non-fatal if versions table empty
   }
+  await deleteBundleZipCache(env.SCRIPTS_BUCKET, row.id, row.r2_key);
   await Promise.all(
     Array.from(keys).map((k) => env.SCRIPTS_BUCKET.delete(k).catch(() => {})),
   );

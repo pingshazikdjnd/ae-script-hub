@@ -41,7 +41,7 @@ async function canModerateFeedback(
       return true;
     }
   }
-  const admin = checkAdminAuth(req, env);
+  const admin = await checkAdminAuth(req, env);
   return admin.ok;
 }
 

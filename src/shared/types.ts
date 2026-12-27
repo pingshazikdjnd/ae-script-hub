@@ -298,6 +298,7 @@ export interface SandboxSnapshot {
   executionMs: number;
   isolationMode?: 'iframe-worker-csp' | 'worker';
   error?: string;
+  cancelled?: boolean;
 }
 
 export type UIEventPayload =

@@ -8,6 +8,27 @@ interface EmbedCodeModalProps {
   onClose: () => void;
 }
 
+export function escapeIframeTitleAttr(raw: string): string {
+  return String(raw ?? '')
+    .replace(/[\r\n]+/g, ' ')
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+export function buildEmbedIframeSnippet(
+  origin: string,
+  scriptId: string,
+  title: string,
+  viewMode: 'both' | 'comp' | 'ui',
+  height: number,
+): string {
+  const embedUrl = `${origin}/embed/${encodeURIComponent(scriptId)}?view=${viewMode}`;
+  return `<iframe src="${embedUrl}" width="100%" height="${height}" style="border:1px solid #282833;border-radius:12px;background:#111116;" loading="lazy" title="${escapeIframeTitleAttr(title)} - AE Script Hub"></iframe>`;
+}
+
 export const EmbedCodeModal: React.FC<EmbedCodeModalProps> = ({ open, script, onClose }) => {
   const [viewMode, setViewMode] = useState<'both' | 'comp' | 'ui'>('both');
   const [height, setHeight] = useState(520);
@@ -17,7 +38,7 @@ export const EmbedCodeModal: React.FC<EmbedCodeModalProps> = ({ open, script, on
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://ae-script-hub.example';
   const embedUrl = `${origin}/embed/${encodeURIComponent(script.id)}?view=${viewMode}`;
-  const iframeSnippet = `<iframe src="${embedUrl}" width="100%" height="${height}" style="border:1px solid #282833;border-radius:12px;background:#111116;" loading="lazy" title="${script.title.replace(/"/g, '&quot;')} - AE Script Hub"></iframe>`;
+  const iframeSnippet = buildEmbedIframeSnippet(origin, script.id, script.title, viewMode, height);
 
   const handleCopy = async () => {
     try {

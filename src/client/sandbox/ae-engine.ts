@@ -136,6 +136,10 @@ export function bootAeSandboxEngine(
   function parseResourceString(input: string): ParsedResNode | null {
     let i = 0;
     const len = input.length;
+    const MAX_DEPTH = 64;
+    const MAX_NODES = 2000;
+    let nodeCount = 0;
+    const FORBIDDEN_RES_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 
     function skipWs() {
       while (i < len) {
@@ -178,7 +182,8 @@ export function bootAeSandboxEngine(
       return out;
     }
 
-    function readValue(): unknown {
+    function readValue(depth: number): unknown {
+      if (depth > MAX_DEPTH || ++nodeCount > MAX_NODES) return undefined;
       skipWs();
       if (i >= len) return undefined;
       const ch = input[i];
@@ -187,14 +192,22 @@ export function bootAeSandboxEngine(
         i++;
         const arr: unknown[] = [];
         while (i < len) {
+          if (++nodeCount > MAX_NODES) break;
+          const iterStart = i;
           skipWs();
+          if (i >= len) break;
           if (input[i] === ']') {
             i++;
             break;
           }
-          arr.push(readValue());
+          const valStart = i;
+          const val = readValue(depth + 1);
+          if (i > valStart) {
+            arr.push(val);
+          }
           skipWs();
           if (input[i] === ',') i++;
+          if (i <= iterStart) i++;
         }
         return arr;
       }
@@ -202,18 +215,28 @@ export function bootAeSandboxEngine(
         i++;
         const obj: Record<string, unknown> = {};
         while (i < len) {
+          if (++nodeCount > MAX_NODES) break;
+          const iterStart = i;
           skipWs();
+          if (i >= len) break;
           if (input[i] === '}') {
             i++;
             break;
           }
           const k = input[i] === "'" || input[i] === '"' ? readString() : readIdent();
-          if (!k) break;
+          if (!k) {
+            i++;
+            continue;
+          }
           skipWs();
           if (input[i] === ':') i++;
-          obj[k] = readValue();
+          const val = readValue(depth + 1);
+          if (!FORBIDDEN_RES_KEYS.has(k)) {
+            obj[k] = val;
+          }
           skipWs();
           if (input[i] === ',') i++;
+          if (i <= iterStart) i++;
         }
         return obj;
       }
@@ -229,14 +252,19 @@ export function bootAeSandboxEngine(
       return word;
     }
 
-    function readNode(typeName: string): ParsedResNode {
+    function readNode(typeName: string, depth: number): ParsedResNode {
       skipWs();
       const props: Record<string, unknown> = {};
       const children: { key: string; node: ParsedResNode }[] = [];
-      if (input[i] !== '{') return { typeName, props, children };
+      if (depth > MAX_DEPTH || ++nodeCount > MAX_NODES || input[i] !== '{') {
+        return { typeName, props, children };
+      }
       i++; // consume '{'
       while (i < len) {
+        if (++nodeCount > MAX_NODES) break;
+        const iterStart = i;
         skipWs();
+        if (i >= len) break;
         if (input[i] === '}') {
           i++;
           break;
@@ -255,15 +283,19 @@ export function bootAeSandboxEngine(
           const maybeType = readIdent();
           skipWs();
           if (maybeType && input[i] === '{') {
-            const childNode = readNode(maybeType);
+            const childNode = readNode(maybeType, depth + 1);
             children.push({ key, node: childNode });
           } else {
             i = savePos;
-            props[key] = readValue();
+            const propVal = readValue(depth + 1);
+            if (!FORBIDDEN_RES_KEYS.has(key)) {
+              props[key] = propVal;
+            }
           }
         }
         skipWs();
         if (input[i] === ',') i++;
+        if (i <= iterStart) i++;
       }
       return { typeName, props, children };
     }
@@ -273,7 +305,7 @@ export function bootAeSandboxEngine(
     if (!rootType) return null;
     skipWs();
     if (input[i] !== '{') return null;
-    return readNode(rootType);
+    return readNode(rootType, 0);
   }
 
   // ---------- Runtime State ----------
@@ -285,6 +317,8 @@ export function bootAeSandboxEngine(
   let activeUiRoot: MockScriptUINode | null = null;
   let comps: MockComp[] = [];
   let activeComp: MockComp | null = null;
+  let activeAllowedImageUrl: ((u: unknown) => string | undefined) = () => undefined;
+  let activeAllowedVideoUrl: ((u: unknown) => string | undefined) = () => undefined;
 
   function pushLog(level: ConsoleEntry['level'], message: string) {
     logs.push({ level, message: String(message), timestamp: Date.now() });
@@ -419,12 +453,28 @@ export function bootAeSandboxEngine(
         this._selectionIndex = p.selection;
       }
 
+      const RESERVED_UI_NODE_KEYS = new Set([
+        '__proto__',
+        'constructor',
+        'prototype',
+        'children',
+        'toIR',
+        'add',
+        'layout',
+        '__id',
+        '__type',
+        'items',
+        'selection',
+      ]);
+
       for (const ch of res.children) {
         const childType = normalizeControlType(ch.node.typeName);
         const childNode = new MockScriptUINode(childType);
         childNode.applyResourceTree(ch.node);
         this.children.push(childNode);
-        this[ch.key] = childNode;
+        if (!RESERVED_UI_NODE_KEYS.has(ch.key) && !(ch.key in this)) {
+          this[ch.key] = childNode;
+        }
       }
     }
 
@@ -1137,8 +1187,8 @@ export function bootAeSandboxEngine(
         color: this.color,
         width: this.width,
         height: this.height,
-        imageDataUrl: this.imageDataUrl,
-        videoUrl: this.videoUrl,
+        imageDataUrl: activeAllowedImageUrl(this.imageDataUrl),
+        videoUrl: activeAllowedVideoUrl(this.videoUrl),
         videoDuration: vidDur,
         videoLoop,
         textData,
@@ -1232,6 +1282,8 @@ export function bootAeSandboxEngine(
             kind === 'video' && avItem?.duration && avItem.duration > 0
               ? Math.min(selfComp.duration, avItem.duration * Math.max(1, avItem.mainSource?.loop ?? 1))
               : avItem?.duration || selfComp.duration;
+          const rawImageUrl = activeAllowedImageUrl(avItem?.imageDataUrl);
+          const rawVideoUrl = activeAllowedVideoUrl(avItem?.videoUrl);
           const layer = new MockLayer(
             selfComp,
             kind,
@@ -1242,8 +1294,8 @@ export function bootAeSandboxEngine(
             layerDur,
             {
               color: [0.22, 0.25, 0.23],
-              imageDataUrl: avItem?.imageDataUrl,
-              videoUrl: avItem?.videoUrl,
+              imageDataUrl: rawImageUrl,
+              videoUrl: rawVideoUrl,
               videoDuration: avItem?.duration,
               width: avItem?.width || (kind === 'video' ? selfComp.width : 720),
               height: avItem?.height || (kind === 'video' ? selfComp.height : 720),
@@ -1430,6 +1482,31 @@ export function bootAeSandboxEngine(
     activeUiRoot = null;
     comps = [];
     activeComp = null;
+
+    const allowedVideoSet = new Set<string>();
+    const isSafeVid = (u: string) =>
+      u.indexOf('blob:') === 0 || (u.indexOf('/api/vfx/') === 0 || u.indexOf('/api/scripts/') === 0) && u.indexOf('..') === -1;
+    if (typeof virtualAssets?.videoUrl === 'string' && isSafeVid(virtualAssets.videoUrl)) {
+      allowedVideoSet.add(virtualAssets.videoUrl);
+    }
+    if (virtualAssets?.videos) {
+      const vals = Object.values(virtualAssets.videos);
+      for (let vi = 0; vi < vals.length; vi++) {
+        const vUrl = vals[vi]?.url;
+        if (typeof vUrl === 'string' && isSafeVid(vUrl)) allowedVideoSet.add(vUrl);
+      }
+    }
+    activeAllowedImageUrl = (u: unknown) => {
+      if (typeof u !== 'string' || !u) return undefined;
+      if (/^data:image\/svg/i.test(u) || /^(?:https?:|javascript:|\/\/|\.|\/)/i.test(u.trim())) return undefined;
+      if (/^data:image\/(png|jpeg|webp|gif);base64,/i.test(u.trim()) && !/[<>"']/.test(u)) return u;
+      if (virtualAssets?.coverDataUrl && u === virtualAssets.coverDataUrl && u.indexOf('blob:') === 0) return u;
+      return undefined;
+    };
+    activeAllowedVideoUrl = (u: unknown) => {
+      if (typeof u !== 'string' || !u) return undefined;
+      return allowedVideoSet.has(u) ? u : undefined;
+    };
 
     const { code, directives, isJsxbin } = preprocessExtendScript(source);
     if (directives.length > 0) {
@@ -1848,7 +1925,7 @@ export function bootAeSandboxEngine(
         'document',
         'parent',
         'top',
-        code,
+        `'use strict';\n${code}`,
       );
 
       fn.call(
