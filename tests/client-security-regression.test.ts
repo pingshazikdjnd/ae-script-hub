@@ -13,6 +13,7 @@ import {
 import {
   applyParentTransformChain,
   computeAudioSyncedCompTime,
+  detectSpectrumLayers,
   evalSafeExpression,
   formatTimecode,
   isAllowedRenderImageUrl,
@@ -864,5 +865,84 @@ describe('client security, concurrency & renderer regression suite', () => {
     const mergedScriptB = mergeVirtualAssets(bundledScriptB, nextUser, clearedOnSwitch);
     expect(mergedScriptB.coverDataUrl).toBe('data:image/png;base64,COVER_B');
     expect(mergedScriptB.lrcText).toBeUndefined();
+  });
+
+  it('defends against malformed non-object/null snapshot fields, invalid bgColor, and missing layer transforms', () => {
+    const wl = collectVirtualAssetWhitelist();
+
+    // Non-object root inputs safely return an empty valid snapshot
+    for (const badRoot of [null, undefined, 'invalid', 123, []]) {
+      const safe = sanitizeSnapshotAssets(badRoot as unknown as SandboxSnapshot, wl);
+      expect(safe.uiRoot).toBeNull();
+      expect(safe.comps).toEqual([]);
+      expect(safe.logs).toEqual([]);
+    }
+
+    // Malformed nested logs, comps, bgColor, and layers without valid transform
+    const malformed = {
+      uiRoot: null,
+      comps: [
+        null,
+        'not-a-comp',
+        {
+          id: 'c1',
+          layers: [
+            null,
+            'bad-layer',
+            { id: 'l1' }, // missing transform completely
+            { id: 'l2', name: 'partial', transform: { position: { value: [0, 0], keyframes: [] } } },
+            {
+              id: 'l3',
+              transform: makeLayerTransform([10, 20]),
+              imageDataUrl: 'https://evil.invalid/leak.png',
+            },
+          ],
+        },
+      ],
+      logs: [null, 42, { level: 'unknown', message: 123 }],
+    } as unknown as SandboxSnapshot;
+
+    const sanitized = sanitizeSnapshotAssets(malformed, wl);
+    expect(sanitized.uiRoot).toBeNull();
+    expect(sanitized.logs).toHaveLength(1);
+    expect(sanitized.logs[0]).toMatchObject({ level: 'info', message: '123', timestamp: 0 });
+    expect(sanitized.comps).toHaveLength(1);
+
+    const comp = sanitized.comps[0];
+    expect(comp.id).toBe('c1');
+    expect(comp.bgColor).toEqual([0.06, 0.07, 0.1]);
+    expect(comp.width).toBe(1920);
+    expect(comp.height).toBe(1080);
+    expect(comp.layers).toHaveLength(1);
+    expect(comp.layers[0].id).toBe('l3');
+    expect(comp.layers[0].name).toBe('Layer');
+    expect(comp.layers[0].imageDataUrl).toBeUndefined();
+
+    // Passing sanitized malformed comp into renderCompFrame must never throw TypeError
+    const mockCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      scale: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      fillStyle: '#000',
+      strokeStyle: '#fff',
+      lineWidth: 1,
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      filter: 'none',
+      setLineDash: vi.fn(),
+      beginPath: vi.fn(),
+      arc: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      stroke: vi.fn(),
+    } as unknown as CanvasRenderingContext2D;
+
+    expect(() =>
+      renderCompFrame(mockCtx, comp, 0, exprCtx, detectSpectrumLayers(comp), () => {}),
+    ).not.toThrow();
   });
 });

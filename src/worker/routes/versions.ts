@@ -4,6 +4,7 @@ import { SAMPLE_SCRIPTS } from '../../shared/sample-scripts.ts';
 import type { ScriptDetail, ScriptStatus, ScriptVersionRecord } from '../../shared/types.ts';
 import { runWorkersAiAudit } from '../ai-auditor.ts';
 import {
+  cleanupPendingVersionSnapshot,
   deleteBundleZipCache,
   ensureSchema,
   isUniqueConstraintError,
@@ -309,8 +310,7 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
       )
       .run();
   } catch (err) {
-    await c.env.DB.prepare('DELETE FROM script_versions WHERE id = ?').bind(nextVerId).run().catch(() => {});
-    await c.env.SCRIPTS_BUCKET.delete(nextVerKey).catch(() => {});
+    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
     throw err;
   }
 
@@ -319,11 +319,11 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
       .bind(id)
       .first<{ status: string }>();
     if (!latestRow) {
-      await c.env.DB.prepare('DELETE FROM script_versions WHERE id = ?').bind(nextVerId).run().catch(() => {});
-      await c.env.SCRIPTS_BUCKET.delete(nextVerKey).catch(() => {});
+      await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
       return c.json({ error: '脚本不存在' }, 404);
     }
     if (latestRow.status === 'rejected') {
+      await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
       return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
     }
     return c.json({ error: '检测到并发版本更新，当前已有更新版本生效，请刷新后重试。' }, 409);

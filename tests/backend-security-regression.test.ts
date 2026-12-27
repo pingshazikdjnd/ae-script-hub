@@ -1315,4 +1315,268 @@ describe('backend security & data consistency regression suite', () => {
       expect(posterRes.headers.get('content-type')).toBe('image/jpeg');
     }
   });
+
+  it('preserves concurrent auditTask updates and r2_key on metadata-only PATCH', async () => {
+    let resolveUploadAi!: (val: { response: string }) => void;
+    let aiCallCount = 0;
+
+    const h = createTestHarness({
+      AI: {
+        run() {
+          aiCallCount++;
+          if (aiCallCount === 1) {
+            return new Promise<{ response: string }>((resolve) => {
+              resolveUploadAi = resolve;
+            });
+          }
+          return Promise.resolve({
+            response: JSON.stringify({
+              verdict: 'safe',
+              confidence: 0.99,
+              summary: 'Source v2 AI Summary',
+              tags: ['V2'],
+              reasons: ['clean'],
+            }),
+          });
+        },
+      },
+    });
+
+    const pendingWaitUntil: Promise<unknown>[] = [];
+    const execCtx = {
+      waitUntil(p: Promise<unknown>) {
+        pendingWaitUntil.push(p);
+      },
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+
+    const upRes = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Initial Title',
+          description: '',
+          filename: 'meta.jsx',
+          source: 'var v1 = 1;',
+        }),
+      }),
+      h.env,
+      execCtx,
+    );
+    expect(upRes.status).toBe(201);
+    const { script, manageToken } = (await upRes.json()) as {
+      script: { id: string };
+      manageToken: string;
+    };
+
+    const waitUntilSelectRow = (): { release: (jsonPayload: string) => void; promise: Promise<Response> } => {
+      let streamController!: ReadableStreamDefaultController<Uint8Array>;
+      const bodyStream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          streamController = controller;
+        },
+      });
+      const promise = app.fetch(
+        new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', 'X-Manage-Token': manageToken },
+          body: bodyStream,
+          duplex: 'half',
+        } as RequestInit),
+        h.env,
+        execCtx,
+      );
+      return {
+        promise,
+        release(jsonPayload: string) {
+          streamController.enqueue(new TextEncoder().encode(jsonPayload));
+          streamController.close();
+        },
+      };
+    };
+
+    // Part A: Metadata PATCH reads row while status='auditing', then auditTask finishes BEFORE PATCH UPDATE runs
+    let metaPatchStartedReadingBody = false;
+    h.setSqlHook((sql) => {
+      if (sql === 'SELECT * FROM scripts WHERE id = ?') {
+        metaPatchStartedReadingBody = true;
+      }
+    });
+
+    const metaPatch1 = waitUntilSelectRow();
+    // Yield until PATCH finishes DB auth select and suspends reading body
+    for (let i = 0; i < 20 && !metaPatchStartedReadingBody; i++) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    h.setSqlHook(null);
+    expect(metaPatchStartedReadingBody).toBe(true);
+
+    // Finish auditTask while metaPatch1 is still suspended
+    resolveUploadAi({
+      response: JSON.stringify({
+        verdict: 'safe',
+        confidence: 0.96,
+        summary: 'AI Completed During Meta Patch',
+        tags: ['CLEAN'],
+        reasons: ['ok'],
+      }),
+    });
+    await Promise.all(pendingWaitUntil);
+
+    // Now release metaPatch1 body with ONLY title (omits description & source)
+    metaPatch1.release(JSON.stringify({ title: 'Meta Title Only' }));
+    const metaPatch1Res = await metaPatch1.promise;
+    expect(metaPatch1Res.status).toBe(200);
+    const metaPatch1Json = (await metaPatch1Res.json()) as {
+      script: { title: string; description: string; status: string; aiAudit: { summary: string } | null };
+    };
+    expect(metaPatch1Json.script.title).toBe('Meta Title Only');
+    expect(metaPatch1Json.script.status).toBe('published');
+    expect(metaPatch1Json.script.description).toBe('AI Completed During Meta Patch');
+    expect(metaPatch1Json.script.aiAudit?.summary).toBe('AI Completed During Meta Patch');
+
+    const dbRowAfterA = h.rawDb
+      .prepare('SELECT title, description, status, ai_audit_json FROM scripts WHERE id = ?')
+      .get(script.id) as { title: string; description: string; status: string; ai_audit_json: string };
+    expect(dbRowAfterA.title).toBe('Meta Title Only');
+    expect(dbRowAfterA.status).toBe('published');
+    expect(dbRowAfterA.description).toBe('AI Completed During Meta Patch');
+    expect(dbRowAfterA.ai_audit_json).toContain('AI Completed During Meta Patch');
+
+    // Part B: Metadata PATCH races with a concurrent source PATCH -> scripts.r2_key must not regress
+    let metaPatch2ReadRow = false;
+    h.setSqlHook((sql) => {
+      if (sql === 'SELECT * FROM scripts WHERE id = ?') {
+        metaPatch2ReadRow = true;
+      }
+    });
+    const metaPatch2 = waitUntilSelectRow();
+    for (let i = 0; i < 20 && !metaPatch2ReadRow; i++) {
+      await new Promise((r) => setTimeout(r, 2));
+    }
+    h.setSqlHook(null);
+    expect(metaPatch2ReadRow).toBe(true);
+
+    const srcPatchRes = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Manage-Token': manageToken },
+        body: JSON.stringify({ source: 'var v2 = 2;', versionLabel: 'v2.0' }),
+      }),
+      h.env,
+      execCtx,
+    );
+    expect(srcPatchRes.status).toBe(200);
+    const v2Row = h.rawDb.prepare('SELECT r2_key FROM scripts WHERE id = ?').get(script.id) as { r2_key: string };
+    expect(v2Row.r2_key).toContain('/versions/');
+
+    metaPatch2.release(JSON.stringify({ title: 'Title While Source Updated' }));
+    const metaPatch2Res = await metaPatch2.promise;
+    expect(metaPatch2Res.status).toBe(200);
+    const metaPatch2Json = (await metaPatch2Res.json()) as {
+      script: { title: string; source: string; aiAudit: { summary: string } | null };
+    };
+    expect(metaPatch2Json.script.title).toBe('Title While Source Updated');
+    expect(metaPatch2Json.script.source).toBe('var v2 = 2;');
+    expect(metaPatch2Json.script.aiAudit?.summary).toBe('Source v2 AI Summary');
+
+    const finalRow = h.rawDb.prepare('SELECT r2_key FROM scripts WHERE id = ?').get(script.id) as { r2_key: string };
+    expect(finalRow.r2_key).toBe(v2Row.r2_key);
+  });
+
+  it('cleans up pending script_versions and R2 snapshots when concurrent admin rejection causes 403 on PATCH or rollback', async () => {
+    const h = createTestHarness();
+
+    const upRes = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Reject Cleanup Target',
+          filename: 'cleanup.jsx',
+          source: 'var v1 = 1;',
+        }),
+      }),
+      h.env,
+    );
+    expect(upRes.status).toBe(201);
+    const { script, manageToken } = (await upRes.json()) as {
+      script: { id: string };
+      manageToken: string;
+    };
+
+    // Advance to v2 so script_versions already has [v1, v2]
+    const v2Res = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Manage-Token': manageToken },
+        body: JSON.stringify({ source: 'var v2 = 2;', versionLabel: 'v2.0' }),
+      }),
+      h.env,
+    );
+    expect(v2Res.status).toBe(200);
+
+    const v1Row = h.rawDb
+      .prepare('SELECT id FROM script_versions WHERE script_id = ? AND version_number = 1')
+      .get(script.id) as { id: string };
+
+    const versionsCountBefore = (
+      h.rawDb.prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?').get(script.id) as { c: number }
+    ).c;
+    const r2KeysBefore = Array.from(h.r2Store.keys()).sort();
+
+    // 1. Concurrent admin reject between PATCH's script_versions insert and UPDATE scripts
+    let rejectedDuringPatch = false;
+    h.setSqlHook((sql) => {
+      if (!rejectedDuringPatch && sql.includes('UPDATE scripts') && sql.includes('MAX(version_number)')) {
+        rejectedDuringPatch = true;
+        h.rawDb.prepare(`UPDATE scripts SET status = 'rejected' WHERE id = ?`).run(script.id);
+      }
+    });
+
+    const patchRes = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Manage-Token': manageToken },
+        body: JSON.stringify({ source: 'var v3_ghost = 3;', versionLabel: 'v3.0' }),
+      }),
+      h.env,
+    );
+    h.setSqlHook(null);
+
+    expect(rejectedDuringPatch).toBe(true);
+    expect(patchRes.status).toBe(403);
+    expect(
+      (h.rawDb.prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?').get(script.id) as { c: number }).c,
+    ).toBe(versionsCountBefore);
+    expect(Array.from(h.r2Store.keys()).sort()).toEqual(r2KeysBefore);
+
+    // 2. Restore published status and test concurrent admin reject during rollback
+    h.rawDb.prepare(`UPDATE scripts SET status = 'published' WHERE id = ?`).run(script.id);
+
+    let rejectedDuringRollback = false;
+    h.setSqlHook((sql) => {
+      if (!rejectedDuringRollback && sql.includes('UPDATE scripts') && sql.includes('MAX(version_number)')) {
+        rejectedDuringRollback = true;
+        h.rawDb.prepare(`UPDATE scripts SET status = 'rejected' WHERE id = ?`).run(script.id);
+      }
+    });
+
+    const rollbackRes = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/versions/${v1Row.id}/rollback`, {
+        method: 'POST',
+        headers: { 'X-Manage-Token': manageToken },
+      }),
+      h.env,
+    );
+    h.setSqlHook(null);
+
+    expect(rejectedDuringRollback).toBe(true);
+    expect(rollbackRes.status).toBe(403);
+    expect(
+      (h.rawDb.prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?').get(script.id) as { c: number }).c,
+    ).toBe(versionsCountBefore);
+    expect(Array.from(h.r2Store.keys()).sort()).toEqual(r2KeysBefore);
+  });
 });

@@ -1,4 +1,8 @@
 import type {
+  CompIR,
+  ConsoleEntry,
+  LayerIR,
+  LayerTransformIR,
   SandboxSnapshot,
   ScriptUINode,
   UIEventPayload,
@@ -92,9 +96,85 @@ export function collectVirtualAssetWhitelist(virtualAssets?: VirtualAssetsInput)
   return { imageUrls, videoUrls };
 }
 
+const DEFAULT_BG_COLOR: [number, number, number] = [0.06, 0.07, 0.1];
+
+function isRecordObject(val: unknown): val is Record<string, unknown> {
+  return Boolean(val && typeof val === 'object' && !Array.isArray(val));
+}
+
 function clampFiniteNumber(val: unknown, min: number, max: number, fallback: number): number {
   const n = typeof val === 'number' && Number.isFinite(val) ? val : fallback;
   return Math.max(min, Math.min(max, n));
+}
+
+function sanitizeBgColor(val: unknown): [number, number, number] {
+  if (
+    Array.isArray(val) &&
+    val.length === 3 &&
+    typeof val[0] === 'number' &&
+    Number.isFinite(val[0]) &&
+    typeof val[1] === 'number' &&
+    Number.isFinite(val[1]) &&
+    typeof val[2] === 'number' &&
+    Number.isFinite(val[2])
+  ) {
+    return [val[0], val[1], val[2]];
+  }
+  return [...DEFAULT_BG_COLOR];
+}
+
+function isValidVec2Tuple(val: unknown): boolean {
+  return (
+    Array.isArray(val) &&
+    val.length >= 2 &&
+    typeof val[0] === 'number' &&
+    Number.isFinite(val[0]) &&
+    typeof val[1] === 'number' &&
+    Number.isFinite(val[1])
+  );
+}
+
+function isValidAnimatedNumberProp(prop: unknown): boolean {
+  return (
+    isRecordObject(prop) &&
+    typeof prop.value === 'number' &&
+    Number.isFinite(prop.value) &&
+    Array.isArray(prop.keyframes) &&
+    prop.keyframes.every(
+      (kf) =>
+        isRecordObject(kf) &&
+        typeof kf.time === 'number' &&
+        Number.isFinite(kf.time) &&
+        typeof kf.value === 'number' &&
+        Number.isFinite(kf.value),
+    )
+  );
+}
+
+function isValidAnimatedVec2Prop(prop: unknown): boolean {
+  return (
+    isRecordObject(prop) &&
+    isValidVec2Tuple(prop.value) &&
+    Array.isArray(prop.keyframes) &&
+    prop.keyframes.every(
+      (kf) =>
+        isRecordObject(kf) &&
+        typeof kf.time === 'number' &&
+        Number.isFinite(kf.time) &&
+        isValidVec2Tuple(kf.value),
+    )
+  );
+}
+
+function isValidLayerTransform(transform: unknown): transform is LayerTransformIR {
+  if (!isRecordObject(transform)) return false;
+  return (
+    isValidAnimatedVec2Prop(transform.anchorPoint) &&
+    isValidAnimatedVec2Prop(transform.position) &&
+    isValidAnimatedVec2Prop(transform.scale) &&
+    isValidAnimatedNumberProp(transform.rotation) &&
+    isValidAnimatedNumberProp(transform.opacity)
+  );
 }
 
 function sanitizeUiTree(root: ScriptUINode | null | undefined): ScriptUINode | null {
@@ -126,48 +206,109 @@ export function sanitizeSnapshotAssets(
   snapshot: SandboxSnapshot,
   whitelist: AssetUrlWhitelist,
 ): SandboxSnapshot {
+  if (!isRecordObject(snapshot)) {
+    return {
+      uiRoot: null,
+      comps: [],
+      activeCompId: null,
+      logs: [],
+      executionMs: 0,
+      isolationMode: 'iframe-worker-csp',
+    };
+  }
+
   const safeUiRoot = sanitizeUiTree(snapshot.uiRoot);
-  const safeLogs = Array.isArray(snapshot.logs)
-    ? snapshot.logs.slice(-MAX_SNAPSHOT_LOGS)
+  const safeLogs: ConsoleEntry[] = Array.isArray(snapshot.logs)
+    ? snapshot.logs
+        .filter((entry): entry is ConsoleEntry => isRecordObject(entry))
+        .slice(-MAX_SNAPSHOT_LOGS)
+        .map((entry) => ({
+          ...entry,
+          level:
+            entry.level === 'info' ||
+            entry.level === 'warn' ||
+            entry.level === 'error' ||
+            entry.level === 'security'
+              ? entry.level
+              : 'info',
+          message: typeof entry.message === 'string' ? entry.message : String(entry.message ?? ''),
+          timestamp:
+            typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp)
+              ? entry.timestamp
+              : 0,
+        }))
     : [];
-  const safeComps = Array.isArray(snapshot.comps)
-    ? snapshot.comps.slice(0, MAX_SNAPSHOT_COMPS).map((comp) => ({
-        ...comp,
-        width: Math.round(clampFiniteNumber(comp.width, 160, 3840, 1920)),
-        height: Math.round(clampFiniteNumber(comp.height, 90, 2160, 1080)),
-        duration: clampFiniteNumber(comp.duration, 0.5, 360, 10),
-        frameRate: clampFiniteNumber(comp.frameRate, 12, 60, 30),
-        layers: Array.isArray(comp.layers)
-          ? comp.layers.slice(0, MAX_COMP_LAYERS).map((layer) => {
-              let safeImage: string | undefined = undefined;
-              if (typeof layer.imageDataUrl === 'string' && layer.imageDataUrl) {
-                if (
-                  isWhitelistedImageScheme(layer.imageDataUrl) &&
-                  (SAFE_DATA_IMAGE_URL_RE.test(layer.imageDataUrl.trim()) ||
-                    whitelist.imageUrls.has(layer.imageDataUrl))
-                ) {
-                  safeImage = layer.imageDataUrl;
-                }
-              }
-              const safeVideo =
-                typeof layer.videoUrl === 'string' && whitelist.videoUrls.has(layer.videoUrl)
-                  ? layer.videoUrl
-                  : undefined;
-              return {
-                ...layer,
-                imageDataUrl: safeImage,
-                videoUrl: safeVideo,
-              };
-            })
-          : [],
-      }))
+
+  const safeComps: CompIR[] = Array.isArray(snapshot.comps)
+    ? snapshot.comps
+        .filter((comp): comp is CompIR => isRecordObject(comp))
+        .slice(0, MAX_SNAPSHOT_COMPS)
+        .map((comp) => {
+          const safeDuration = clampFiniteNumber(comp.duration, 0.5, 360, 10);
+          const safeLayers: LayerIR[] = Array.isArray(comp.layers)
+            ? comp.layers
+                .filter(
+                  (layer): layer is LayerIR =>
+                    isRecordObject(layer) && isValidLayerTransform(layer.transform),
+                )
+                .slice(0, MAX_COMP_LAYERS)
+                .map((layer) => {
+                  let safeImage: string | undefined = undefined;
+                  if (typeof layer.imageDataUrl === 'string' && layer.imageDataUrl) {
+                    if (
+                      isWhitelistedImageScheme(layer.imageDataUrl) &&
+                      (SAFE_DATA_IMAGE_URL_RE.test(layer.imageDataUrl.trim()) ||
+                        whitelist.imageUrls.has(layer.imageDataUrl))
+                    ) {
+                      safeImage = layer.imageDataUrl;
+                    }
+                  }
+                  const safeVideo =
+                    typeof layer.videoUrl === 'string' && whitelist.videoUrls.has(layer.videoUrl)
+                      ? layer.videoUrl
+                      : undefined;
+                  return {
+                    ...layer,
+                    id: typeof layer.id === 'string' && layer.id ? layer.id : 'layer',
+                    name: typeof layer.name === 'string' ? layer.name : 'Layer',
+                    enabled: typeof layer.enabled === 'boolean' ? layer.enabled : true,
+                    inPoint:
+                      typeof layer.inPoint === 'number' && Number.isFinite(layer.inPoint)
+                        ? layer.inPoint
+                        : 0,
+                    outPoint:
+                      typeof layer.outPoint === 'number' && Number.isFinite(layer.outPoint)
+                        ? layer.outPoint
+                        : safeDuration,
+                    imageDataUrl: safeImage,
+                    videoUrl: safeVideo,
+                  };
+                })
+            : [];
+          return {
+            ...comp,
+            id: typeof comp.id === 'string' && comp.id ? comp.id : 'comp',
+            name: typeof comp.name === 'string' ? comp.name : 'Comp',
+            width: Math.round(clampFiniteNumber(comp.width, 160, 3840, 1920)),
+            height: Math.round(clampFiniteNumber(comp.height, 90, 2160, 1080)),
+            duration: safeDuration,
+            frameRate: clampFiniteNumber(comp.frameRate, 12, 60, 30),
+            bgColor: sanitizeBgColor(comp.bgColor),
+            layers: safeLayers,
+          };
+        })
     : [];
 
   return {
     ...snapshot,
     uiRoot: safeUiRoot,
-    logs: safeLogs,
     comps: safeComps,
+    activeCompId: typeof snapshot.activeCompId === 'string' ? snapshot.activeCompId : null,
+    logs: safeLogs,
+    executionMs:
+      typeof snapshot.executionMs === 'number' && Number.isFinite(snapshot.executionMs)
+        ? snapshot.executionMs
+        : 0,
   };
 }
 

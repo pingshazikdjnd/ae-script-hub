@@ -129,23 +129,18 @@ export const App: React.FC = () => {
   audioObjectUrlRef.current = audioObjectUrl;
   const activeScriptIdRef = useRef<string>(activeScript.id);
   activeScriptIdRef.current = activeScript.id;
+  const editorSourceRef = useRef<string>(editorSource);
+  editorSourceRef.current = editorSource;
+  const isAdminRouteRef = useRef<boolean>(isAdminRoute);
+  isAdminRouteRef.current = isAdminRoute;
 
   const mountedRef = useRef(true);
   const studioInitializedRef = useRef(false);
+  const pendingAdminScriptIdRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
   const execSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
   const sandboxRef = useRef<AeSandboxClient | null>(null);
-
-  useEffect(() => {
-    if (embedScriptId || isAdminRoute) return;
-    const client = new AeSandboxClient();
-    sandboxRef.current = client;
-    return () => {
-      client.dispose();
-      sandboxRef.current = null;
-    };
-  }, [embedScriptId, isAdminRoute]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -284,15 +279,31 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (embedScriptId || isAdminRoute) return;
-    if (studioInitializedRef.current) return;
-    studioInitializedRef.current = true;
-    const deepId = parseScriptIdFromPath(window.location.pathname);
-    if (deepId) {
-      void loadScriptById(deepId, false);
+    const client = new AeSandboxClient();
+    sandboxRef.current = client;
+
+    const pendingAdminTarget = pendingAdminScriptIdRef.current;
+    if (pendingAdminTarget) {
+      pendingAdminScriptIdRef.current = null;
+      studioInitializedRef.current = true;
+      void loadScriptById(pendingAdminTarget, false);
+    } else if (studioInitializedRef.current) {
+      void executeSource(editorSourceRef.current, effectiveVirtualAssetsRef.current);
     } else {
-      void loadScriptById(activeScriptIdRef.current, false);
+      studioInitializedRef.current = true;
+      const deepId = parseScriptIdFromPath(window.location.pathname);
+      if (deepId) {
+        void loadScriptById(deepId, false);
+      } else {
+        void loadScriptById(activeScriptIdRef.current, false);
+      }
     }
-  }, [embedScriptId, isAdminRoute, loadScriptById]);
+
+    return () => {
+      client.dispose();
+      sandboxRef.current = null;
+    };
+  }, [embedScriptId, isAdminRoute, loadScriptById, executeSource]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -304,14 +315,21 @@ export const App: React.FC = () => {
         setIsVfxRoute(false);
         return;
       }
-      setIsAdminRoute(false);
       if (window.location.pathname === '/vfx') {
+        setIsAdminRoute(false);
         setIsVfxRoute(true);
         return;
       }
       setIsVfxRoute(false);
       const id = parseScriptIdFromPath(window.location.pathname);
-      void loadScriptById(id || SAMPLE_SCRIPTS[0].id, false);
+      const targetId = id || SAMPLE_SCRIPTS[0].id;
+      if (isAdminRouteRef.current) {
+        pendingAdminScriptIdRef.current = targetId;
+        setIsAdminRoute(false);
+        return;
+      }
+      setIsAdminRoute(false);
+      void loadScriptById(targetId, false);
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -643,16 +661,14 @@ export const App: React.FC = () => {
       <AdminDashboard
         onBackToStudio={(openScriptId) => {
           if (openScriptId) {
-            studioInitializedRef.current = true;
+            pendingAdminScriptIdRef.current = openScriptId;
             window.history.pushState(null, '', `/s/${encodeURIComponent(openScriptId)}`);
             setIsAdminRoute(false);
-            void loadScriptById(openScriptId, false);
           } else {
             const targetId = activeScriptIdRef.current;
             window.history.pushState(null, '', `/s/${encodeURIComponent(targetId)}`);
             setIsAdminRoute(false);
           }
-          void fetchScriptsList();
         }}
       />
     );

@@ -490,6 +490,22 @@ export function vfxRowToRecord(row: DbVfxClipRow): VfxClipRecord {
   };
 }
 
+export async function cleanupPendingVersionSnapshot(
+  env: Pick<Bindings, 'DB' | 'SCRIPTS_BUCKET'>,
+  versionId: string | null | undefined,
+  versionKey: string | null | undefined,
+): Promise<void> {
+  if (versionId) {
+    await env.DB.prepare('DELETE FROM script_versions WHERE id = ?')
+      .bind(versionId)
+      .run()
+      .catch(() => {});
+  }
+  if (versionKey) {
+    await env.SCRIPTS_BUCKET.delete(versionKey).catch(() => {});
+  }
+}
+
 export async function deleteVfxClipAndFiles(env: Bindings, row: DbVfxClipRow): Promise<void> {
   const keys = [row.r2_key];
   if (row.poster_r2_key) keys.push(row.poster_r2_key);

@@ -11,6 +11,7 @@ import type {
 import { runWorkersAiAudit } from '../ai-auditor.ts';
 import {
   base64ToUint8Array,
+  cleanupPendingVersionSnapshot,
   deleteBundleZipCache,
   deleteScriptAndFiles,
   ensureSchema,
@@ -764,25 +765,25 @@ scriptsRoutes.patch('/:id', async (c) => {
   const companionJsFiles: CompanionJsInput[] = [];
   const companionSources: Record<string, string> = {};
   let companionsBytes = 0;
-  for (const f of record.files ?? []) {
-    if (f.role !== 'entry') {
-      companionsBytes += Number(f.byteSize || 0);
-    }
-    if (f.role === 'companion_js' && f.r2Key) {
-      const obj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
-      if (obj) {
-        const txt = await obj.text();
-        companionJsFiles.push({ name: f.name, source: txt });
-        companionSources[f.name] = txt;
-      }
-    }
-  }
 
   let createdVersionId: string | null = null;
   let createdVersionKey: string | null = null;
   let assignedVerNum: number | null = null;
 
   if (parsed.data.source !== undefined) {
+    for (const f of record.files ?? []) {
+      if (f.role !== 'entry') {
+        companionsBytes += Number(f.byteSize || 0);
+      }
+      if (f.role === 'companion_js' && f.r2Key) {
+        const obj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
+        if (obj) {
+          const txt = await obj.text();
+          companionJsFiles.push({ name: f.name, source: txt });
+          companionSources[f.name] = txt;
+        }
+      }
+    }
     // Ensure legacy scripts have a preserved v1 snapshot before switching r2_key
     const existingCountRow = await c.env.DB.prepare(
       'SELECT COUNT(*) as cnt FROM script_versions WHERE script_id = ?',
@@ -910,9 +911,6 @@ scriptsRoutes.patch('/:id', async (c) => {
         ...nextFiles,
       ];
     }
-  } else {
-    const obj = await c.env.SCRIPTS_BUCKET.get(row.r2_key);
-    source = obj ? await obj.text() : '';
   }
 
   let updateResult: D1Result;
@@ -946,35 +944,16 @@ scriptsRoutes.patch('/:id', async (c) => {
     } else {
       updateResult = await c.env.DB.prepare(
         `UPDATE scripts
-         SET title = ?, description = ?, r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
-             static_report_json = ?, ai_audit_json = ?, files_json = ?,
-             has_script_ui = ?, has_comp_preview = ?, updated_at = ?
+         SET title = COALESCE(?, title),
+             description = COALESCE(?, description),
+             updated_at = ?
          WHERE id = ? AND status != 'rejected'`,
       )
-        .bind(
-          nextTitle,
-          nextDesc,
-          nextR2Key,
-          nextByteSize,
-          nextStatus,
-          staticReport.riskLevel,
-          JSON.stringify(staticReport),
-          aiAudit ? JSON.stringify(aiAudit) : null,
-          JSON.stringify(nextFiles),
-          nextHasScriptUI ? 1 : 0,
-          nextHasCompPreview ? 1 : 0,
-          now,
-          id,
-        )
+        .bind(parsed.data.title ?? null, parsed.data.description ?? null, now, id)
         .run();
     }
   } catch (err) {
-    if (createdVersionId) {
-      await c.env.DB.prepare('DELETE FROM script_versions WHERE id = ?').bind(createdVersionId).run().catch(() => {});
-    }
-    if (createdVersionKey) {
-      await c.env.SCRIPTS_BUCKET.delete(createdVersionKey).catch(() => {});
-    }
+    await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey);
     throw err;
   }
 
@@ -983,23 +962,43 @@ scriptsRoutes.patch('/:id', async (c) => {
       .bind(id)
       .first<{ status: string }>();
     if (!latestRow) {
-      if (createdVersionId) {
-        await c.env.DB.prepare('DELETE FROM script_versions WHERE id = ?').bind(createdVersionId).run().catch(() => {});
-      }
-      if (createdVersionKey) {
-        await c.env.SCRIPTS_BUCKET.delete(createdVersionKey).catch(() => {});
-      }
+      await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey);
       return c.json({ error: '脚本不存在' }, 404);
     }
     if (latestRow.status === 'rejected') {
+      await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey);
       return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
     }
     return c.json({ error: '检测到并发版本更新，当前已有更新版本生效，请刷新后重试。' }, 409);
   }
 
-  if (parsed.data.source !== undefined) {
-    await deleteBundleZipCache(c.env.SCRIPTS_BUCKET, id, row.r2_key);
+  if (parsed.data.source === undefined) {
+    const freshRow = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<DbScriptRow>();
+    if (!freshRow) {
+      return c.json({ error: '脚本不存在' }, 404);
+    }
+    const freshRecord = rowToRecord(freshRow);
+    const freshObj = await c.env.SCRIPTS_BUCKET.get(freshRow.r2_key);
+    const freshSource = freshObj ? await freshObj.text() : '';
+    const freshCompanionSources: Record<string, string> = {};
+    for (const f of freshRecord.files ?? []) {
+      if (f.role === 'companion_js' && f.r2Key) {
+        const compObj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
+        if (compObj) freshCompanionSources[f.name] = await compObj.text();
+      }
+    }
+    const updated: ScriptDetail = {
+      ...freshRecord,
+      source: freshSource,
+      companionSources:
+        Object.keys(freshCompanionSources).length > 0 ? freshCompanionSources : undefined,
+    };
+    return c.json({ script: updated });
   }
+
+  await deleteBundleZipCache(c.env.SCRIPTS_BUCKET, id, row.r2_key);
 
   const updated: ScriptDetail = {
     ...record,
@@ -1014,7 +1013,7 @@ scriptsRoutes.patch('/:id', async (c) => {
     hasScriptUI: nextHasScriptUI,
     hasCompPreview: nextHasCompPreview,
     updatedAt: now,
-    source,
+    source: source!,
     companionSources: Object.keys(companionSources).length > 0 ? companionSources : undefined,
   };
   return c.json({ script: updated });
