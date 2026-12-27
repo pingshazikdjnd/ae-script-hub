@@ -275,11 +275,91 @@ describe('worker security primitives', () => {
     expect((await checkAdminAuth(secretReq, { ADMIN_SECRET: 'super-secret' })).ok).toBe(true);
     expect((await checkAdminAuth(secretReq, { ADMIN_SECRET: 'other-secret' })).ok).toBe(false);
 
-    // Allows localhost dev when ALLOW_LOCAL_ADMIN is true and ADMIN_SECRET is unset
+    // Allows localhost dev ONLY when ALLOW_LOCAL_ADMIN is true and BOTH ADMIN_SECRET and Access are unset
     const localReq = new Request('http://localhost:5173/api/admin/scripts');
     expect((await checkAdminAuth(localReq, { ALLOW_LOCAL_ADMIN: 'true' })).method).toBe('local-dev');
     expect(
       (await checkAdminAuth(localReq, { ALLOW_LOCAL_ADMIN: 'true', ADMIN_SECRET: 'locked' })).ok,
+    ).toBe(false);
+    expect(
+      (
+        await checkAdminAuth(localReq, {
+          ALLOW_LOCAL_ADMIN: 'true',
+          CF_ACCESS_TEAM_DOMAIN: 'myteam.cloudflareaccess.com',
+          CF_ACCESS_AUD: 'aud-tag-123',
+        })
+      ).ok,
+    ).toBe(false);
+
+    // Uppercase CF_ACCESS_TEAM_DOMAIN normalizes to lowercase and verifies lowercase iss JWT
+    clearJwksCacheForTest();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        expect(String(input)).toBe('https://myteam.cloudflareaccess.com/cdn-cgi/access/certs');
+        return new Response(JSON.stringify({ keys: [pubJwk] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+    const upperTeamRes = await checkAdminAuth(accessReq, {
+      CF_ACCESS_TEAM_DOMAIN: 'MYTEAM.CloudflareAccess.COM',
+      CF_ACCESS_AUD: 'aud-tag-123',
+    });
+    expect(upperTeamRes.ok).toBe(true);
+
+    // Empty JWKS list MUST NOT be cached
+    clearJwksCacheForTest();
+    let jwksAttempts = 0;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        jwksAttempts++;
+        return new Response(JSON.stringify({ keys: jwksAttempts === 1 ? [] : [pubJwk] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }),
+    );
+    const firstEmptyAttempt = await checkAdminAuth(accessReq, {
+      CF_ACCESS_TEAM_DOMAIN: 'myteam.cloudflareaccess.com',
+      CF_ACCESS_AUD: 'aud-tag-123',
+    });
+    expect(firstEmptyAttempt.ok).toBe(false);
+    const secondRecoveredAttempt = await checkAdminAuth(accessReq, {
+      CF_ACCESS_TEAM_DOMAIN: 'myteam.cloudflareaccess.com',
+      CF_ACCESS_AUD: 'aud-tag-123',
+    });
+    expect(secondRecoveredAttempt.ok).toBe(true);
+    expect(jwksAttempts).toBe(2);
+
+    // Reject malformed nbf and non-sig JWK use
+    const badNbfJwt = await signTestJwt(
+      { aud: 'aud-tag-123', iss: 'https://myteam.cloudflareaccess.com', exp: nowSec + 300, nbf: 'later' },
+      kp.privateKey,
+    );
+    expect(
+      (
+        await verifyCloudflareAccessJwt(badNbfJwt, {
+          teamDomain: 'myteam.cloudflareaccess.com',
+          aud: 'aud-tag-123',
+          nowSec,
+          jwks: { keys: [pubJwk] },
+        })
+      ).ok,
+    ).toBe(false);
+
+    const encJwk = { ...pubJwk, use: 'enc' };
+    expect(
+      (
+        await verifyCloudflareAccessJwt(validJwt, {
+          teamDomain: 'myteam.cloudflareaccess.com',
+          aud: 'aud-tag-123',
+          nowSec,
+          jwks: { keys: [encJwk] },
+        })
+      ).ok,
     ).toBe(false);
   });
 

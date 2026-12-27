@@ -509,7 +509,7 @@ describe('backend security & data consistency regression suite', () => {
     };
     expect(dbRow.status).toBe('rejected');
 
-    // Admin CAN still explicitly reaudit if needed
+    // Admin CAN still explicitly reaudit if needed, and status MUST stay rejected
     const adminReaudit = await app.fetch(
       new Request(`https://ae.example.com/api/scripts/${script.id}/reaudit`, {
         method: 'POST',
@@ -518,6 +518,17 @@ describe('backend security & data consistency regression suite', () => {
       h.env,
     );
     expect(adminReaudit.status).toBe(200);
+    const adminReauditJson = (await adminReaudit.json()) as { script: { status: string } };
+    expect(adminReauditJson.script.status).toBe('rejected');
+
+    const dbRowAfterReaudit = h.rawDb.prepare('SELECT status FROM scripts WHERE id = ?').get(script.id) as {
+      status: string;
+    };
+    expect(dbRowAfterReaudit.status).toBe('rejected');
+
+    const publicListRes = await app.fetch(new Request('https://ae.example.com/api/scripts'), h.env);
+    const publicList = (await publicListRes.json()) as { scripts: Array<{ id: string }> };
+    expect(publicList.scripts.some((s) => s.id === script.id)).toBe(false);
   });
 
   it('enforces Workers AI strict partial-order floors, bundle tag escaping, and truncation metadata', async () => {
@@ -1069,5 +1080,239 @@ describe('backend security & data consistency regression suite', () => {
     expect(row.description).toBe('Author Updated Description');
     expect(row.status).toBe('published');
     expect(row.ai_audit_json).toContain('PATCH AI Summary');
+  });
+
+  it('completes auditTask when only title changed during auditing and blocks out-of-order PATCH r2_key regression', async () => {
+    let resolveUploadAi!: (val: { response: string }) => void;
+    let firstUpload = true;
+
+    const h = createTestHarness({
+      AI: {
+        run() {
+          if (firstUpload) {
+            firstUpload = false;
+            return new Promise<{ response: string }>((resolve) => {
+              resolveUploadAi = resolve;
+            });
+          }
+          return Promise.resolve({
+            response: JSON.stringify({
+              verdict: 'safe',
+              confidence: 0.99,
+              summary: 'Patch verified',
+              tags: ['OK'],
+              reasons: ['clean'],
+            }),
+          });
+        },
+      },
+    });
+
+    const pendingWaitUntil: Promise<unknown>[] = [];
+    const execCtx = {
+      waitUntil(p: Promise<unknown>) {
+        pendingWaitUntil.push(p);
+      },
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+
+    // 1. Upload with empty description so auditing runs asynchronously
+    const upRes = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Initial Title',
+          description: '',
+          filename: 'titleonly.jsx',
+          source: 'var v1 = 1;',
+        }),
+      }),
+      h.env,
+      execCtx,
+    );
+    expect(upRes.status).toBe(201);
+    const { script, manageToken } = (await upRes.json()) as {
+      script: { id: string };
+      manageToken: string;
+    };
+
+    // During auditing, author only updates title (no source change)
+    await new Promise((r) => setTimeout(r, 10));
+    const titlePatch = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Manage-Token': manageToken },
+        body: JSON.stringify({ title: 'Renamed While Auditing' }),
+      }),
+      h.env,
+      execCtx,
+    );
+    expect(titlePatch.status).toBe(200);
+
+    // Let initial auditTask resolve -> script MUST NOT stay stuck in 'auditing', AND keeps new title + backfills description
+    resolveUploadAi({
+      response: JSON.stringify({
+        verdict: 'safe',
+        confidence: 0.95,
+        summary: 'AI Generated Desc',
+        tags: ['FINAL'],
+        reasons: ['ok'],
+      }),
+    });
+    await Promise.all(pendingWaitUntil);
+
+    const afterAuditRow = h.rawDb
+      .prepare('SELECT title, description, status FROM scripts WHERE id = ?')
+      .get(script.id) as { title: string; description: string; status: string };
+    expect(afterAuditRow.status).toBe('published');
+    expect(afterAuditRow.title).toBe('Renamed While Auditing');
+    expect(afterAuditRow.description).toBe('AI Generated Desc');
+
+    // 2. Simulate out-of-order concurrent PATCH:
+    // Inject a concurrent v3 commit between PATCH #1 (v2)'s script_versions insert and its UPDATE scripts!
+    let pauseNextUpdate = true;
+    let triggeredConcurrentPatch = false;
+    h.setSqlHook((sql) => {
+      if (
+        pauseNextUpdate &&
+        !triggeredConcurrentPatch &&
+        sql.includes('UPDATE scripts') &&
+        sql.includes('MAX(version_number)')
+      ) {
+        triggeredConcurrentPatch = true;
+        pauseNextUpdate = false;
+        h.rawDb
+          .prepare(
+            `INSERT INTO script_versions (id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at)
+             VALUES (?, ?, 3, 'v3.0', 'concurrent', 'titleonly.jsx', ?, 12, 'low', '2026-12-28T00:00:05.000Z')`,
+          )
+          .run('ver-3-id', script.id, `scripts/${script.id}/versions/ver-3-id/titleonly.jsx`);
+        h.rawDb
+          .prepare(`UPDATE scripts SET r2_key = ?, updated_at = '2026-12-28T00:00:05.000Z' WHERE id = ?`)
+          .run(`scripts/${script.id}/versions/ver-3-id/titleonly.jsx`, script.id);
+      }
+    });
+
+    const patchV2Res = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Manage-Token': manageToken },
+        body: JSON.stringify({ source: 'var v2 = 2;', versionLabel: 'v2.0' }),
+      }),
+      h.env,
+      execCtx,
+    );
+    h.setSqlHook(null);
+
+    expect(triggeredConcurrentPatch).toBe(true);
+    expect(patchV2Res.status).toBe(409);
+
+    const finalScriptRow = h.rawDb
+      .prepare('SELECT r2_key FROM scripts WHERE id = ?')
+      .get(script.id) as { r2_key: string };
+    expect(finalScriptRow.r2_key).toBe(`scripts/${script.id}/versions/ver-3-id/titleonly.jsx`);
+  });
+
+  it('blocks chunked/streaming >limit bodies without Content-Length (413) and accepts wide/moov MOV + image/jpg poster', async () => {
+    const h = createTestHarness();
+
+    const makeChunkStream = (totalBytes: number) => {
+      let sent = 0;
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent >= totalBytes) {
+            controller.close();
+            return;
+          }
+          const chunkLen = Math.min(256 * 1024, totalBytes - sent);
+          controller.enqueue(new Uint8Array(chunkLen).fill(0x41));
+          sent += chunkLen;
+        },
+      });
+    };
+
+    // 1. Streaming /api/audit/preview without Content-Length (> 2MB) -> 413
+    const streamAuditRes = await app.fetch(
+      new Request('https://ae.example.com/api/audit/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: makeChunkStream(2 * 1024 * 1024 + 64 * 1024),
+        duplex: 'half',
+      } as RequestInit),
+      h.env,
+    );
+    expect(streamAuditRes.status).toBe(413);
+
+    // 2. Streaming /api/scripts without Content-Length (> 18MB) -> 413
+    const streamScriptRes = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: makeChunkStream(18 * 1024 * 1024 + 64 * 1024),
+        duplex: 'half',
+      } as RequestInit),
+      h.env,
+    );
+    expect(streamScriptRes.status).toBe(413);
+
+    // 3. Streaming /api/vfx without Content-Length (> 17MB) -> 413
+    const streamVfxRes = await app.fetch(
+      new Request('https://ae.example.com/api/vfx', {
+        method: 'POST',
+        headers: { 'Content-Type': 'multipart/form-data; boundary=----TestBoundary' },
+        body: makeChunkStream(17 * 1024 * 1024 + 64 * 1024),
+        duplex: 'half',
+      } as RequestInit),
+      h.env,
+    );
+    expect(streamVfxRes.status).toBe(413);
+
+    // Invalid Content-Length header -> 400
+    const badLenRes = await app.fetch(
+      new Request('https://ae.example.com/api/audit/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': 'not-a-number' },
+        body: '{}',
+      }),
+      h.env,
+    );
+    expect(badLenRes.status).toBe(400);
+
+    // 4. QuickTime MOV starting with `wide` and `moov` + `image/jpg` poster accepted
+    const makeAtomBytes = (tag: 'wide' | 'moov') => {
+      const b = new Uint8Array(24);
+      b[3] = 24;
+      b[4] = tag.charCodeAt(0);
+      b[5] = tag.charCodeAt(1);
+      b[6] = tag.charCodeAt(2);
+      b[7] = tag.charCodeAt(3);
+      return b;
+    };
+
+    for (const tag of ['wide', 'moov'] as const) {
+      const fd = new FormData();
+      fd.append('title', `QuickTime ${tag}`);
+      fd.append('tags', '转场');
+      fd.append('durationSec', '3');
+      fd.append('video', new File([makeAtomBytes(tag)], `clip_${tag}.mov`, { type: 'video/quicktime' }));
+      fd.append('poster', new File([makeJpegBytes()], 'poster.jpg', { type: 'image/jpg' }));
+
+      const movRes = await app.fetch(
+        new Request('https://ae.example.com/api/vfx', { method: 'POST', body: fd }),
+        h.env,
+      );
+      expect(movRes.status).toBe(201);
+      const { clip } = (await movRes.json()) as { clip: { id: string; mimeType: string; hasPoster: boolean } };
+      expect(clip.mimeType).toBe('video/quicktime');
+      expect(clip.hasPoster).toBe(true);
+
+      const posterRes = await app.fetch(
+        new Request(`https://ae.example.com/api/vfx/${clip.id}/poster`),
+        h.env,
+      );
+      expect(posterRes.status).toBe(200);
+      expect(posterRes.headers.get('content-type')).toBe('image/jpeg');
+    }
   });
 });

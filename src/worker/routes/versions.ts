@@ -220,6 +220,7 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
   });
 
   // 3. Insert script_versions row with retry on unique (script_id, version_number) conflict
+  let assignedVerNum = 0;
   try {
     for (let attempt = 0; attempt < 3; attempt++) {
       const maxRow = await c.env.DB.prepare(
@@ -247,6 +248,7 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
             now,
           )
           .run();
+        assignedVerNum = nextVerNum;
         break;
       } catch (err) {
         if (isUniqueConstraintError(err) && attempt < 2) {
@@ -281,13 +283,14 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
     ];
   }
 
+  let updateResult: D1Result;
   try {
-    await c.env.DB.prepare(
+    updateResult = await c.env.DB.prepare(
       `UPDATE scripts
        SET r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
            static_report_json = ?, ai_audit_json = ?, files_json = ?,
            has_script_ui = ?, has_comp_preview = ?, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
     )
       .bind(
         nextVerKey,
@@ -301,12 +304,29 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
         nextHasCompPreview ? 1 : 0,
         now,
         id,
+        id,
+        assignedVerNum,
       )
       .run();
   } catch (err) {
     await c.env.DB.prepare('DELETE FROM script_versions WHERE id = ?').bind(nextVerId).run().catch(() => {});
     await c.env.SCRIPTS_BUCKET.delete(nextVerKey).catch(() => {});
     throw err;
+  }
+
+  if (Number(updateResult.meta?.changes ?? 0) === 0) {
+    const latestRow = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ status: string }>();
+    if (!latestRow) {
+      await c.env.DB.prepare('DELETE FROM script_versions WHERE id = ?').bind(nextVerId).run().catch(() => {});
+      await c.env.SCRIPTS_BUCKET.delete(nextVerKey).catch(() => {});
+      return c.json({ error: '脚本不存在' }, 404);
+    }
+    if (latestRow.status === 'rejected') {
+      return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
+    }
+    return c.json({ error: '检测到并发版本更新，当前已有更新版本生效，请刷新后重试。' }, 409);
   }
 
   await deleteBundleZipCache(c.env.SCRIPTS_BUCKET, id, row.r2_key);

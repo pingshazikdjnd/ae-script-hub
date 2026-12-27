@@ -1,4 +1,9 @@
-import type { SandboxSnapshot, UIEventPayload, VirtualAssetsInput } from '../../shared/types.ts';
+import type {
+  SandboxSnapshot,
+  ScriptUINode,
+  UIEventPayload,
+  VirtualAssetsInput,
+} from '../../shared/types.ts';
 import { bootAeSandboxEngine } from './ae-engine.ts';
 
 interface PendingRequest {
@@ -8,6 +13,11 @@ interface PendingRequest {
 
 const EXECUTION_TIMEOUT_MS = 5000;
 const SAFE_DATA_IMAGE_URL_RE = /^data:image\/(png|jpeg|webp|gif);base64,/i;
+const MAX_SNAPSHOT_COMPS = 16;
+const MAX_COMP_LAYERS = 200;
+const MAX_SNAPSHOT_LOGS = 200;
+const MAX_UI_TREE_DEPTH = 32;
+const MAX_UI_TREE_NODES = 500;
 
 type ReadyStatus = 'ready' | 'cancelled' | 'timeout';
 
@@ -82,41 +92,82 @@ export function collectVirtualAssetWhitelist(virtualAssets?: VirtualAssetsInput)
   return { imageUrls, videoUrls };
 }
 
+function clampFiniteNumber(val: unknown, min: number, max: number, fallback: number): number {
+  const n = typeof val === 'number' && Number.isFinite(val) ? val : fallback;
+  return Math.max(min, Math.min(max, n));
+}
+
+function sanitizeUiTree(root: ScriptUINode | null | undefined): ScriptUINode | null {
+  if (!root || typeof root !== 'object') return null;
+  let nodeCount = 0;
+
+  const cloneBounded = (node: ScriptUINode, level: number): ScriptUINode | null => {
+    if (!node || typeof node !== 'object') return null;
+    if (level > MAX_UI_TREE_DEPTH || nodeCount >= MAX_UI_TREE_NODES) return null;
+    nodeCount++;
+    const nextChildren: ScriptUINode[] = [];
+    if (Array.isArray(node.children) && level < MAX_UI_TREE_DEPTH) {
+      for (const child of node.children) {
+        if (nodeCount >= MAX_UI_TREE_NODES) break;
+        const cloned = cloneBounded(child, level + 1);
+        if (cloned) nextChildren.push(cloned);
+      }
+    }
+    return {
+      ...node,
+      children: nextChildren,
+    };
+  };
+
+  return cloneBounded(root, 1);
+}
+
 export function sanitizeSnapshotAssets(
   snapshot: SandboxSnapshot,
   whitelist: AssetUrlWhitelist,
 ): SandboxSnapshot {
-  if (!Array.isArray(snapshot.comps) || snapshot.comps.length === 0) {
-    return snapshot;
-  }
+  const safeUiRoot = sanitizeUiTree(snapshot.uiRoot);
+  const safeLogs = Array.isArray(snapshot.logs)
+    ? snapshot.logs.slice(-MAX_SNAPSHOT_LOGS)
+    : [];
+  const safeComps = Array.isArray(snapshot.comps)
+    ? snapshot.comps.slice(0, MAX_SNAPSHOT_COMPS).map((comp) => ({
+        ...comp,
+        width: Math.round(clampFiniteNumber(comp.width, 160, 3840, 1920)),
+        height: Math.round(clampFiniteNumber(comp.height, 90, 2160, 1080)),
+        duration: clampFiniteNumber(comp.duration, 0.5, 360, 10),
+        frameRate: clampFiniteNumber(comp.frameRate, 12, 60, 30),
+        layers: Array.isArray(comp.layers)
+          ? comp.layers.slice(0, MAX_COMP_LAYERS).map((layer) => {
+              let safeImage: string | undefined = undefined;
+              if (typeof layer.imageDataUrl === 'string' && layer.imageDataUrl) {
+                if (
+                  isWhitelistedImageScheme(layer.imageDataUrl) &&
+                  (SAFE_DATA_IMAGE_URL_RE.test(layer.imageDataUrl.trim()) ||
+                    whitelist.imageUrls.has(layer.imageDataUrl))
+                ) {
+                  safeImage = layer.imageDataUrl;
+                }
+              }
+              const safeVideo =
+                typeof layer.videoUrl === 'string' && whitelist.videoUrls.has(layer.videoUrl)
+                  ? layer.videoUrl
+                  : undefined;
+              return {
+                ...layer,
+                imageDataUrl: safeImage,
+                videoUrl: safeVideo,
+              };
+            })
+          : [],
+      }))
+    : [];
+
   return {
     ...snapshot,
-    comps: snapshot.comps.map((comp) => ({
-      ...comp,
-      layers: Array.isArray(comp.layers)
-        ? comp.layers.map((layer) => {
-            let safeImage: string | undefined = undefined;
-            if (typeof layer.imageDataUrl === 'string' && layer.imageDataUrl) {
-              if (
-                isWhitelistedImageScheme(layer.imageDataUrl) &&
-                (SAFE_DATA_IMAGE_URL_RE.test(layer.imageDataUrl.trim()) ||
-                  whitelist.imageUrls.has(layer.imageDataUrl))
-              ) {
-                safeImage = layer.imageDataUrl;
-              }
-            }
-            const safeVideo =
-              typeof layer.videoUrl === 'string' && whitelist.videoUrls.has(layer.videoUrl)
-                ? layer.videoUrl
-                : undefined;
-            return {
-              ...layer,
-              imageDataUrl: safeImage,
-              videoUrl: safeVideo,
-            };
-          })
-        : [],
-    })),
+    uiRoot: safeUiRoot,
+    logs: safeLogs,
+    comps: safeComps,
   };
 }
 
@@ -128,12 +179,21 @@ export function sanitizeSnapshotAssets(
  * - Spawns an inner Blob Web Worker when permitted by the browser (double-layer isolation),
  *   gracefully falling back to in-iframe execution while preserving null-origin + CSP isolation.
  */
-function buildSandboxIframeSrcdoc(): string {
+export function buildSandboxIframeSrcdoc(): string {
   return `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline' 'unsafe-eval' blob:; worker-src blob:; connect-src 'none'; img-src 'none'; media-src 'none'; frame-src 'none';"></head><body><script>
 (function() {
   var worker = null;
+  var workerUrl = null;
+  var workerBooted = false;
   var fallbackHandler = null;
   var ready = false;
+
+  function revokeWorkerUrl() {
+    if (workerUrl) {
+      try { URL.revokeObjectURL(workerUrl); } catch (e) {}
+      workerUrl = null;
+    }
+  }
 
   function sendToParent(data) {
     window.parent.postMessage({ __aeshSandbox: true, payload: data }, '*');
@@ -145,6 +205,7 @@ function buildSandboxIframeSrcdoc(): string {
     if (!msg || !msg.__aeshHost) return;
 
     if (msg.kind === 'dispose') {
+      revokeWorkerUrl();
       if (worker) {
         try { worker.terminate(); } catch (e) {}
         worker = null;
@@ -162,25 +223,38 @@ function buildSandboxIframeSrcdoc(): string {
         '  var __engine = ' + engineSrc + ';\\n' +
         '  try { self.fetch = undefined; self.XMLHttpRequest = undefined; self.WebSocket = undefined; self.importScripts = undefined; self.EventSource = undefined; self.postMessage = undefined; } catch(e) {}\\n' +
         '  __engine(function(out){ __postMessage(out); }, function(cb){ self.onmessage = function(e){ cb(e.data); }; }, "iframe-worker-csp");\\n' +
+        '  __postMessage({ __workerBooted: true });\\n' +
         '})();';
 
       try {
         var blob = new Blob([workerBootstrap], { type: 'text/javascript' });
-        var url = URL.createObjectURL(blob);
-        worker = new Worker(url);
-        try { URL.revokeObjectURL(url); } catch (e) {}
-        worker.onmessage = function(we) { sendToParent(we.data); };
+        workerUrl = URL.createObjectURL(blob);
+        worker = new Worker(workerUrl);
+        worker.onmessage = function(we) {
+          var d = we.data;
+          if (d && d.__workerBooted) {
+            revokeWorkerUrl();
+            if (!workerBooted) {
+              workerBooted = true;
+              sendToParent({ kind: 'ready' });
+            }
+            return;
+          }
+          sendToParent(d);
+        };
         worker.onerror = function(err) {
+          revokeWorkerUrl();
           sendToParent({
             requestId: -1,
             snapshot: {
               uiRoot: null, comps: [], activeCompId: null,
-              logs: [{ level: 'error', message: err.message || 'Worker error', timestamp: Date.now() }],
-              executionMs: 0, isolationMode: 'iframe-worker-csp', error: err.message || 'Worker error'
+              logs: [{ level: 'error', message: (err && err.message) || 'Worker error', timestamp: Date.now() }],
+              executionMs: 0, isolationMode: 'iframe-worker-csp', error: (err && err.message) || 'Worker error'
             }
           });
         };
       } catch (e) {
+        revokeWorkerUrl();
         // Fallback: run directly inside this null-origin CSP-locked iframe
         var bootFn = new Function('return (' + engineSrc + ')')();
         bootFn(
@@ -188,8 +262,8 @@ function buildSandboxIframeSrcdoc(): string {
           function(cb) { fallbackHandler = cb; },
           'iframe-worker-csp'
         );
+        sendToParent({ kind: 'ready' });
       }
-      sendToParent({ kind: 'ready' });
       return;
     }
 

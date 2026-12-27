@@ -69,6 +69,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
   const [vfxClips, setVfxClips] = useState<VfxClipRecord[]>([]);
   const [section, setSection] = useState<'scripts' | 'vfx'>('scripts');
   const [filter, setFilter] = useState<'all' | ScriptStatus>('all');
+  const fetchSeqRef = useRef(0);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const clearStoredAdminKey = useCallback(() => {
     try {
@@ -89,6 +98,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
 
   const fetchAdminData = useCallback(
     async (overrideKey?: string) => {
+      const seq = ++fetchSeqRef.current;
       const keyToUse = overrideKey !== undefined ? overrideKey : adminKeyRef.current;
       const isManualAttempt = overrideKey !== undefined && overrideKey.length > 0;
       setLoading(true);
@@ -98,8 +108,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
           fetch('/api/admin/scripts', { headers: buildHeaders(undefined, keyToUse) }),
           fetch('/api/admin/vfx', { headers: buildHeaders(undefined, keyToUse) }),
         ]);
+        if (!mountedRef.current || seq !== fetchSeqRef.current) return;
         if (res.status === 401) {
           const errData = (await res.json().catch(() => ({}))) as { error?: string };
+          if (!mountedRef.current || seq !== fetchSeqRef.current) return;
           clearStoredAdminKey();
           setUnauthorized(true);
           setAuth(null);
@@ -117,6 +129,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
           scripts?: ScriptRecord[];
           error?: string;
         };
+        if (!mountedRef.current || seq !== fetchSeqRef.current) return;
         if (!res.ok) throw new Error(data.error || '加载后台数据失败');
         if (overrideKey) {
           try {
@@ -135,14 +148,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
         setScripts(data.scripts ?? []);
         if (vfxRes.ok) {
           const vfxData = (await vfxRes.json().catch(() => ({}))) as { clips?: VfxClipRecord[] };
+          if (!mountedRef.current || seq !== fetchSeqRef.current) return;
           setVfxClips(vfxData.clips ?? []);
         }
       } catch (err) {
+        if (!mountedRef.current || seq !== fetchSeqRef.current) return;
         const msg = err instanceof Error ? err.message : '加载失败';
         setError(msg);
         if (isManualAttempt) setAuthError(msg);
       } finally {
-        setLoading(false);
+        if (mountedRef.current && seq === fetchSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [buildHeaders, clearStoredAdminKey],

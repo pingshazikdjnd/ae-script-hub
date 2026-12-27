@@ -1,9 +1,10 @@
 import React from 'react';
-import { FileText, Film, Image as ImageIcon, Music, RotateCcw } from 'lucide-react';
+import { FileText, Film, Image as ImageIcon, Music, RotateCcw, X } from 'lucide-react';
 import type { VirtualAssetsInput } from '../../shared/types.ts';
 
 interface VirtualAssetsBarProps {
   assets: VirtualAssetsInput;
+  canReset?: boolean;
   onChange: (next: VirtualAssetsInput, audioUrl?: string | null) => void;
   onReset: () => void;
 }
@@ -57,8 +58,15 @@ function loadVideoMeta(
   });
 }
 
-export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({ assets, onChange, onReset }) => {
-  const hasCustom = Boolean(assets.coverDataUrl || assets.lrcText || assets.audioName || assets.videoUrl);
+export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
+  assets,
+  canReset,
+  onChange,
+  onReset,
+}) => {
+  const hasCustom = Boolean(
+    canReset || assets.coverDataUrl || assets.lrcText || assets.audioName || assets.videoUrl,
+  );
 
   const handleCoverPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -131,62 +139,155 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({ assets, onCh
       <div className="flex flex-wrap items-center gap-1.5">
         <span className="text-[#808094] mr-0.5">本地虚拟素材槽：</span>
 
-        <label
-          className={`inline-flex items-center gap-1 px-2 py-1 rounded border cursor-pointer transition-colors ${
+        <div
+          className={`inline-flex items-center rounded border transition-colors ${
             assets.coverName
               ? 'bg-violet-500/15 border-violet-500/40 text-violet-200'
               : 'bg-[#1d1d26] hover:bg-[#262634] border-[#313140] text-[#c8c8d8]'
           }`}
-          title="纯本地加载封面图，不上传服务器，立即在画布中替换封面层"
         >
-          <ImageIcon className="w-3 h-3" />
-          <span className="max-w-[110px] truncate">{assets.coverName || '替换封面图'}</span>
-          <input type="file" accept="image/*" onChange={(e) => void handleCoverPick(e)} className="hidden" />
-        </label>
+          <label
+            className="inline-flex items-center gap-1 px-2 py-1 cursor-pointer"
+            title="纯本地加载封面图，不上传服务器，立即在画布中替换封面层"
+          >
+            <ImageIcon className="w-3 h-3" />
+            <span className="max-w-[110px] truncate">{assets.coverName || '替换封面图'}</span>
+            <input type="file" accept="image/*" onChange={(e) => void handleCoverPick(e)} className="hidden" />
+          </label>
+          {assets.coverName && (
+            <button
+              type="button"
+              onClick={() =>
+                onChange({
+                  ...assets,
+                  coverDataUrl: undefined,
+                  coverName: undefined,
+                  coverWidth: undefined,
+                  coverHeight: undefined,
+                })
+              }
+              className="pr-1.5 pl-0.5 py-1 text-violet-300/80 hover:text-white cursor-pointer"
+              title="清除封面图"
+              aria-label="清除封面图"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
 
-        <label
-          className={`inline-flex items-center gap-1 px-2 py-1 rounded border cursor-pointer transition-colors ${
+        <div
+          className={`inline-flex items-center rounded border transition-colors ${
             assets.lrcName
               ? 'bg-sky-500/15 border-sky-500/40 text-sky-200'
               : 'bg-[#1d1d26] hover:bg-[#262634] border-[#313140] text-[#c8c8d8]'
           }`}
-          title="纯本地载入 .lrc / .srt 歌词，立即在画布中同步滚动"
         >
-          <FileText className="w-3 h-3" />
-          <span className="max-w-[110px] truncate">{assets.lrcName || '替换歌词 .lrc'}</span>
-          <input type="file" accept=".lrc,.srt,.txt" onChange={(e) => void handleLrcPick(e)} className="hidden" />
-        </label>
+          <label
+            className="inline-flex items-center gap-1 px-2 py-1 cursor-pointer"
+            title="纯本地载入 .lrc / .srt 歌词，立即在画布中同步滚动"
+          >
+            <FileText className="w-3 h-3" />
+            <span className="max-w-[110px] truncate">{assets.lrcName || '替换歌词 .lrc'}</span>
+            <input type="file" accept=".lrc,.srt,.txt" onChange={(e) => void handleLrcPick(e)} className="hidden" />
+          </label>
+          {assets.lrcName && (
+            <button
+              type="button"
+              onClick={() =>
+                onChange({
+                  ...assets,
+                  lrcText: undefined,
+                  lrcName: undefined,
+                })
+              }
+              className="pr-1.5 pl-0.5 py-1 text-sky-300/80 hover:text-white cursor-pointer"
+              title="清除歌词"
+              aria-label="清除歌词"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
 
-        <label
-          className={`inline-flex items-center gap-1 px-2 py-1 rounded border cursor-pointer transition-colors ${
+        <div
+          className={`inline-flex items-center rounded border transition-colors ${
             assets.audioName
               ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200'
               : 'bg-[#1d1d26] hover:bg-[#262634] border-[#313140] text-[#c8c8d8]'
           }`}
-          title="纯本地载入音频，自动同步真实时长并支持网页内声画同步试听"
         >
-          <Music className="w-3 h-3" />
-          <span className="max-w-[110px] truncate">{assets.audioName || '载入试听音频'}</span>
-          <input type="file" accept="audio/*" onChange={(e) => void handleAudioPick(e)} className="hidden" />
-        </label>
+          <label
+            className="inline-flex items-center gap-1 px-2 py-1 cursor-pointer"
+            title="纯本地载入音频，自动同步真实时长并支持网页内声画同步试听"
+          >
+            <Music className="w-3 h-3" />
+            <span className="max-w-[110px] truncate">{assets.audioName || '载入试听音频'}</span>
+            <input type="file" accept="audio/*" onChange={(e) => void handleAudioPick(e)} className="hidden" />
+          </label>
+          {assets.audioName && (
+            <button
+              type="button"
+              onClick={() =>
+                onChange(
+                  {
+                    ...assets,
+                    audioName: undefined,
+                    audioDuration: undefined,
+                  },
+                  null,
+                )
+              }
+              className="pr-1.5 pl-0.5 py-1 text-emerald-300/80 hover:text-white cursor-pointer"
+              title="清除试听音频"
+              aria-label="清除试听音频"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
 
-        <label
-          className={`inline-flex items-center gap-1 px-2 py-1 rounded border cursor-pointer transition-colors ${
+        <div
+          className={`inline-flex items-center rounded border transition-colors ${
             assets.videoName
               ? 'bg-cyan-500/15 border-cyan-500/40 text-cyan-200'
               : 'bg-[#1d1d26] hover:bg-[#262634] border-[#313140] text-[#c8c8d8]'
           }`}
-          title="纯本地载入特效短片 (.mp4/.webm/.mov)，支持黑底 Screen/Add 叠加与 Luma 遮罩逐帧同步"
         >
-          <Film className="w-3 h-3" />
-          <span className="max-w-[110px] truncate">{assets.videoName || '载入特效短片'}</span>
-          <input
-            type="file"
-            accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v"
-            onChange={(e) => void handleVideoPick(e)}
-            className="hidden"
-          />
-        </label>
+          <label
+            className="inline-flex items-center gap-1 px-2 py-1 cursor-pointer"
+            title="纯本地载入特效短片 (.mp4/.webm/.mov)，支持黑底 Screen/Add 叠加与 Luma 遮罩逐帧同步"
+          >
+            <Film className="w-3 h-3" />
+            <span className="max-w-[110px] truncate">{assets.videoName || '载入特效短片'}</span>
+            <input
+              type="file"
+              accept="video/mp4,video/webm,video/quicktime,.mp4,.webm,.mov,.m4v"
+              onChange={(e) => void handleVideoPick(e)}
+              className="hidden"
+            />
+          </label>
+          {assets.videoName && (
+            <button
+              type="button"
+              onClick={() =>
+                onChange({
+                  ...assets,
+                  videoUrl: undefined,
+                  videoName: undefined,
+                  videoWidth: undefined,
+                  videoHeight: undefined,
+                  videoDuration: undefined,
+                  videos: undefined,
+                })
+              }
+              className="pr-1.5 pl-0.5 py-1 text-cyan-300/80 hover:text-white cursor-pointer"
+              title="清除特效短片"
+              aria-label="清除特效短片"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
       </div>
 
       {hasCustom && (

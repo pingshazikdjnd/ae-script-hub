@@ -18,13 +18,18 @@ import {
   checkRateLimit,
   generateManageToken,
   getClientIp,
+  InvalidContentLengthError,
+  PayloadTooLargeError,
+  readMultipartFormDataWithLimit,
   sha256Hex,
+  validateContentLengthHeader,
   verifyTurnstileToken,
 } from '../security.ts';
 
 const VFX_MAX_BODY_BYTES = 17 * 1024 * 1024;
 const VALID_BLEND_HINTS = new Set<VfxBlendHint>(['screen_add', 'luma_matte', 'alpha', 'normal']);
 const ALLOWED_POSTER_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const MP4_MOV_ATOM_TYPES = new Set(['ftyp', 'wide', 'free', 'moov', 'mdat']);
 
 function detectVideoContainer(
   bytes: Uint8Array,
@@ -38,14 +43,13 @@ function detectVideoContainer(
   ) {
     return 'webm';
   }
-  if (
-    bytes.length >= 8 &&
-    bytes[4] === 0x66 &&
-    bytes[5] === 0x74 &&
-    bytes[6] === 0x79 &&
-    bytes[7] === 0x70
-  ) {
-    return 'mp4_mov';
+  if (bytes.length >= 8) {
+    const atomSize =
+      ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
+    const atomType = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
+    if ((atomSize === 1 || atomSize >= 8) && MP4_MOV_ATOM_TYPES.has(atomType)) {
+      return 'mp4_mov';
+    }
   }
   return null;
 }
@@ -122,12 +126,16 @@ vfxRoutes.post('/', async (c) => {
     return c.json({ error: '当前已暂停公开投稿' }, 403);
   }
 
-  const rawLen = c.req.header('content-length');
-  if (rawLen !== undefined) {
-    const len = Number(rawLen);
-    if (Number.isFinite(len) && len > VFX_MAX_BODY_BYTES) {
+  try {
+    validateContentLengthHeader(c.req.raw, VFX_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
       return c.json({ error: '请求体过大，特效短片上传上限为 17MB' }, 413);
     }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
   }
 
   await ensureSchema(c.env.DB);
@@ -143,8 +151,14 @@ vfxRoutes.post('/', async (c) => {
 
   let form: FormData;
   try {
-    form = await c.req.formData();
-  } catch {
+    form = await readMultipartFormDataWithLimit(c.req.raw, VFX_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: '请求体过大，特效短片上传上限为 17MB' }, 413);
+    }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
     return c.json({ error: '请求必须是 multipart/form-data 格式' }, 400);
   }
 
@@ -195,7 +209,8 @@ vfxRoutes.post('/', async (c) => {
         400,
       );
     }
-    const declaredPosterMime = (posterEntry.type || '').split(';')[0].trim().toLowerCase();
+    const rawPosterMime = (posterEntry.type || '').split(';')[0].trim().toLowerCase();
+    const declaredPosterMime = rawPosterMime === 'image/jpg' ? 'image/jpeg' : rawPosterMime;
     if (declaredPosterMime && !ALLOWED_POSTER_MIMES.has(declaredPosterMime)) {
       return c.json({ error: '封面图仅支持 JPEG / PNG / WebP 格式' }, 400);
     }
@@ -235,16 +250,8 @@ vfxRoutes.post('/', async (c) => {
       httpMetadata: { contentType: mimeType },
       customMetadata: { vfxId: id, filename: safeName },
     };
-    if (typeof FixedLengthStream === 'function' && typeof videoEntry.stream === 'function') {
-      const { readable, writable } = new FixedLengthStream(videoByteSize);
-      const putPromise = c.env.SCRIPTS_BUCKET.put(videoR2Key, readable, putVideoOptions);
-      const pipePromise = videoEntry.stream().pipeTo(writable);
-      await Promise.all([putPromise, pipePromise]);
-    } else if (typeof videoEntry.stream === 'function') {
-      await c.env.SCRIPTS_BUCKET.put(videoR2Key, videoEntry.stream(), putVideoOptions);
-    } else {
-      await c.env.SCRIPTS_BUCKET.put(videoR2Key, await videoEntry.arrayBuffer(), putVideoOptions);
-    }
+    const videoBuffer = await videoEntry.arrayBuffer();
+    await c.env.SCRIPTS_BUCKET.put(videoR2Key, videoBuffer, putVideoOptions);
     writtenKeys.push(videoR2Key);
 
     if (posterBytes && posterContentType) {

@@ -6,6 +6,7 @@ import type { CompIR, LayerIR, SandboxSnapshot, VirtualAssetsInput } from '../sr
 import { bootAeSandboxEngine } from '../src/client/sandbox/ae-engine.ts';
 import {
   AeSandboxClient,
+  buildSandboxIframeSrcdoc,
   collectVirtualAssetWhitelist,
   sanitizeSnapshotAssets,
 } from '../src/client/sandbox/sandbox-client.ts';
@@ -25,10 +26,13 @@ import {
 } from '../src/client/renderer/safe-expr.ts';
 import {
   collectBlobUrls,
+  computeClearedBundledSlots,
+  extractUserAssetOverrides,
   mergeVirtualAssets,
   parseEmbedIdFromPath,
   parseScriptIdFromPath,
   revokeUnusedBlobUrls,
+  type VirtualAssetSlot,
 } from '../src/client/utils/bundle-assets.ts';
 import {
   buildEmbedIframeSnippet,
@@ -118,6 +122,36 @@ describe('client security, concurrency & renderer regression suite', () => {
     for (const attack of attacks) {
       expect(evalSafeExpression(attack, 2, fallback, exprCtx)).toBe(fallback);
     }
+
+    // String exponential OOM bomb (26 doublings), forged __safeClosure, and string += semantics
+    expect(
+      evalSafeExpression(
+        'var s = "a"; for (var i = 0; i < 26; i++) { s = s + s; } s',
+        0,
+        fallback,
+        exprCtx,
+      ),
+    ).toBe(fallback);
+    expect(
+      evalSafeExpression(
+        '({ __safeClosure: true, params: [], body: [], closureScope: null })()',
+        0,
+        fallback,
+        exprCtx,
+      ),
+    ).toBe(fallback);
+    expect(evalSafeExpression('typeof ({ __safeClosure: true })', 0, fallback, exprCtx)).toBe(
+      'object',
+    );
+    expect(evalSafeExpression('var s="a"; s+="b"; s', 0, fallback, exprCtx)).toBe('ab');
+    expect(
+      evalSafeExpression(
+        'var s = "a"; for (var i = 0; i < 20; i++) { s += s; } s',
+        0,
+        fallback,
+        exprCtx,
+      ),
+    ).toBe(fallback);
 
     // Valid expressions still evaluate accurately
     expect(evalSafeExpression('Math.sin(0) + clamp(time, 0, 5) * 10', 2, fallback, exprCtx)).toBe(20);
@@ -244,17 +278,17 @@ describe('client security, concurrency & renderer regression suite', () => {
     expect(isAllowedRenderVideoUrl('/api/vfx/123/video')).toBe(true);
     expect(isAllowedRenderVideoUrl('blob:https://example.com/123')).toBe(true);
 
-    // Engine strips forged avItem external URLs & enforces strict mode `this` isolation
+    // Engine strips forged avItem external URLs & shadows globals while preserving ES3 compatibility
     const engineSnap = runEngineInProcess(
       `
-      var leakedThis = (function() { return this; })();
+      var shadowOk = (typeof globalThis === 'undefined' && typeof window === 'undefined' && typeof self === 'undefined' && typeof fetch === 'undefined');
       var c = app.project.items.addComp("T", 640, 360, 1, 4, 30);
       c.layers.add({ kind: "video", videoUrl: "https://evil.example/a.mp4", imageDataUrl: "https://evil.example/b.png", duration: 2 });
-      $.writeln("strictThis:" + String(leakedThis));
+      $.writeln("shadowOk:" + String(shadowOk));
       `,
       { videoUrl: '/api/vfx/allowed/video' },
     );
-    expect(engineSnap.logs.some((l) => l.message === 'strictThis:undefined')).toBe(true);
+    expect(engineSnap.logs.some((l) => l.message === 'shadowOk:true')).toBe(true);
     expect(engineSnap.comps[0].layers[0].videoUrl).toBeUndefined();
     expect(engineSnap.comps[0].layers[0].imageDataUrl).toBeUndefined();
   });
@@ -594,5 +628,241 @@ describe('client security, concurrency & renderer regression suite', () => {
     expect(snippet).not.toContain('\n');
     expect(snippet).not.toContain('\r');
     expect(snippet).toContain('&lt;script&gt;');
+  });
+
+  it('waits for Worker __workerBooted before revoking Blob URL, clamps malformed snapshots, preserves ES3 mode, and tracks clearedBundledSlots', () => {
+    // 1. Worker Blob URL must NOT be revoked synchronously after new Worker(url); wait for __workerBooted
+    const srcdoc = buildSandboxIframeSrcdoc();
+    const scriptMatch = srcdoc.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch).not.toBeNull();
+    const iframeCode = scriptMatch![1];
+
+    const parentMsgs: unknown[] = [];
+    const iframeListeners: Array<(ev: unknown) => void> = [];
+    const createdWorkers: Array<{
+      url: string;
+      onmessage: ((ev: { data: unknown }) => void) | null;
+      onerror: ((err: { message?: string }) => void) | null;
+      terminated: boolean;
+    }> = [];
+    const revokedUrls: string[] = [];
+    let blobSeq = 0;
+
+    const fakeIframeWin = {
+      parent: {
+        postMessage(data: unknown) {
+          parentMsgs.push(data);
+        },
+      },
+      addEventListener(type: string, cb: (ev: unknown) => void) {
+        if (type === 'message') iframeListeners.push(cb);
+      },
+    };
+    const fakeBlob = vi.fn(function (parts: string[]) {
+      return { parts };
+    });
+    const fakeUrl = {
+      createObjectURL: vi.fn(() => `blob:null/worker-${++blobSeq}`),
+      revokeObjectURL: vi.fn((u: string) => {
+        revokedUrls.push(u);
+      }),
+    };
+    const fakeWorkerCtor = vi.fn(function (url: string) {
+      const w = {
+        url,
+        onmessage: null,
+        onerror: null,
+        terminated: false,
+        postMessage: vi.fn(),
+        terminate: vi.fn(() => {
+          w.terminated = true;
+        }),
+      };
+      createdWorkers.push(w);
+      return w;
+    });
+
+    const runIframe = new Function('window', 'URL', 'Blob', 'Worker', iframeCode);
+    const parentHandle = {
+      postMessage(data: unknown) {
+        parentMsgs.push(data);
+      },
+    };
+    fakeIframeWin.parent = parentHandle;
+    runIframe(fakeIframeWin, fakeUrl, fakeBlob, fakeWorkerCtor);
+
+    expect(parentMsgs.some((m) => (m as { payload?: { kind?: string } })?.payload?.kind === 'boot')).toBe(
+      true,
+    );
+
+    // Send init message from parent
+    for (const cb of iframeListeners) {
+      cb({
+        source: parentHandle,
+        data: { __aeshHost: true, kind: 'init', engineSrc: 'function(){}' },
+      });
+    }
+
+    expect(createdWorkers).toHaveLength(1);
+    const activeWorker = createdWorkers[0];
+    // Before __workerBooted arrives: URL is NOT revoked yet, and `ready` is NOT posted yet
+    expect(revokedUrls).toHaveLength(0);
+    expect(
+      parentMsgs.some((m) => (m as { payload?: { kind?: string } })?.payload?.kind === 'ready'),
+    ).toBe(false);
+
+    // Simulate Worker completing bootstrap & emitting { __workerBooted: true }
+    const bootstrapParts = (fakeBlob.mock.calls[0][0] as string[]).join('');
+    expect(bootstrapParts).toContain('__workerBooted: true');
+    activeWorker.onmessage?.({ data: { __workerBooted: true } });
+
+    expect(revokedUrls).toEqual([activeWorker.url]);
+    expect(
+      parentMsgs.some((m) => (m as { payload?: { kind?: string } })?.payload?.kind === 'ready'),
+    ).toBe(true);
+
+    // 2. sanitizeSnapshotAssets defensive clamping (comp dimensions & deep/wide uiRoot)
+    let deepUi: NonNullable<SandboxSnapshot['uiRoot']> = {
+      id: 'n45',
+      type: 'group',
+      enabled: true,
+      visible: true,
+      children: [],
+    };
+    for (let d = 44; d >= 1; d--) {
+      deepUi = {
+        id: `n${d}`,
+        type: 'group',
+        enabled: true,
+        visible: true,
+        children: [deepUi],
+      };
+    }
+
+    const wideChildren = Array.from({ length: 700 }, (_, i) => ({
+      id: `sib-${i}`,
+      type: 'statictext' as const,
+      enabled: true,
+      visible: true,
+      children: [],
+    }));
+
+    const extremeSnap: SandboxSnapshot = {
+      uiRoot: {
+        id: 'root',
+        type: 'window',
+        enabled: true,
+        visible: true,
+        children: [deepUi, ...wideChildren],
+      },
+      activeCompId: 'c1',
+      logs: Array.from({ length: 260 }, (_, i) => ({ level: 'info' as const, message: `m${i}`, timestamp: i })),
+      executionMs: 1,
+      comps: [
+        {
+          id: 'c1',
+          name: 'ExtremeHi',
+          width: 99999,
+          height: 10,
+          duration: 9999,
+          frameRate: 240,
+          bgColor: [0, 0, 0],
+          layers: [],
+        },
+        {
+          id: 'c2',
+          name: 'ExtremeLo',
+          width: 10,
+          height: 99999,
+          duration: 0.01,
+          frameRate: 2,
+          bgColor: [0, 0, 0],
+          layers: [],
+        },
+      ],
+    };
+
+    const clamped = sanitizeSnapshotAssets(extremeSnap, collectVirtualAssetWhitelist());
+    expect(clamped.comps[0].width).toBe(3840);
+    expect(clamped.comps[0].height).toBe(90);
+    expect(clamped.comps[0].duration).toBe(360);
+    expect(clamped.comps[0].frameRate).toBe(60);
+    expect(clamped.comps[1].width).toBe(160);
+    expect(clamped.comps[1].height).toBe(2160);
+    expect(clamped.comps[1].duration).toBe(0.5);
+    expect(clamped.comps[1].frameRate).toBe(12);
+    expect(clamped.logs.length).toBeLessThanOrEqual(200);
+
+    const measureTree = (
+      node: NonNullable<SandboxSnapshot['uiRoot']> | null,
+    ): { count: number; maxDepth: number } => {
+      if (!node) return { count: 0, maxDepth: 0 };
+      let count = 1;
+      let maxChildDepth = 0;
+      for (const ch of node.children) {
+        const sub = measureTree(ch);
+        count += sub.count;
+        if (sub.maxDepth > maxChildDepth) maxChildDepth = sub.maxDepth;
+      }
+      return { count, maxDepth: 1 + maxChildDepth };
+    };
+    const uiMetrics = measureTree(clamped.uiRoot);
+    expect(uiMetrics.maxDepth).toBeLessThanOrEqual(32);
+    expect(uiMetrics.count).toBeLessThanOrEqual(500);
+
+    // 3. ES3 compatibility in ae-engine (omitted `var` loop variable and `with` statement)
+    const es3Snap = runEngineInProcess(`
+      for (i = 0; i < 4; i++) {
+        sum = (typeof sum === 'undefined' ? 0 : sum) + i;
+      }
+      var obj = { label: 'es3-sum' };
+      with (obj) {
+        $.writeln(label + ':' + sum);
+      }
+    `);
+    expect(es3Snap.error).toBeUndefined();
+    expect(es3Snap.logs.some((l) => l.message === 'es3-sum:6')).toBe(true);
+
+    // 4. clearedBundledSlots prevents cleared bundled cover from bouncing back, and switching scripts restores new cover
+    const bundledScriptA: VirtualAssetsInput = {
+      coverDataUrl: 'data:image/png;base64,COVER_A',
+      coverName: 'cover_a.png (包内自带)',
+      coverWidth: 800,
+      coverHeight: 800,
+      lrcText: '[00:00.00]Line A',
+      lrcName: 'lyrics_a.lrc (包内自带)',
+    };
+    const bundledScriptB: VirtualAssetsInput = {
+      coverDataUrl: 'data:image/png;base64,COVER_B',
+      coverName: 'cover_b.png (包内自带)',
+      coverWidth: 1000,
+      coverHeight: 1000,
+    };
+
+    const userAssets: VirtualAssetsInput = {};
+    let cleared = new Set<VirtualAssetSlot>();
+    const initialA = mergeVirtualAssets(bundledScriptA, userAssets, cleared);
+    expect(initialA.coverDataUrl).toBe('data:image/png;base64,COVER_A');
+
+    // User clears cover slot on Script A
+    const afterClearCover: VirtualAssetsInput = {
+      ...initialA,
+      coverDataUrl: undefined,
+      coverName: undefined,
+      coverWidth: undefined,
+      coverHeight: undefined,
+    };
+    cleared = computeClearedBundledSlots(afterClearCover, bundledScriptA, cleared);
+    const nextUser = extractUserAssetOverrides(afterClearCover, bundledScriptA, userAssets);
+    const mergedAfterClear = mergeVirtualAssets(bundledScriptA, nextUser, cleared);
+    expect(cleared.has('cover')).toBe(true);
+    expect(mergedAfterClear.coverDataUrl).toBeUndefined();
+    expect(mergedAfterClear.lrcText).toBe('[00:00.00]Line A');
+
+    // Switching to Script B resets clearedBundledSlots and restores Script B's bundled cover
+    const clearedOnSwitch = new Set<VirtualAssetSlot>();
+    const mergedScriptB = mergeVirtualAssets(bundledScriptB, nextUser, clearedOnSwitch);
+    expect(mergedScriptB.coverDataUrl).toBe('data:image/png;base64,COVER_B');
+    expect(mergedScriptB.lrcText).toBeUndefined();
   });
 });

@@ -16,7 +16,8 @@ const RISK_WEIGHT: Record<RiskLevel, number> = {
 
 const BENIGN_TOOL_START =
   /^\s*["']?(node(?:\.exe)?|ffmpeg(?:\.exe)?|ffprobe(?:\.exe)?|python3?(?:\.exe)?)(?:["']?(?:\s|$))/i;
-const INLINE_EXEC_FLAGS = /(?:^|\s)(?:-e|-c|\/c|--eval)(?=["'\s=]|$)/i;
+const INLINE_EXEC_FLAGS =
+  /(?:^|\s)(?:-e|-c|\/c|--eval|-p|--print|-r|--require|--import|--input-type|-m)(?=["'\s=]|$)/i;
 const SHELL_CHAINING_OR_NL = /&&|\|\||[;|`<>]|\$\(|\r|\n/;
 const DANGEROUS_SHELL_INDICATORS =
   /\b(powershell|pwsh|encodedcommand|cmd\.exe|certutil|bitsadmin|curl\s+|wget\s+|invoke-webrequest|iwr\s+|bash\s+-c|sh\s+-c|rm\s+-rf|reg\s+add|schtasks|mshta|wscript|cscript)\b|https?:\/\//i;
@@ -178,42 +179,307 @@ function classifyBundle(
   return { riskLevel: 'low', classification: 'safe' };
 }
 
+const CHILD_PROCESS_MOD_RE = /^(node:)?child_process$/i;
+const CP_SAFE_SPAWN_BINS = /^(node(\.exe)?|ffmpeg(\.exe)?|ffprobe(\.exe)?|python3?(\.exe)?)$/i;
+
+function staticPropName(propNode: unknown, computed: boolean): string | null {
+  if (!propNode || typeof propNode !== 'object') return null;
+  const p = propNode as Record<string, unknown>;
+  if (!computed) {
+    if (p.type === 'Identifier') return String(p.name ?? '');
+    if (p.type === 'Literal' && (typeof p.value === 'string' || typeof p.value === 'number')) {
+      return String(p.value);
+    }
+    return null;
+  }
+  return extractStaticStringArg(propNode);
+}
+
 function hasDangerousShellOption(argNode: unknown): boolean {
-  if (!argNode || typeof argNode !== 'object') return false;
+  if (argNode === null || argNode === undefined) return false;
+  if (typeof argNode !== 'object') return true;
   const obj = argNode as Record<string, unknown>;
-  if (obj.type === 'ObjectExpression' && Array.isArray(obj.properties)) {
-    for (const prop of obj.properties) {
-      if (!prop || typeof prop !== 'object') continue;
-      const p = prop as Record<string, unknown>;
-      const keyName =
-        p.key && typeof p.key === 'object'
-          ? String((p.key as Record<string, unknown>).name ?? (p.key as Record<string, unknown>).value ?? '')
-          : '';
-      if (keyName === 'shell') {
-        if (
-          p.value &&
-          (p.value as Record<string, unknown>).type === 'Literal' &&
-          (p.value as Record<string, unknown>).value === false
-        ) {
-          continue;
-        }
-        return true;
+  if (obj.type !== 'ObjectExpression' || !Array.isArray(obj.properties)) {
+    return true;
+  }
+  for (const prop of obj.properties) {
+    if (!prop || typeof prop !== 'object') return true;
+    const p = prop as Record<string, unknown>;
+    if (p.type !== 'Property') return true;
+    const keyName = staticPropName(p.key, Boolean(p.computed));
+    if (keyName === null) return true;
+    if (keyName === 'shell') {
+      if (
+        p.value &&
+        (p.value as Record<string, unknown>).type === 'Literal' &&
+        (p.value as Record<string, unknown>).value === false
+      ) {
+        continue;
       }
+      return true;
     }
   }
   return false;
 }
 
+function isStaticBenignArgArray(argNode: unknown): boolean {
+  if (!argNode || typeof argNode !== 'object') return false;
+  const arr = argNode as Record<string, unknown>;
+  if (arr.type !== 'ArrayExpression' || !Array.isArray(arr.elements)) return false;
+  const parts: string[] = [];
+  for (const el of arr.elements) {
+    if (!el) return false;
+    const val = extractStaticStringArg(el);
+    if (val === null) return false;
+    if (
+      DANGEROUS_SHELL_INDICATORS.test(val) ||
+      INLINE_EXEC_FLAGS.test(val) ||
+      SHELL_CHAINING_OR_NL.test(val)
+    ) {
+      return false;
+    }
+    parts.push(val);
+  }
+  const joined = parts.join(' ');
+  return (
+    !DANGEROUS_SHELL_INDICATORS.test(joined) &&
+    !INLINE_EXEC_FLAGS.test(joined) &&
+    !SHELL_CHAINING_OR_NL.test(joined)
+  );
+}
+
 function isCompChildProcessBenign(compAst: unknown): boolean {
   const allStrings = collectStringLiterals(compAst);
   for (const s of allStrings) {
-    if (DANGEROUS_SHELL_INDICATORS.test(s) || INLINE_EXEC_FLAGS.test(s)) {
+    if (
+      DANGEROUS_SHELL_INDICATORS.test(s) ||
+      INLINE_EXEC_FLAGS.test(s) ||
+      SHELL_CHAINING_OR_NL.test(s)
+    ) {
       return false;
     }
   }
 
   let hasVerifiedBenignCall = false;
   let hasUnsafeConstruct = false;
+
+  const cpModuleAliases = new Set<string>();
+  const cpFnAliases = new Map<string, string>();
+  const allowedAliasNodes = new Set<unknown>();
+  const objectPatternProps = new Set<unknown>();
+
+  const isCpRequireOrImport = (expr: unknown): boolean => {
+    if (!expr || typeof expr !== 'object') return false;
+    const n = expr as Record<string, unknown>;
+    if (n.type === 'AwaitExpression') {
+      return isCpRequireOrImport(n.argument);
+    }
+    if (n.type === 'ImportExpression') {
+      const mod = extractStaticStringArg(n.source);
+      return mod !== null && CHILD_PROCESS_MOD_RE.test(mod);
+    }
+    if (n.type === 'CallExpression' && memberPath(n.callee) === 'require') {
+      const args = Array.isArray(n.arguments) ? n.arguments : [];
+      const mod = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
+      return mod !== null && CHILD_PROCESS_MOD_RE.test(mod);
+    }
+    return false;
+  };
+
+  type CpTarget = { kind: 'module' } | { kind: 'fn'; name: string } | { kind: 'unsafe' } | null;
+
+  const resolveCpTarget = (expr: unknown): CpTarget => {
+    if (!expr || typeof expr !== 'object') return null;
+    const n = expr as Record<string, unknown>;
+    if (n.type === 'ChainExpression') {
+      return resolveCpTarget(n.expression);
+    }
+    if (isCpRequireOrImport(n)) {
+      return { kind: 'module' };
+    }
+    if (n.type === 'Identifier') {
+      const name = String(n.name ?? '');
+      if (cpModuleAliases.has(name)) return { kind: 'module' };
+      const mapped = cpFnAliases.get(name);
+      if (mapped) return { kind: 'fn', name: mapped };
+      return null;
+    }
+    if (n.type === 'MemberExpression') {
+      const objTarget = resolveCpTarget(n.object);
+      if (!objTarget) return null;
+      if (objTarget.kind !== 'module') return { kind: 'unsafe' };
+      const prop = staticPropName(n.property, Boolean(n.computed));
+      if (!prop) return { kind: 'unsafe' };
+      return { kind: 'fn', name: prop };
+    }
+    return null;
+  };
+
+  const bindLhsTarget = (lhs: unknown, target: Exclude<CpTarget, null>) => {
+    if (!lhs || typeof lhs !== 'object') {
+      hasUnsafeConstruct = true;
+      return;
+    }
+    if (target.kind === 'unsafe') {
+      hasUnsafeConstruct = true;
+      return;
+    }
+    const l = lhs as Record<string, unknown>;
+    if (target.kind === 'module') {
+      if (l.type === 'Identifier') {
+        cpModuleAliases.add(String(l.name ?? ''));
+      } else if (l.type === 'ObjectPattern' && Array.isArray(l.properties)) {
+        for (const prop of l.properties) {
+          if (!prop || typeof prop !== 'object') {
+            hasUnsafeConstruct = true;
+            return;
+          }
+          const p = prop as Record<string, unknown>;
+          if (p.type !== 'Property') {
+            hasUnsafeConstruct = true;
+            return;
+          }
+          objectPatternProps.add(p);
+          const keyName = staticPropName(p.key, Boolean(p.computed));
+          if (!keyName) {
+            hasUnsafeConstruct = true;
+            return;
+          }
+          const val = p.value as Record<string, unknown> | undefined;
+          if (val?.type === 'Identifier') {
+            cpFnAliases.set(String(val.name ?? ''), keyName);
+          } else if (
+            val?.type === 'AssignmentPattern' &&
+            (val.left as Record<string, unknown> | undefined)?.type === 'Identifier'
+          ) {
+            cpFnAliases.set(String((val.left as Record<string, unknown>).name ?? ''), keyName);
+          } else {
+            hasUnsafeConstruct = true;
+            return;
+          }
+        }
+      } else {
+        hasUnsafeConstruct = true;
+      }
+      return;
+    }
+    if (l.type === 'Identifier') {
+      cpFnAliases.set(String(l.name ?? ''), target.name);
+    } else {
+      hasUnsafeConstruct = true;
+    }
+  };
+
+  // Fixed-point binding collection handles ESM imports, CJS requires, destructuring & alias chains
+  for (let pass = 0; pass < 4 && !hasUnsafeConstruct; pass++) {
+    const prevModSize = cpModuleAliases.size;
+    const prevFnSize = cpFnAliases.size;
+
+    walkAst(compAst, (node) => {
+      if (hasUnsafeConstruct) return;
+      if (node.type === 'ImportDeclaration') {
+        const src = node.source as Record<string, unknown> | undefined;
+        const mod = src?.type === 'Literal' && typeof src.value === 'string' ? src.value : '';
+        if (!CHILD_PROCESS_MOD_RE.test(mod)) return;
+        const specs = Array.isArray(node.specifiers) ? node.specifiers : [];
+        for (const s of specs) {
+          if (!s || typeof s !== 'object') continue;
+          const sp = s as Record<string, unknown>;
+          const local = (sp.local as Record<string, unknown> | undefined)?.name;
+          if (typeof local !== 'string' || !local) continue;
+          if (sp.type === 'ImportDefaultSpecifier' || sp.type === 'ImportNamespaceSpecifier') {
+            cpModuleAliases.add(local);
+          } else if (sp.type === 'ImportSpecifier') {
+            const imp = sp.imported as Record<string, unknown> | undefined;
+            const impName =
+              imp?.type === 'Identifier'
+                ? String(imp.name ?? '')
+                : imp?.type === 'Literal' && typeof imp.value === 'string'
+                  ? imp.value
+                  : '';
+            if (impName) {
+              cpFnAliases.set(local, impName);
+            } else {
+              hasUnsafeConstruct = true;
+            }
+          }
+        }
+      } else if (node.type === 'VariableDeclarator' && node.init) {
+        const target = resolveCpTarget(node.init);
+        if (target) {
+          allowedAliasNodes.add(node.init);
+          if ((node.init as Record<string, unknown>).type === 'MemberExpression') {
+            allowedAliasNodes.add((node.init as Record<string, unknown>).object);
+          }
+          bindLhsTarget(node.id, target);
+        }
+      } else if (node.type === 'AssignmentExpression' && node.right) {
+        const target = resolveCpTarget(node.right);
+        if (target) {
+          if (node.operator !== '=') {
+            hasUnsafeConstruct = true;
+            return;
+          }
+          allowedAliasNodes.add(node.right);
+          if ((node.right as Record<string, unknown>).type === 'MemberExpression') {
+            allowedAliasNodes.add((node.right as Record<string, unknown>).object);
+          }
+          bindLhsTarget(node.left, target);
+        }
+      }
+    });
+
+    if (cpModuleAliases.size === prevModSize && cpFnAliases.size === prevFnSize) {
+      break;
+    }
+  }
+
+  if (hasUnsafeConstruct) return false;
+
+  const verifyCpCall = (methodName: string, args: unknown[]) => {
+    if (methodName === 'exec' || methodName === 'execSync') {
+      const cmd = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
+      const optsNode = args.length >= 2 ? args[1] : null;
+      if (cmd !== null && isBenignCommandString(cmd) && !hasDangerousShellOption(optsNode)) {
+        hasVerifiedBenignCall = true;
+      } else {
+        hasUnsafeConstruct = true;
+      }
+      return;
+    }
+    if (
+      methodName === 'execFile' ||
+      methodName === 'execFileSync' ||
+      methodName === 'spawn' ||
+      methodName === 'spawnSync'
+    ) {
+      const bin = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
+      const binName = bin ? (bin.trim().split(/[\\/]/).pop() ?? '') : '';
+      const binOk = bin !== null && CP_SAFE_SPAWN_BINS.test(binName);
+
+      let argsOk = true;
+      let optsNode: unknown = null;
+      if (args.length === 2) {
+        const second = args[1] as Record<string, unknown> | undefined;
+        if (second?.type === 'ObjectExpression') {
+          optsNode = second;
+        } else {
+          argsOk = isStaticBenignArgArray(second);
+        }
+      } else if (args.length >= 3) {
+        argsOk = isStaticBenignArgArray(args[1]);
+        optsNode = args[2];
+      }
+
+      if (binOk && argsOk && !hasDangerousShellOption(optsNode)) {
+        hasVerifiedBenignCall = true;
+      } else {
+        hasUnsafeConstruct = true;
+      }
+      return;
+    }
+    hasUnsafeConstruct = true;
+  };
 
   walkAst(compAst, (node) => {
     if (hasUnsafeConstruct) return;
@@ -233,33 +499,71 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
         hasUnsafeConstruct = true;
         return;
       }
-      if (/(^|\.)(exec|execSync)$/i.test(callee)) {
-        const cmd = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
-        if (cmd !== null && isBenignCommandString(cmd)) {
-          hasVerifiedBenignCall = true;
+
+      const cpTarget = resolveCpTarget(node.callee);
+      if (cpTarget) {
+        allowedAliasNodes.add(node.callee);
+        if ((node.callee as Record<string, unknown>).type === 'MemberExpression') {
+          allowedAliasNodes.add((node.callee as Record<string, unknown>).object);
+        }
+        if (cpTarget.kind === 'fn') {
+          verifyCpCall(cpTarget.name, args);
         } else {
           hasUnsafeConstruct = true;
         }
-      } else if (/(^|\.)(execFile|execFileSync|spawn|spawnSync)$/i.test(callee)) {
-        const bin = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
-        const binName = bin ? (bin.trim().split(/[\\/]/).pop() ?? '') : '';
-        const binOk =
-          bin !== null && /^(node(\.exe)?|ffmpeg(\.exe)?|ffprobe(\.exe)?|python3?(\.exe)?)$/i.test(binName);
-        const optsNode =
-          args.length >= 3
-            ? args[2]
-            : args.length === 2 && (args[1] as Record<string, unknown>)?.type === 'ObjectExpression'
-              ? args[1]
-              : null;
-        if (binOk && !hasDangerousShellOption(optsNode)) {
-          hasVerifiedBenignCall = true;
-        } else {
-          hasUnsafeConstruct = true;
+        return;
+      }
+
+      const trailingMethodMatch = callee.match(
+        /(?:^|\.)(exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)$/,
+      );
+      if (trailingMethodMatch) {
+        const calleeObj =
+          (node.callee as Record<string, unknown> | undefined)?.type === 'MemberExpression'
+            ? ((node.callee as Record<string, unknown>).object as Record<string, unknown> | undefined)
+            : undefined;
+        const isRegExpExec =
+          trailingMethodMatch[1] === 'exec' &&
+          calleeObj?.type === 'Literal' &&
+          Boolean(calleeObj.regex);
+        if (!isRegExpExec) {
+          verifyCpCall(trailingMethodMatch[1], args);
         }
-      } else if (/(^|\.)fork$/i.test(callee)) {
-        hasUnsafeConstruct = true;
       }
     } else if (node.type === 'NewExpression' && memberPath(node.callee) === 'Function') {
+      hasUnsafeConstruct = true;
+    }
+  });
+
+  if (hasUnsafeConstruct) return false;
+
+  // Reject any escaping / unverified reference to a child_process module or function alias
+  walkAst(compAst, (node, parent) => {
+    if (hasUnsafeConstruct) return;
+    if (node.type === 'Identifier') {
+      const name = String(node.name ?? '');
+      if (!cpModuleAliases.has(name) && !cpFnAliases.has(name)) return;
+      if (allowedAliasNodes.has(node)) return;
+      if (
+        parent?.type === 'ImportSpecifier' ||
+        parent?.type === 'ImportDefaultSpecifier' ||
+        parent?.type === 'ImportNamespaceSpecifier'
+      ) {
+        return;
+      }
+      if (parent?.type === 'VariableDeclarator' && parent.id === node) return;
+      if (parent?.type === 'AssignmentExpression' && parent.left === node) return;
+      if (parent?.type === 'AssignmentPattern' && parent.left === node) return;
+      if (parent?.type === 'MemberExpression' && !parent.computed && parent.property === node) {
+        return;
+      }
+      if (
+        parent?.type === 'Property' &&
+        (objectPatternProps.has(parent) ||
+          (parent.key === node && !parent.computed && !parent.shorthand))
+      ) {
+        return;
+      }
       hasUnsafeConstruct = true;
     }
   });

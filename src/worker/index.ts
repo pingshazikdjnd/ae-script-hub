@@ -16,7 +16,14 @@ import { feedbackRoutes } from './routes/feedback.ts';
 import { scriptsRoutes } from './routes/scripts.ts';
 import { versionsRoutes } from './routes/versions.ts';
 import { vfxRoutes } from './routes/vfx.ts';
-import { checkRateLimit, getClientIp } from './security.ts';
+import {
+  checkRateLimit,
+  getClientIp,
+  InvalidContentLengthError,
+  PayloadTooLargeError,
+  readJsonWithLimit,
+  validateContentLengthHeader,
+} from './security.ts';
 
 const AUDIT_PREVIEW_MAX_BODY_BYTES = 2 * 1024 * 1024;
 
@@ -70,12 +77,16 @@ app.get('/api/config', (c) => {
 });
 
 app.post('/api/audit/preview', async (c) => {
-  const rawLen = c.req.header('content-length');
-  if (rawLen !== undefined) {
-    const len = Number(rawLen);
-    if (Number.isFinite(len) && len > AUDIT_PREVIEW_MAX_BODY_BYTES) {
+  try {
+    validateContentLengthHeader(c.req.raw, AUDIT_PREVIEW_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
       return c.json({ error: '请求体过大，预检上限为 2MB' }, 413);
     }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
   }
 
   await ensureSchema(c.env.DB);
@@ -89,7 +100,18 @@ app.post('/api/audit/preview', async (c) => {
     );
   }
 
-  const rawBody = await c.req.json().catch(() => null);
+  let rawBody: unknown;
+  try {
+    rawBody = await readJsonWithLimit(c.req.raw, AUDIT_PREVIEW_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: '请求体过大，预检上限为 2MB' }, 413);
+    }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
+  }
   const parsed = auditPreviewSchema.safeParse(rawBody);
   if (!parsed.success) {
     return c.json({ error: parsed.error.issues[0]?.message || '预检参数不合法' }, 400);

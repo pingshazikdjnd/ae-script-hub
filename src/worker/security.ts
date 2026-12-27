@@ -142,7 +142,7 @@ export function clearJwksCacheForTest(): void {
 }
 
 function normalizeTeamDomain(raw: string): string | null {
-  const trimmed = raw.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '');
+  const trimmed = raw.trim().replace(/^https?:\/\//i, '').replace(/\/+$/, '').toLowerCase();
   if (!trimmed || /[\s/@?#]/.test(trimmed)) return null;
   return trimmed;
 }
@@ -176,17 +176,36 @@ async function fetchCloudflareAccessJwks(
     }
   }
 
-  const res = await fetchFn(`https://${teamDomain}/cdn-cgi/access/certs`, {
-    headers: { Accept: 'application/json' },
-  });
-  if (!res.ok) {
-    throw new Error(`JWKS fetch failed (${res.status})`);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let signal: AbortSignal | undefined;
+  if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+    signal = AbortSignal.timeout(5000);
+  } else if (typeof AbortController !== 'undefined') {
+    const controller = new AbortController();
+    signal = controller.signal;
+    timer = setTimeout(() => controller.abort(), 5000);
   }
-  const data = (await res.json()) as { keys?: unknown };
+
+  let data: { keys?: unknown };
+  try {
+    const res = await fetchFn(`https://${teamDomain}/cdn-cgi/access/certs`, {
+      headers: { Accept: 'application/json' },
+      ...(signal ? { signal } : {}),
+    });
+    if (!res.ok) {
+      throw new Error(`JWKS fetch failed (${res.status})`);
+    }
+    data = (await res.json()) as { keys?: unknown };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
+  }
+
   const keys = Array.isArray(data?.keys)
     ? (data.keys.filter((k): k is JsonWebKey => Boolean(k && typeof k === 'object')) as JsonWebKey[])
     : [];
-  jwksCache.set(teamDomain, { keys, fetchedAt: nowMs });
+  if (keys.length > 0) {
+    jwksCache.set(teamDomain, { keys, fetchedAt: nowMs });
+  }
   return keys;
 }
 
@@ -232,7 +251,10 @@ export async function verifyCloudflareAccessJwt(
   if (typeof payload.exp !== 'number' || !Number.isFinite(payload.exp) || nowSec >= payload.exp) {
     return { ok: false };
   }
-  if (typeof payload.nbf === 'number' && (!Number.isFinite(payload.nbf) || nowSec < payload.nbf)) {
+  if (
+    payload.nbf !== undefined &&
+    (typeof payload.nbf !== 'number' || !Number.isFinite(payload.nbf) || nowSec < payload.nbf)
+  ) {
     return { ok: false };
   }
 
@@ -259,8 +281,9 @@ export async function verifyCloudflareAccessJwt(
   }
 
   const candidates = keys.filter((k) => {
-    const rec = k as JsonWebKey & { kid?: string; alg?: string };
+    const rec = k as JsonWebKey & { kid?: string; alg?: string; use?: string };
     if (rec.kty !== 'RSA') return false;
+    if (rec.use && rec.use !== 'sig') return false;
     if (rec.alg && rec.alg !== 'RS256') return false;
     if (kid && rec.kid !== kid) return false;
     return true;
@@ -338,7 +361,7 @@ export async function checkAdminAuth(
   try {
     const host = new URL(req.url).hostname;
     const isLocalhost = host === 'localhost' || host === '127.0.0.1' || host === '::1';
-    if (isLocalhost && env.ALLOW_LOCAL_ADMIN === 'true' && !expectedSecret) {
+    if (isLocalhost && env.ALLOW_LOCAL_ADMIN === 'true' && !expectedSecret && !teamDomain && !aud) {
       return { ok: true, actor: 'localhost-dev', method: 'local-dev' };
     }
   } catch {
@@ -346,4 +369,137 @@ export async function checkAdminAuth(
   }
 
   return { ok: false };
+}
+
+export class PayloadTooLargeError extends Error {
+  constructor(message = '请求体超过允许上限') {
+    super(message);
+    this.name = 'PayloadTooLargeError';
+  }
+}
+
+export class InvalidContentLengthError extends Error {
+  constructor(message = 'Content-Length 请求头格式不合法') {
+    super(message);
+    this.name = 'InvalidContentLengthError';
+  }
+}
+
+export function validateContentLengthHeader(req: Request, maxBytes: number): void {
+  const rawLen = req.headers.get('content-length');
+  if (rawLen === null) return;
+  const trimmed = rawLen.trim();
+  if (!/^\d+$/.test(trimmed)) {
+    throw new InvalidContentLengthError('Content-Length 请求头格式不合法');
+  }
+  const len = Number(trimmed);
+  if (!Number.isSafeInteger(len) || len < 0) {
+    throw new InvalidContentLengthError('Content-Length 请求头格式不合法');
+  }
+  if (len > maxBytes) {
+    throw new PayloadTooLargeError(`请求体超过 ${maxBytes} 字节上限`);
+  }
+}
+
+export async function readBytesWithLimit(req: Request, maxBytes: number): Promise<Uint8Array> {
+  validateContentLengthHeader(req, maxBytes);
+  const body = req.body;
+  if (!body) return new Uint8Array(0);
+
+  const reader = body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value && value.byteLength > 0) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => {});
+        throw new PayloadTooLargeError(`请求体超过 ${maxBytes} 字节上限`);
+      }
+      chunks.push(value);
+    }
+  }
+
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    out.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return out;
+}
+
+export async function readJsonWithLimit(req: Request, maxBytes: number): Promise<unknown> {
+  const bytes = await readBytesWithLimit(req, maxBytes);
+  if (bytes.byteLength === 0) return null;
+  try {
+    return JSON.parse(new TextDecoder().decode(bytes)) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+export async function readMultipartFormDataWithLimit(
+  req: Request,
+  maxBytes: number,
+): Promise<FormData> {
+  validateContentLengthHeader(req, maxBytes);
+  const body = req.body;
+  if (!body) {
+    return req.formData();
+  }
+
+  const reader = body.getReader();
+  let totalBytes = 0;
+  let overflowed = false;
+
+  const boundedStream = new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (done) {
+          controller.close();
+          return;
+        }
+        if (value && value.byteLength > 0) {
+          totalBytes += value.byteLength;
+          if (totalBytes > maxBytes) {
+            overflowed = true;
+            await reader.cancel().catch(() => {});
+            controller.error(new PayloadTooLargeError(`请求体超过 ${maxBytes} 字节上限`));
+            return;
+          }
+          controller.enqueue(value);
+        }
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    cancel(reason) {
+      return reader.cancel(reason).catch(() => {});
+    },
+  });
+
+  const headers = new Headers();
+  const contentType = req.headers.get('content-type');
+  if (contentType) headers.set('content-type', contentType);
+
+  const boundedReq = new Request(req.url, {
+    method: req.method,
+    headers,
+    body: boundedStream,
+    duplex: 'half',
+  } as RequestInit);
+
+  try {
+    return await boundedReq.formData();
+  } catch (err) {
+    if (overflowed || err instanceof PayloadTooLargeError) {
+      throw new PayloadTooLargeError(`请求体超过 ${maxBytes} 字节上限`);
+    }
+    throw err;
+  }
 }

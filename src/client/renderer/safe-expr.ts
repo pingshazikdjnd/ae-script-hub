@@ -12,6 +12,7 @@
 export const MAX_SAFE_EXPR_LENGTH = 2000;
 export const MAX_SAFE_EXPR_STEPS = 500;
 export const MAX_SAFE_EXPR_CACHE = 256;
+export const MAX_SAFE_STRING_LENGTH = 4096;
 const MAX_PARSE_DEPTH = 64;
 const MAX_CALL_DEPTH = 32;
 const MAX_ARRAY_ITEMS = 256;
@@ -926,14 +927,15 @@ interface ScopeFrame {
 }
 
 interface SafeClosure {
-  readonly __safeClosure: true;
   params: string[];
   body: StmtNode[];
   closureScope: ScopeFrame;
 }
 
+const safeClosures = new WeakSet<SafeClosure>();
+
 function isSafeClosure(v: unknown): v is SafeClosure {
-  return Boolean(v && typeof v === 'object' && (v as SafeClosure).__safeClosure === true);
+  return Boolean(v && typeof v === 'object' && safeClosures.has(v as SafeClosure));
 }
 
 class ReturnSignal {
@@ -1031,7 +1033,7 @@ function safeGetProp(obj: unknown, key: unknown): unknown {
     }
     return undefined;
   }
-  if (typeof obj !== 'object') {
+  if (typeof obj !== 'object' || isSafeClosure(obj)) {
     return undefined;
   }
   if (!Object.prototype.hasOwnProperty.call(obj, prop)) {
@@ -1154,11 +1156,11 @@ function evalExpr(node: ExprNode, scope: ScopeFrame, state: EvalState): unknown 
     }
     case 'fn': {
       const closure: SafeClosure = {
-        __safeClosure: true,
         params: node.params,
         body: node.body,
         closureScope: scope,
       };
+      safeClosures.add(closure);
       return closure;
     }
     case 'seq': {
@@ -1197,11 +1199,26 @@ function evalExpr(node: ExprNode, scope: ScopeFrame, state: EvalState): unknown 
         updateBinding(scope, node.name, rhs);
         return rhs;
       }
-      const cur = Number(resolveBinding(scope, node.name).value);
+      const curVal = resolveBinding(scope, node.name).value;
+      if (node.op === '+=') {
+        let nextVal: string | number;
+        if (typeof curVal === 'string' || typeof rhs === 'string') {
+          const lStr = String(curVal);
+          const rStr = String(rhs);
+          if (lStr.length + rStr.length > MAX_SAFE_STRING_LENGTH) {
+            throw new Error('Safe expression string length limit exceeded');
+          }
+          nextVal = lStr + rStr;
+        } else {
+          nextVal = Number(curVal) + Number(rhs);
+        }
+        updateBinding(scope, node.name, nextVal);
+        return nextVal;
+      }
+      const cur = Number(curVal);
       const rNum = Number(rhs);
       let next: number;
-      if (node.op === '+=') next = (cur as number) + rNum;
-      else if (node.op === '-=') next = cur - rNum;
+      if (node.op === '-=') next = cur - rNum;
       else if (node.op === '*=') next = cur * rNum;
       else if (node.op === '/=') next = cur / rNum;
       else if (node.op === '%=') next = cur % rNum;
@@ -1229,10 +1246,17 @@ function evalExpr(node: ExprNode, scope: ScopeFrame, state: EvalState): unknown 
       const l = evalExpr(node.left, scope, state);
       const r = evalExpr(node.right, scope, state);
       switch (node.op) {
-        case '+':
-          return typeof l === 'string' || typeof r === 'string'
-            ? String(l) + String(r)
-            : Number(l) + Number(r);
+        case '+': {
+          if (typeof l === 'string' || typeof r === 'string') {
+            const lStr = String(l);
+            const rStr = String(r);
+            if (lStr.length + rStr.length > MAX_SAFE_STRING_LENGTH) {
+              throw new Error('Safe expression string length limit exceeded');
+            }
+            return lStr + rStr;
+          }
+          return Number(l) + Number(r);
+        }
         case '-':
           return Number(l) - Number(r);
         case '*':

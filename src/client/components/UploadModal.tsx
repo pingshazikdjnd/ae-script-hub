@@ -31,6 +31,9 @@ interface PendingCompanion {
   isJs: boolean;
 }
 
+const MAX_ENTRY_SCRIPT_BYTES = 1024 * 1024;
+const MAX_BUNDLE_TOTAL_BYTES = 12 * 1024 * 1024;
+
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -88,6 +91,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [source, setSource] = useState('');
   const [companions, setCompanions] = useState<PendingCompanion[]>([]);
   const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileResetKey, setTurnstileResetKey] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -101,60 +105,104 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
   if (!open) return null;
 
-  const ingestFiles = async (fileList: FileList | null, forceCompanionOnly = false) => {
-    if (!fileList || fileList.length === 0) return;
+  const ingestFiles = async (fileList: FileList | File[] | null, forceCompanionOnly = false) => {
+    const files = fileList ? Array.from(fileList) : [];
+    if (files.length === 0) return;
     setError(null);
 
-    const files = Array.from(fileList);
-    let nextSource = source;
-    let nextFilename = filename;
-    let nextTitle = title;
-    const addedCompanions: PendingCompanion[] = [];
+    try {
+      const encoder = new TextEncoder();
+      let nextSource = source;
+      let nextFilename = filename;
+      let nextTitle = title;
+      let entryByteSize = nextSource ? encoder.encode(nextSource).byteLength : 0;
+      const projectedCompanions = new Map<string, number>(
+        companions.map((c) => [c.name, c.byteSize]),
+      );
+      const addedCompanions: PendingCompanion[] = [];
 
-    for (const file of files) {
-      const isEntryCandidate = !forceCompanionOnly && /\.(jsx|jsxbin)$/i.test(file.name);
-      if (isEntryCandidate && (!nextSource.trim() || files.length === 1)) {
-        nextFilename = file.name;
-        if (!nextTitle) nextTitle = file.name.replace(/\.(jsx|jsxbin|js)$/i, '');
-        nextSource = await file.text();
-      } else {
-        const isText = /\.(js|mjs|cjs|jsx|json|lrc|srt|txt|md|css|html)$/i.test(file.name);
-        const isJs = /\.(js|mjs|cjs|jsx)$/i.test(file.name);
-        if (isText) {
-          const text = await file.text();
-          addedCompanions.push({
-            name: file.name,
-            content: text,
-            encoding: 'utf8',
-            mimeType: file.type || (isJs ? 'text/javascript; charset=utf-8' : 'text/plain; charset=utf-8'),
-            byteSize: file.size,
-            isJs,
-          });
+      const getProjectedTotalBytes = () => {
+        let sum = entryByteSize;
+        for (const sz of projectedCompanions.values()) sum += sz;
+        return sum;
+      };
+
+      for (const file of files) {
+        const isEntryCandidate = !forceCompanionOnly && /\.(jsx|jsxbin)$/i.test(file.name);
+        if (isEntryCandidate && (!nextSource.trim() || files.length === 1)) {
+          if (file.size > MAX_ENTRY_SCRIPT_BYTES) {
+            setError(
+              `主脚本 ${file.name} 体积不能超过 1 MB（当前 ${(file.size / (1024 * 1024)).toFixed(2)} MB）。`,
+            );
+            return;
+          }
+          const prevEntrySize = entryByteSize;
+          entryByteSize = file.size;
+          if (getProjectedTotalBytes() > MAX_BUNDLE_TOTAL_BYTES) {
+            entryByteSize = prevEntrySize;
+            setError('脚本包总大小不能超过 12 MB，请删减大文件后重试。');
+            return;
+          }
+          nextFilename = file.name;
+          if (!nextTitle) nextTitle = file.name.replace(/\.(jsx|jsxbin|js)$/i, '');
+          nextSource = await file.text();
         } else {
-          const b64 = await readFileAsBase64(file);
-          addedCompanions.push({
-            name: file.name,
-            content: b64,
-            encoding: 'base64',
-            mimeType: file.type || 'application/octet-stream',
-            byteSize: file.size,
-            isJs: false,
-          });
+          if (file.size > MAX_BUNDLE_TOTAL_BYTES) {
+            setError(
+              `文件 ${file.name} 体积超过 12 MB 上限（当前 ${(file.size / (1024 * 1024)).toFixed(2)} MB）。`,
+            );
+            return;
+          }
+          const prevCompSize = projectedCompanions.get(file.name);
+          projectedCompanions.set(file.name, file.size);
+          if (getProjectedTotalBytes() > MAX_BUNDLE_TOTAL_BYTES) {
+            if (prevCompSize === undefined) projectedCompanions.delete(file.name);
+            else projectedCompanions.set(file.name, prevCompSize);
+            setError('脚本包总大小不能超过 12 MB，请删减大文件后重试。');
+            return;
+          }
+
+          const isText = /\.(js|mjs|cjs|jsx|json|lrc|srt|txt|md|css|html)$/i.test(file.name);
+          const isJs = /\.(js|mjs|cjs|jsx)$/i.test(file.name);
+          if (isText) {
+            const text = await file.text();
+            addedCompanions.push({
+              name: file.name,
+              content: text,
+              encoding: 'utf8',
+              mimeType:
+                file.type || (isJs ? 'text/javascript; charset=utf-8' : 'text/plain; charset=utf-8'),
+              byteSize: file.size,
+              isJs,
+            });
+          } else {
+            const b64 = await readFileAsBase64(file);
+            addedCompanions.push({
+              name: file.name,
+              content: b64,
+              encoding: 'base64',
+              mimeType: file.type || 'application/octet-stream',
+              byteSize: file.size,
+              isJs: false,
+            });
+          }
         }
       }
-    }
 
-    setFilename(nextFilename);
-    setTitle(nextTitle);
-    setSource(nextSource);
+      setFilename(nextFilename);
+      setTitle(nextTitle);
+      setSource(nextSource);
 
-    if (addedCompanions.length > 0) {
-      setCompanions((prev) => {
-        const map = new Map<string, PendingCompanion>();
-        for (const p of prev) map.set(p.name, p);
-        for (const a of addedCompanions) map.set(a.name, a);
-        return Array.from(map.values()).slice(0, 10);
-      });
+      if (addedCompanions.length > 0) {
+        setCompanions((prev) => {
+          const map = new Map<string, PendingCompanion>();
+          for (const p of prev) map.set(p.name, p);
+          for (const a of addedCompanions) map.set(a.name, a);
+          return Array.from(map.values()).slice(0, 10);
+        });
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : '读取上传文件失败，请重试。');
     }
   };
 
@@ -196,7 +244,7 @@ export const UploadModal: React.FC<UploadModalProps> = ({
         }),
       });
 
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         script?: ScriptDetail;
         manageToken?: string;
         error?: string;
@@ -213,9 +261,12 @@ export const UploadModal: React.FC<UploadModalProps> = ({
       setSource('');
       setCompanions([]);
       setTurnstileToken('');
+      setTurnstileResetKey((k) => k + 1);
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : '上传请求失败');
+      setTurnstileToken('');
+      setTurnstileResetKey((k) => k + 1);
     } finally {
       setSubmitting(false);
     }
@@ -263,7 +314,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
               type="file"
               multiple
               accept=".jsx,.js,.mjs,.cjs,.jsxbin,.png,.jpg,.jpeg,.webp,.mp4,.webm,.mov,.m4v,.lrc,.srt,.json,.ffx,.txt"
-              onChange={(e) => void ingestFiles(e.target.files, false)}
+              onChange={(e) => {
+                const picked = e.target.files ? Array.from(e.target.files) : [];
+                e.target.value = '';
+                void ingestFiles(picked, false);
+              }}
               className="hidden"
             />
           </label>
@@ -282,7 +337,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
                   type="file"
                   multiple
                   accept=".js,.mjs,.cjs,.png,.jpg,.jpeg,.webp,.mp4,.webm,.mov,.m4v,.lrc,.srt,.json,.ffx,.txt"
-                  onChange={(e) => void ingestFiles(e.target.files, true)}
+                  onChange={(e) => {
+                    const picked = e.target.files ? Array.from(e.target.files) : [];
+                    e.target.value = '';
+                    void ingestFiles(picked, true);
+                  }}
                   className="hidden"
                 />
               </label>
@@ -399,7 +458,11 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           )}
 
           {/* Cloudflare Turnstile & Rate Limit Notice */}
-          <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />
+          <TurnstileWidget
+            siteKey={turnstileSiteKey}
+            resetKey={turnstileResetKey}
+            onToken={setTurnstileToken}
+          />
 
           {error && (
             <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-rose-300">

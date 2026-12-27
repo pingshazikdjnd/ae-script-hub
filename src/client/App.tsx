@@ -44,70 +44,16 @@ import {
 } from './components/StudioHeader.tsx';
 import {
   collectBlobUrls,
+  computeClearedBundledSlots,
+  extractUserAssetOverrides,
   getTier,
   loadBundledPreviewAssets,
   mergeVirtualAssets,
   parseEmbedIdFromPath,
   parseScriptIdFromPath,
   revokeUnusedBlobUrls,
+  type VirtualAssetSlot,
 } from './utils/bundle-assets.ts';
-
-function extractUserAssetOverrides(
-  next: VirtualAssetsInput,
-  bundled: VirtualAssetsInput,
-  prevUser: VirtualAssetsInput,
-): VirtualAssetsInput {
-  const user: VirtualAssetsInput = {};
-  if (
-    prevUser.coverDataUrl !== undefined ||
-    next.coverDataUrl !== bundled.coverDataUrl ||
-    next.coverName !== bundled.coverName
-  ) {
-    user.coverDataUrl = next.coverDataUrl;
-    user.coverName = next.coverName;
-    user.coverWidth = next.coverWidth;
-    user.coverHeight = next.coverHeight;
-  }
-  if (
-    prevUser.lrcText !== undefined ||
-    next.lrcText !== bundled.lrcText ||
-    next.lrcName !== bundled.lrcName
-  ) {
-    user.lrcText = next.lrcText;
-    user.lrcName = next.lrcName;
-  }
-  if (
-    prevUser.audioName !== undefined ||
-    next.audioName !== bundled.audioName ||
-    next.audioDuration !== bundled.audioDuration
-  ) {
-    user.audioName = next.audioName;
-    user.audioDuration = next.audioDuration;
-  }
-  if (
-    prevUser.videoUrl !== undefined ||
-    next.videoUrl !== bundled.videoUrl ||
-    next.videoName !== bundled.videoName
-  ) {
-    user.videoUrl = next.videoUrl;
-    user.videoName = next.videoName;
-    user.videoWidth = next.videoWidth;
-    user.videoHeight = next.videoHeight;
-    user.videoDuration = next.videoDuration;
-  }
-  if (next.videos) {
-    const userVideos: Record<string, NonNullable<VirtualAssetsInput['videos']>[string]> = {};
-    for (const [k, v] of Object.entries(next.videos)) {
-      if (prevUser.videos?.[k] !== undefined || bundled.videos?.[k]?.url !== v.url) {
-        userVideos[k] = v;
-      }
-    }
-    if (Object.keys(userVideos).length > 0) {
-      user.videos = userVideos;
-    }
-  }
-  return user;
-}
 
 type InspectorTab = 'code' | 'security' | 'versions' | 'feedback' | 'console';
 
@@ -162,9 +108,12 @@ export const App: React.FC = () => {
 
   const [userVirtualAssets, setUserVirtualAssets] = useState<VirtualAssetsInput>({});
   const [bundledAssets, setBundledAssets] = useState<VirtualAssetsInput>({});
+  const [clearedBundledSlots, setClearedBundledSlots] = useState<Set<VirtualAssetSlot>>(
+    () => new Set(),
+  );
   const effectiveVirtualAssets = useMemo(
-    () => mergeVirtualAssets(bundledAssets, userVirtualAssets),
-    [bundledAssets, userVirtualAssets],
+    () => mergeVirtualAssets(bundledAssets, userVirtualAssets, clearedBundledSlots),
+    [bundledAssets, userVirtualAssets, clearedBundledSlots],
   );
   const [audioObjectUrl, setAudioObjectUrl] = useState<string | null>(null);
 
@@ -172,6 +121,8 @@ export const App: React.FC = () => {
   userVirtualAssetsRef.current = userVirtualAssets;
   const bundledAssetsRef = useRef<VirtualAssetsInput>({});
   bundledAssetsRef.current = bundledAssets;
+  const clearedBundledSlotsRef = useRef<Set<VirtualAssetSlot>>(new Set());
+  clearedBundledSlotsRef.current = clearedBundledSlots;
   const effectiveVirtualAssetsRef = useRef<VirtualAssetsInput>({});
   effectiveVirtualAssetsRef.current = effectiveVirtualAssets;
   const audioObjectUrlRef = useRef<string | null>(null);
@@ -180,6 +131,7 @@ export const App: React.FC = () => {
   activeScriptIdRef.current = activeScript.id;
 
   const mountedRef = useRef(true);
+  const studioInitializedRef = useRef(false);
   const loadSeqRef = useRef(0);
   const execSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
@@ -283,6 +235,9 @@ export const App: React.FC = () => {
         bundledAssetsRef.current = nextBundled;
         setBundledAssets(nextBundled);
       };
+      const emptyCleared = new Set<VirtualAssetSlot>();
+      clearedBundledSlotsRef.current = emptyCleared;
+      setClearedBundledSlots(emptyCleared);
 
       const localSample = SAMPLE_SCRIPTS.find((s) => s.id === id);
       if (localSample) {
@@ -293,7 +248,7 @@ export const App: React.FC = () => {
         setIsDirty(false);
         void executeSource(
           localSample.source,
-          mergeVirtualAssets({}, userVirtualAssetsRef.current),
+          mergeVirtualAssets({}, userVirtualAssetsRef.current, emptyCleared),
         );
         return;
       }
@@ -318,7 +273,7 @@ export const App: React.FC = () => {
           return;
         }
         replaceBundled(bundled);
-        const mergedAssets = mergeVirtualAssets(bundled, userVirtualAssetsRef.current);
+        const mergedAssets = mergeVirtualAssets(bundled, userVirtualAssetsRef.current, emptyCleared);
         void executeSource(data.script.source, mergedAssets);
       } catch {
         // Ignore transient fetch errors or aborted loads
@@ -329,6 +284,8 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (embedScriptId || isAdminRoute) return;
+    if (studioInitializedRef.current) return;
+    studioInitializedRef.current = true;
     const deepId = parseScriptIdFromPath(window.location.pathname);
     if (deepId) {
       void loadScriptById(deepId, false);
@@ -532,6 +489,9 @@ export const App: React.FC = () => {
     const prevBundled = bundledAssetsRef.current;
     bundledAssetsRef.current = {};
     setBundledAssets({});
+    const emptyCleared = new Set<VirtualAssetSlot>();
+    clearedBundledSlotsRef.current = emptyCleared;
+    setClearedBundledSlots(emptyCleared);
     revokeUnusedBlobUrls(prevBundled, userVirtualAssetsRef.current);
 
     const bundled = await loadBundledPreviewAssets(created, controller.signal);
@@ -539,7 +499,10 @@ export const App: React.FC = () => {
     revokeUnusedBlobUrls(bundledAssetsRef.current, bundled, userVirtualAssetsRef.current);
     bundledAssetsRef.current = bundled;
     setBundledAssets(bundled);
-    void executeSource(created.source, mergeVirtualAssets(bundled, userVirtualAssetsRef.current));
+    void executeSource(
+      created.source,
+      mergeVirtualAssets(bundled, userVirtualAssetsRef.current, emptyCleared),
+    );
   };
 
   const handleAuthorUpdated = (updated: ScriptDetail) => {
@@ -582,14 +545,21 @@ export const App: React.FC = () => {
 
   const handleVirtualAssetsChange = (next: VirtualAssetsInput, nextAudioUrl?: string | null) => {
     const prevEffective = effectiveVirtualAssetsRef.current;
+    const nextCleared = computeClearedBundledSlots(
+      next,
+      bundledAssetsRef.current,
+      clearedBundledSlotsRef.current,
+    );
     const nextUser = extractUserAssetOverrides(
       next,
       bundledAssetsRef.current,
       userVirtualAssetsRef.current,
     );
-    const nextEffective = mergeVirtualAssets(bundledAssetsRef.current, nextUser);
+    const nextEffective = mergeVirtualAssets(bundledAssetsRef.current, nextUser, nextCleared);
     revokeUnusedBlobUrls(prevEffective, nextEffective);
 
+    clearedBundledSlotsRef.current = nextCleared;
+    setClearedBundledSlots(nextCleared);
     userVirtualAssetsRef.current = nextUser;
     setUserVirtualAssets(nextUser);
     if (nextAudioUrl !== undefined) {
@@ -603,9 +573,12 @@ export const App: React.FC = () => {
 
   const handleVirtualAssetsReset = () => {
     const prevEffective = effectiveVirtualAssetsRef.current;
-    const nextEffective = mergeVirtualAssets(bundledAssetsRef.current, {});
+    const emptyCleared = new Set<VirtualAssetSlot>();
+    const nextEffective = mergeVirtualAssets(bundledAssetsRef.current, {}, emptyCleared);
     revokeUnusedBlobUrls(prevEffective, nextEffective);
 
+    clearedBundledSlotsRef.current = emptyCleared;
+    setClearedBundledSlots(emptyCleared);
     userVirtualAssetsRef.current = {};
     setUserVirtualAssets({});
     setAudioObjectUrl((prev) => {
@@ -618,6 +591,8 @@ export const App: React.FC = () => {
   const handleUseVfxInSandbox = (clip: VfxClipRecord) => {
     const videoUrl = `/api/vfx/${encodeURIComponent(clip.id)}/video`;
     const prevEffective = effectiveVirtualAssetsRef.current;
+    const nextCleared = new Set<VirtualAssetSlot>(clearedBundledSlotsRef.current);
+    nextCleared.delete('video');
     const nextUser: VirtualAssetsInput = {
       ...userVirtualAssetsRef.current,
       videoUrl,
@@ -636,9 +611,11 @@ export const App: React.FC = () => {
         },
       },
     };
-    const nextEffective = mergeVirtualAssets(bundledAssetsRef.current, nextUser);
+    const nextEffective = mergeVirtualAssets(bundledAssetsRef.current, nextUser, nextCleared);
     revokeUnusedBlobUrls(prevEffective, nextEffective);
 
+    clearedBundledSlotsRef.current = nextCleared;
+    setClearedBundledSlots(nextCleared);
     userVirtualAssetsRef.current = nextUser;
     setUserVirtualAssets(nextUser);
     setIsVfxRoute(false);
@@ -665,9 +642,16 @@ export const App: React.FC = () => {
     return (
       <AdminDashboard
         onBackToStudio={(openScriptId) => {
-          const targetId = openScriptId || activeScript.id;
-          window.history.pushState(null, '', `/s/${encodeURIComponent(targetId)}`);
-          setIsAdminRoute(false);
+          if (openScriptId) {
+            studioInitializedRef.current = true;
+            window.history.pushState(null, '', `/s/${encodeURIComponent(openScriptId)}`);
+            setIsAdminRoute(false);
+            void loadScriptById(openScriptId, false);
+          } else {
+            const targetId = activeScriptIdRef.current;
+            window.history.pushState(null, '', `/s/${encodeURIComponent(targetId)}`);
+            setIsAdminRoute(false);
+          }
           void fetchScriptsList();
         }}
       />
@@ -780,6 +764,7 @@ export const App: React.FC = () => {
               </div>
               <VirtualAssetsBar
                 assets={effectiveVirtualAssets}
+                canReset={clearedBundledSlots.size > 0}
                 onChange={handleVirtualAssetsChange}
                 onReset={handleVirtualAssetsReset}
               />

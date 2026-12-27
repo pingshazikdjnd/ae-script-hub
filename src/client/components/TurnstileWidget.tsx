@@ -14,6 +14,7 @@ declare global {
           'error-callback'?: () => void;
         },
       ) => string;
+      reset?: (widgetId: string) => void;
       remove?: (widgetId: string) => void;
     };
   }
@@ -21,6 +22,7 @@ declare global {
 
 interface TurnstileWidgetProps {
   siteKey: string;
+  resetKey?: number;
   onToken: (token: string) => void;
 }
 
@@ -75,11 +77,25 @@ export function loadTurnstileApi(): Promise<void> {
   return turnstileLoadPromise;
 }
 
-export const TurnstileWidget: React.FC<TurnstileWidgetProps> = ({ siteKey, onToken }) => {
+export const TurnstileWidget: React.FC<TurnstileWidgetProps> = ({
+  siteKey,
+  resetKey,
+  onToken,
+}) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const widgetIdRef = useRef<string | null>(null);
   const onTokenRef = useRef(onToken);
   onTokenRef.current = onToken;
+  const prevResetKeyRef = useRef(resetKey);
+
+  useEffect(() => {
+    if (resetKey === undefined || resetKey === prevResetKeyRef.current) return;
+    prevResetKeyRef.current = resetKey;
+    if (widgetIdRef.current && window.turnstile?.reset) {
+      window.turnstile.reset(widgetIdRef.current);
+    }
+    onTokenRef.current('');
+  }, [resetKey]);
 
   useEffect(() => {
     if (!siteKey) return;

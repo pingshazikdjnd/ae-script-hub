@@ -1925,7 +1925,7 @@ export function bootAeSandboxEngine(
         'document',
         'parent',
         'top',
-        `'use strict';\n${code}`,
+        code,
       );
 
       fn.call(

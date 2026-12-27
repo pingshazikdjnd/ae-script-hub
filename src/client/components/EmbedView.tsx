@@ -28,11 +28,15 @@ export const EmbedView: React.FC<EmbedViewProps> = ({ scriptId }) => {
   const [error, setError] = useState<string | null>(null);
 
   const sandboxRef = useRef<AeSandboxClient | null>(null);
+  const mountedRef = useRef(true);
+  const execSeqRef = useRef(0);
 
   useEffect(() => {
+    mountedRef.current = true;
     const client = new AeSandboxClient();
     sandboxRef.current = client;
     return () => {
+      mountedRef.current = false;
       client.dispose();
       sandboxRef.current = null;
     };
@@ -40,38 +44,61 @@ export const EmbedView: React.FC<EmbedViewProps> = ({ scriptId }) => {
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
+    const bootSeq = ++execSeqRef.current;
+
     async function boot() {
       setLoading(true);
       setError(null);
       try {
         let detail = SAMPLE_SCRIPTS.find((s) => s.id === scriptId) ?? null;
         if (!detail) {
-          const res = await fetch(`/api/scripts/${encodeURIComponent(scriptId)}`);
-          if (!res.ok) throw new Error('脚本不存在或已被下架');
-          const data = (await res.json()) as { script: ScriptDetail };
+          const res = await fetch(`/api/scripts/${encodeURIComponent(scriptId)}`, {
+            signal: controller.signal,
+          });
+          const data = (await res.json().catch(() => ({}))) as {
+            script?: ScriptDetail;
+            error?: string;
+          };
+          if (!res.ok || !data.script) {
+            throw new Error(data.error || '脚本不存在或已被下架');
+          }
           detail = data.script;
         }
-        if (cancelled) return;
+        if (cancelled || controller.signal.aborted || !mountedRef.current) return;
         setScript(detail);
-        const assets = await loadBundledPreviewAssets(detail);
-        if (cancelled || !sandboxRef.current) return;
+        const assets = await loadBundledPreviewAssets(detail, controller.signal);
+        if (cancelled || controller.signal.aborted || !mountedRef.current || !sandboxRef.current) {
+          return;
+        }
         const snap = await sandboxRef.current.run(detail.source, assets);
-        if (!cancelled) setSnapshot(snap);
+        if (cancelled || !mountedRef.current || snap.cancelled || bootSeq !== execSeqRef.current) {
+          return;
+        }
+        setSnapshot(snap);
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : '加载嵌入预览失败');
+        if (!cancelled && !controller.signal.aborted && mountedRef.current) {
+          setError(err instanceof Error ? err.message : '加载嵌入预览失败');
+        }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && mountedRef.current) setLoading(false);
       }
     }
     void boot();
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [scriptId]);
 
   const handleUiEvent = useCallback(async (ev: UIEventPayload) => {
     if (!sandboxRef.current) return;
-    setSnapshot(await sandboxRef.current.sendUiEvent(ev));
+    const execSeq = ++execSeqRef.current;
+    const snap = await sandboxRef.current.sendUiEvent(ev);
+    if (!mountedRef.current || snap.cancelled || execSeq !== execSeqRef.current) {
+      return;
+    }
+    setSnapshot(snap);
   }, []);
 
   const hasUi = Boolean(snapshot?.uiRoot);

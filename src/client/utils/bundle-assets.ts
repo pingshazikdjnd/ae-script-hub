@@ -37,20 +37,135 @@ export function getTier(
   return 'safe';
 }
 
+export type VirtualAssetSlot = 'cover' | 'lrc' | 'audio' | 'video';
+
+export function computeClearedBundledSlots(
+  next: VirtualAssetsInput,
+  bundled: VirtualAssetsInput,
+  prevCleared: ReadonlySet<VirtualAssetSlot>,
+): Set<VirtualAssetSlot> {
+  const nextCleared = new Set<VirtualAssetSlot>(prevCleared);
+  if (next.coverDataUrl) nextCleared.delete('cover');
+  else if (bundled.coverDataUrl) nextCleared.add('cover');
+
+  if (next.lrcText) nextCleared.delete('lrc');
+  else if (bundled.lrcText) nextCleared.add('lrc');
+
+  if (next.audioName) nextCleared.delete('audio');
+  else if (bundled.audioName) nextCleared.add('audio');
+
+  const hasNextVideo = Boolean(
+    next.videoUrl || (next.videos && Object.keys(next.videos).length > 0),
+  );
+  const hasBundledVideo = Boolean(
+    bundled.videoUrl || (bundled.videos && Object.keys(bundled.videos).length > 0),
+  );
+  if (hasNextVideo) nextCleared.delete('video');
+  else if (hasBundledVideo) nextCleared.add('video');
+
+  return nextCleared;
+}
+
+export function extractUserAssetOverrides(
+  next: VirtualAssetsInput,
+  bundled: VirtualAssetsInput,
+  prevUser: VirtualAssetsInput,
+): VirtualAssetsInput {
+  const user: VirtualAssetsInput = {};
+  if (
+    next.coverDataUrl !== undefined &&
+    (prevUser.coverDataUrl !== undefined ||
+      next.coverDataUrl !== bundled.coverDataUrl ||
+      next.coverName !== bundled.coverName)
+  ) {
+    user.coverDataUrl = next.coverDataUrl;
+    user.coverName = next.coverName;
+    user.coverWidth = next.coverWidth;
+    user.coverHeight = next.coverHeight;
+  }
+  if (
+    next.lrcText !== undefined &&
+    (prevUser.lrcText !== undefined ||
+      next.lrcText !== bundled.lrcText ||
+      next.lrcName !== bundled.lrcName)
+  ) {
+    user.lrcText = next.lrcText;
+    user.lrcName = next.lrcName;
+  }
+  if (
+    next.audioName !== undefined &&
+    (prevUser.audioName !== undefined ||
+      next.audioName !== bundled.audioName ||
+      next.audioDuration !== bundled.audioDuration)
+  ) {
+    user.audioName = next.audioName;
+    user.audioDuration = next.audioDuration;
+  }
+  if (
+    next.videoUrl !== undefined &&
+    (prevUser.videoUrl !== undefined ||
+      next.videoUrl !== bundled.videoUrl ||
+      next.videoName !== bundled.videoName)
+  ) {
+    user.videoUrl = next.videoUrl;
+    user.videoName = next.videoName;
+    user.videoWidth = next.videoWidth;
+    user.videoHeight = next.videoHeight;
+    user.videoDuration = next.videoDuration;
+  }
+  if (next.videos) {
+    const userVideos: Record<string, NonNullable<VirtualAssetsInput['videos']>[string]> = {};
+    for (const [k, v] of Object.entries(next.videos)) {
+      if (prevUser.videos?.[k] !== undefined || bundled.videos?.[k]?.url !== v.url) {
+        userVideos[k] = v;
+      }
+    }
+    if (Object.keys(userVideos).length > 0) {
+      user.videos = userVideos;
+    }
+  }
+  return user;
+}
+
 export function mergeVirtualAssets(
   bundled: VirtualAssetsInput,
   user: VirtualAssetsInput,
+  clearedBundledSlots?: ReadonlySet<VirtualAssetSlot>,
 ): VirtualAssetsInput {
-  const merged: VirtualAssetsInput = { ...bundled };
+  const effectiveBundled: VirtualAssetsInput = { ...bundled };
+  if (clearedBundledSlots?.has('cover')) {
+    delete effectiveBundled.coverDataUrl;
+    delete effectiveBundled.coverName;
+    delete effectiveBundled.coverWidth;
+    delete effectiveBundled.coverHeight;
+  }
+  if (clearedBundledSlots?.has('lrc')) {
+    delete effectiveBundled.lrcText;
+    delete effectiveBundled.lrcName;
+  }
+  if (clearedBundledSlots?.has('audio')) {
+    delete effectiveBundled.audioName;
+    delete effectiveBundled.audioDuration;
+  }
+  if (clearedBundledSlots?.has('video')) {
+    delete effectiveBundled.videoUrl;
+    delete effectiveBundled.videoName;
+    delete effectiveBundled.videoWidth;
+    delete effectiveBundled.videoHeight;
+    delete effectiveBundled.videoDuration;
+    delete effectiveBundled.videos;
+  }
+
+  const merged: VirtualAssetsInput = { ...effectiveBundled };
   for (const [key, val] of Object.entries(user) as [keyof VirtualAssetsInput, unknown][]) {
     if (key === 'videos') continue;
     if (val !== undefined) {
       (merged as Record<string, unknown>)[key] = val;
     }
   }
-  if (bundled.videos || user.videos) {
+  if (effectiveBundled.videos || user.videos) {
     merged.videos = {
-      ...(bundled.videos ?? {}),
+      ...(effectiveBundled.videos ?? {}),
       ...(user.videos ?? {}),
     };
   }

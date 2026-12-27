@@ -29,7 +29,11 @@ import {
   constantTimeEqual,
   generateManageToken,
   getClientIp,
+  InvalidContentLengthError,
+  PayloadTooLargeError,
+  readJsonWithLimit,
   sha256Hex,
+  validateContentLengthHeader,
   verifyTurnstileToken,
 } from '../security.ts';
 import { createZipArchive } from '../zip.ts';
@@ -383,7 +387,11 @@ scriptsRoutes.post('/:id/reaudit', async (c) => {
     companionJsFiles,
   );
   const nextStatus: ScriptStatus =
-    aiAudit.verdict === 'safe' || aiAudit.verdict === 'privileged' ? 'published' : 'flagged';
+    row.status === 'rejected'
+      ? 'rejected'
+      : aiAudit.verdict === 'safe' || aiAudit.verdict === 'privileged'
+        ? 'published'
+        : 'flagged';
   const now = new Date().toISOString();
 
   await c.env.DB.prepare(
@@ -421,12 +429,16 @@ scriptsRoutes.post('/', async (c) => {
     return c.json({ error: '当前已暂停公开投稿' }, 403);
   }
 
-  const rawLen = c.req.header('content-length');
-  if (rawLen !== undefined) {
-    const len = Number(rawLen);
-    if (Number.isFinite(len) && len > SCRIPTS_MAX_BODY_BYTES) {
+  try {
+    validateContentLengthHeader(c.req.raw, SCRIPTS_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
       return c.json({ error: '请求体过大，脚本包上传上限为 18MB' }, 413);
     }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
   }
 
   await ensureSchema(c.env.DB);
@@ -441,7 +453,18 @@ scriptsRoutes.post('/', async (c) => {
     );
   }
 
-  const rawBody = await c.req.json().catch(() => null);
+  let rawBody: unknown;
+  try {
+    rawBody = await readJsonWithLimit(c.req.raw, SCRIPTS_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: '请求体过大，脚本包上传上限为 18MB' }, 413);
+    }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
+  }
   const parsed = uploadSchema.safeParse(rawBody);
   if (!parsed.success) {
     return c.json({ error: parsed.error.issues[0]?.message || '请求参数不合法' }, 400);
@@ -633,8 +656,10 @@ scriptsRoutes.post('/', async (c) => {
 
       await c.env.DB.prepare(
         `UPDATE scripts
-         SET status = ?, ai_audit_json = ?, tags_json = ?, description = ?, updated_at = ?
-         WHERE id = ? AND status = 'auditing' AND updated_at = ?`,
+         SET status = ?, ai_audit_json = ?, tags_json = ?,
+             description = CASE WHEN description = '' THEN ? ELSE description END,
+             updated_at = ?
+         WHERE id = ? AND status = 'auditing' AND r2_key = ?`,
       )
         .bind(
           nextStatus,
@@ -643,7 +668,7 @@ scriptsRoutes.post('/', async (c) => {
           finalDescription,
           new Date().toISOString(),
           id,
-          now,
+          entryR2Key,
         )
         .run();
     } catch (err) {
@@ -704,15 +729,18 @@ scriptsRoutes.patch('/:id', async (c) => {
     return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
   }
 
-  const rawLen = c.req.header('content-length');
-  if (rawLen !== undefined) {
-    const len = Number(rawLen);
-    if (Number.isFinite(len) && len > SCRIPTS_MAX_BODY_BYTES) {
+  let rawBody: unknown;
+  try {
+    rawBody = await readJsonWithLimit(c.req.raw, SCRIPTS_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
       return c.json({ error: '请求体过大，更新内容不能超过 18MB' }, 413);
     }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
   }
-
-  const rawBody = await c.req.json().catch(() => null);
   const parsed = authorUpdateSchema.safeParse(rawBody);
   if (!parsed.success) {
     return c.json({ error: parsed.error.issues[0]?.message || '更新参数不合法' }, 400);
@@ -752,6 +780,7 @@ scriptsRoutes.patch('/:id', async (c) => {
 
   let createdVersionId: string | null = null;
   let createdVersionKey: string | null = null;
+  let assignedVerNum: number | null = null;
 
   if (parsed.data.source !== undefined) {
     // Ensure legacy scripts have a preserved v1 snapshot before switching r2_key
@@ -846,6 +875,7 @@ scriptsRoutes.patch('/:id', async (c) => {
               now,
             )
             .run();
+          assignedVerNum = candidateVerNum;
           break;
         } catch (err) {
           if (isUniqueConstraintError(err) && attempt < 2) {
@@ -885,30 +915,59 @@ scriptsRoutes.patch('/:id', async (c) => {
     source = obj ? await obj.text() : '';
   }
 
+  let updateResult: D1Result;
   try {
-    await c.env.DB.prepare(
-      `UPDATE scripts
-       SET title = ?, description = ?, r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
-           static_report_json = ?, ai_audit_json = ?, files_json = ?,
-           has_script_ui = ?, has_comp_preview = ?, updated_at = ?
-       WHERE id = ?`,
-    )
-      .bind(
-        nextTitle,
-        nextDesc,
-        nextR2Key,
-        nextByteSize,
-        nextStatus,
-        staticReport.riskLevel,
-        JSON.stringify(staticReport),
-        aiAudit ? JSON.stringify(aiAudit) : null,
-        JSON.stringify(nextFiles),
-        nextHasScriptUI ? 1 : 0,
-        nextHasCompPreview ? 1 : 0,
-        now,
-        id,
+    if (assignedVerNum !== null) {
+      updateResult = await c.env.DB.prepare(
+        `UPDATE scripts
+         SET title = ?, description = ?, r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
+             static_report_json = ?, ai_audit_json = ?, files_json = ?,
+             has_script_ui = ?, has_comp_preview = ?, updated_at = ?
+         WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
       )
-      .run();
+        .bind(
+          nextTitle,
+          nextDesc,
+          nextR2Key,
+          nextByteSize,
+          nextStatus,
+          staticReport.riskLevel,
+          JSON.stringify(staticReport),
+          aiAudit ? JSON.stringify(aiAudit) : null,
+          JSON.stringify(nextFiles),
+          nextHasScriptUI ? 1 : 0,
+          nextHasCompPreview ? 1 : 0,
+          now,
+          id,
+          id,
+          assignedVerNum,
+        )
+        .run();
+    } else {
+      updateResult = await c.env.DB.prepare(
+        `UPDATE scripts
+         SET title = ?, description = ?, r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
+             static_report_json = ?, ai_audit_json = ?, files_json = ?,
+             has_script_ui = ?, has_comp_preview = ?, updated_at = ?
+         WHERE id = ? AND status != 'rejected'`,
+      )
+        .bind(
+          nextTitle,
+          nextDesc,
+          nextR2Key,
+          nextByteSize,
+          nextStatus,
+          staticReport.riskLevel,
+          JSON.stringify(staticReport),
+          aiAudit ? JSON.stringify(aiAudit) : null,
+          JSON.stringify(nextFiles),
+          nextHasScriptUI ? 1 : 0,
+          nextHasCompPreview ? 1 : 0,
+          now,
+          id,
+        )
+        .run();
+    }
   } catch (err) {
     if (createdVersionId) {
       await c.env.DB.prepare('DELETE FROM script_versions WHERE id = ?').bind(createdVersionId).run().catch(() => {});
@@ -917,6 +976,25 @@ scriptsRoutes.patch('/:id', async (c) => {
       await c.env.SCRIPTS_BUCKET.delete(createdVersionKey).catch(() => {});
     }
     throw err;
+  }
+
+  if (Number(updateResult.meta?.changes ?? 0) === 0) {
+    const latestRow = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ status: string }>();
+    if (!latestRow) {
+      if (createdVersionId) {
+        await c.env.DB.prepare('DELETE FROM script_versions WHERE id = ?').bind(createdVersionId).run().catch(() => {});
+      }
+      if (createdVersionKey) {
+        await c.env.SCRIPTS_BUCKET.delete(createdVersionKey).catch(() => {});
+      }
+      return c.json({ error: '脚本不存在' }, 404);
+    }
+    if (latestRow.status === 'rejected') {
+      return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
+    }
+    return c.json({ error: '检测到并发版本更新，当前已有更新版本生效，请刷新后重试。' }, 409);
   }
 
   if (parsed.data.source !== undefined) {

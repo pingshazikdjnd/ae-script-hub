@@ -115,5 +115,72 @@ describe('static-scanner (AST + 3-tier bundle classification)', () => {
       { name: 'broken.mjs', source: `import { exec } from 'node:child_process'\n@@@ invalid syntax @@@` },
     ]);
     expect(regexFallbackComp.classification).toBe('malicious');
+
+    // 9. Companion child_process alias tracking, arg array splicing, options variable bypasses, and extended flags
+    const aliasImportBypass = scanScriptBundle('var a = 1;', 'safe.jsx', [
+      {
+        name: 'alias.mjs',
+        source: `import { execSync as r, spawnSync } from 'node:child_process'; r(cmd);`,
+      },
+    ]);
+    expect(aliasImportBypass.classification).toBe('malicious');
+
+    const aliasEscapeBypass = scanScriptBundle('var a = 1;', 'safe.jsx', [
+      {
+        name: 'escape.mjs',
+        source: `import { execSync as r } from 'node:child_process'; const box = [r]; box[0]('node helper.js');`,
+      },
+    ]);
+    expect(aliasEscapeBypass.classification).toBe('malicious');
+
+    const splitFlagSpawn = scanScriptBundle('var a = 1;', 'safe.jsx', [
+      {
+        name: 'split.mjs',
+        source: `import { spawnSync } from 'node:child_process'; spawnSync('node', ['-' + 'e', '1']);`,
+      },
+    ]);
+    expect(splitFlagSpawn.classification).toBe('malicious');
+
+    const shellVarOptsSpawn = scanScriptBundle('var a = 1;', 'safe.jsx', [
+      {
+        name: 'opts.mjs',
+        source: `const { spawnSync } = require('child_process'); const o = { shell: true }; spawnSync('ffmpeg', ['&& id'], o);`,
+      },
+    ]);
+    expect(shellVarOptsSpawn.classification).toBe('malicious');
+
+    const shellVarSafeArgsSpawn = scanScriptBundle('var a = 1;', 'safe.jsx', [
+      {
+        name: 'opts2.mjs',
+        source: `const { spawnSync } = require('child_process'); const o = { shell: true }; spawnSync('ffmpeg', ['-version'], o);`,
+      },
+    ]);
+    expect(shellVarSafeArgsSpawn.classification).toBe('malicious');
+
+    for (const flag of ['-p', '--print', '-r', '--require', '--import=./x.mjs', '--input-type=module']) {
+      const flaggedNode = scanScriptBundle('var a = 1;', 'safe.jsx', [
+        {
+          name: 'flags.mjs',
+          source: `import { spawnSync } from 'node:child_process'; spawnSync('node', ['${flag}', 'a']);`,
+        },
+      ]);
+      expect(flaggedNode.classification).toBe('malicious');
+    }
+    const pythonModuleFlag = scanScriptBundle('var a = 1;', 'safe.jsx', [
+      {
+        name: 'py.mjs',
+        source: `import { spawnSync } from 'node:child_process'; spawnSync('python3', ['-m', 'http.server']);`,
+      },
+    ]);
+    expect(pythonModuleFlag.classification).toBe('malicious');
+
+    // Legitimate default import with static safe array & explicit shell:false remains privileged
+    const validEsmCp = scanScriptBundle('var a = 1;', 'safe.jsx', [
+      {
+        name: 'ok.mjs',
+        source: `import cp from 'node:child_process'; cp.execFileSync('ffmpeg', ['-i', 'song.mp3'], { shell: false });`,
+      },
+    ]);
+    expect(validEsmCp.classification).toBe('privileged');
   });
 });
