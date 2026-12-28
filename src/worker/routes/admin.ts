@@ -23,7 +23,7 @@ const adminVfxStatusSchema = z.object({
 export const adminRoutes = new Hono<{ Bindings: Bindings }>();
 
 adminRoutes.use('*', async (c, next) => {
-  const auth = checkAdminAuth(c.req.raw, c.env);
+  const auth = await checkAdminAuth(c.req.raw, c.env);
   if (!auth.ok) {
     return c.json(
       { error: '未授权访问管理后台：请配置 Cloudflare Access 或提供正确的 X-Admin-Key。' },
@@ -35,7 +35,7 @@ adminRoutes.use('*', async (c, next) => {
 
 adminRoutes.get('/scripts', async (c) => {
   await ensureSchema(c.env.DB);
-  const auth = checkAdminAuth(c.req.raw, c.env);
+  const auth = await checkAdminAuth(c.req.raw, c.env);
   const { results } = await c.env.DB.prepare(
     'SELECT * FROM scripts ORDER BY created_at DESC LIMIT 200',
   ).all<DbScriptRow>();
