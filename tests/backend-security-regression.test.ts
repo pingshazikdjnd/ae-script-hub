@@ -1940,5 +1940,117 @@ describe('backend security & data consistency regression suite', () => {
       .get(insertedSurvivingId!) as { r2_key: string } | undefined;
     expect(surviving).toBeDefined();
     expect(h.r2Store.has(surviving!.r2_key)).toBe(true);
+
+    // 6. reaudit concurrency guard: returns 409 if entry r2_key changed during AI audit (admin & author)
+    //    and wrangler.jsonc keeps Dashboard vars without committing empty CF_ACCESS_* overrides
+    const wranglerCfg = JSON.parse(
+      fs.readFileSync(path.resolve(process.cwd(), 'wrangler.jsonc'), 'utf8'),
+    ) as { keep_vars?: boolean; vars?: Record<string, unknown> };
+    expect(wranglerCfg.keep_vars).toBe(true);
+    expect(wranglerCfg.vars?.CF_ACCESS_TEAM_DOMAIN).toBeUndefined();
+    expect(wranglerCfg.vars?.CF_ACCESS_AUD).toBeUndefined();
+
+    let resolveMidReauditAi!: (val: { response: string }) => void;
+    let markMidReauditStarted: (() => void) | null = null;
+    let triggerMidReauditPause = false;
+    resetSchemaForTest();
+    const hReaudit = createTestHarness({
+      AI: {
+        run: async () => {
+          if (triggerMidReauditPause) {
+            return new Promise<{ response: string }>((resolve) => {
+              resolveMidReauditAi = resolve;
+              markMidReauditStarted?.();
+              markMidReauditStarted = null;
+            });
+          }
+          return {
+            response: JSON.stringify({
+              verdict: 'safe',
+              confidence: 0.99,
+              summary: 'Initial Safe Summary',
+              tags: ['V1'],
+              reasons: ['ok'],
+            }),
+          };
+        },
+      },
+    });
+    await ensureSchema(hReaudit.env.DB);
+
+    const seedRes = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Reaudit Version Guard',
+          filename: 'vguard.jsx',
+          source: 'var v = 1;',
+        }),
+      }),
+      hReaudit.env,
+    );
+    expect(seedRes.status).toBe(201);
+    const { script: seeded, manageToken: seedToken } = (await seedRes.json()) as {
+      script: { id: string };
+      manageToken: string;
+    };
+
+    for (const asAdmin of [true, false]) {
+      triggerMidReauditPause = true;
+      const aiStarted = new Promise<void>((resolve) => {
+        markMidReauditStarted = resolve;
+      });
+      const reauditPromise = app.fetch(
+        new Request(`https://ae.example.com/api/scripts/${seeded.id}/reaudit`, {
+          method: 'POST',
+          headers: asAdmin ? { 'X-Admin-Key': 'test-admin-secret' } : { 'X-Manage-Token': seedToken },
+        }),
+        hReaudit.env,
+      );
+      await Promise.race([
+        aiStarted,
+        reauditPromise.then((res) => {
+          throw new Error(`Expected reaudit to pause at AI.run, got HTTP ${res.status}`);
+        }),
+      ]);
+      triggerMidReauditPause = false;
+      const newVerPatch = await app.fetch(
+        new Request(`https://ae.example.com/api/scripts/${seeded.id}`, {
+          method: 'PATCH',
+          headers: { 'Content-Type': 'application/json', 'X-Manage-Token': seedToken },
+          body: JSON.stringify({ source: `var v = ${asAdmin ? 2 : 3};`, versionLabel: asAdmin ? 'v2' : 'v3' }),
+        }),
+        hReaudit.env,
+      );
+      expect(newVerPatch.status).toBe(200);
+      const patchedKey = (
+        hReaudit.rawDb.prepare('SELECT r2_key, ai_audit_json FROM scripts WHERE id = ?').get(seeded.id) as {
+          r2_key: string;
+          ai_audit_json: string;
+        }
+      );
+
+      const pendingResolve = resolveMidReauditAi;
+      resolveMidReauditAi = undefined as unknown as (val: { response: string }) => void;
+      pendingResolve({
+        response: JSON.stringify({
+          verdict: 'flagged',
+          confidence: 0.5,
+          summary: 'Stale Flagged Audit Should Not Persist',
+          tags: ['STALE'],
+          reasons: ['stale'],
+        }),
+      });
+      const reauditRes = await reauditPromise;
+      expect(reauditRes.status).toBe(409);
+
+      const postRow = hReaudit.rawDb
+        .prepare('SELECT r2_key, status, ai_audit_json FROM scripts WHERE id = ?')
+        .get(seeded.id) as { r2_key: string; status: string; ai_audit_json: string };
+      expect(postRow.r2_key).toBe(patchedKey.r2_key);
+      expect(postRow.status).toBe('published');
+      expect(postRow.ai_audit_json).not.toContain('Stale Flagged Audit Should Not Persist');
+    }
   });
 });

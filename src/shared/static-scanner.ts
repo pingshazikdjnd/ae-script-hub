@@ -183,7 +183,9 @@ function classifyBundle(
   return { riskLevel: 'low', classification: 'safe' };
 }
 
-const CHILD_PROCESS_MOD_RE = /^(node:)?child_process$/i;
+const CHILD_PROCESS_MOD_RE = /^(?:node:)?child_process$/i;
+const NODE_MODULE_MOD_RE = /^(?:node:)?module$/i;
+const DANGEROUS_LOADER_PROPS = new Set(['createRequire', 'mainModule', 'getBuiltinModule']);
 const CP_SAFE_SPAWN_BINS = /^(node(\.exe)?|ffmpeg(\.exe)?|ffprobe(\.exe)?|python3?(\.exe)?)$/i;
 
 function staticPropName(propNode: unknown, computed: boolean): string | null {
@@ -260,7 +262,7 @@ interface LexicalBinding {
 type BindingKey = LexicalBinding | string;
 
 interface LexicalScope {
-  kind: 'program' | 'function' | 'block';
+  kind: 'program' | 'param' | 'function' | 'block';
   parent: LexicalScope | null;
   bindings: Map<string, LexicalBinding>;
 }
@@ -312,6 +314,14 @@ function buildLexicalScopeResolver(ast: unknown): WeakMap<object, BindingKey> {
     return b;
   };
 
+  const ensureBodyVarBinding = (varScope: LexicalScope, name: string): LexicalBinding => {
+    if (varScope.kind === 'function' && varScope.parent?.kind === 'param') {
+      const paramHit = varScope.parent.bindings.get(name);
+      if (paramHit) return paramHit;
+    }
+    return ensureBinding(varScope, name);
+  };
+
   const nearestVarScope = (scope: LexicalScope): LexicalScope => {
     let cur: LexicalScope | null = scope;
     while (cur && cur.kind === 'block' && cur.parent) {
@@ -360,7 +370,10 @@ function buildLexicalScopeResolver(ast: unknown): WeakMap<object, BindingKey> {
         }
         for (const id of ids) {
           const name = String(id.name ?? '');
-          if (name) ensureBinding(target, name);
+          if (name) {
+            if (obj.kind === 'var') ensureBodyVarBinding(target, name);
+            else ensureBinding(target, name);
+          }
         }
       }
     }
@@ -415,7 +428,7 @@ function buildLexicalScopeResolver(ast: unknown): WeakMap<object, BindingKey> {
       }
       for (const id of ids) {
         const name = String(id.name ?? '');
-        if (name) ensureBinding(varScope, name);
+        if (name) ensureBodyVarBinding(varScope, name);
       }
     }
     for (const key of Object.keys(obj)) {
@@ -492,37 +505,35 @@ function buildLexicalScopeResolver(ast: unknown): WeakMap<object, BindingKey> {
           identKeyMap.set(obj.id, resolveBindingKey(scope, name));
         }
       }
-      const fnScope: LexicalScope = { kind: 'function', parent: scope, bindings: new Map() };
+      let paramParent: LexicalScope = scope;
       if (type === 'FunctionExpression' && obj.id && typeof obj.id === 'object') {
         const fnName = String((obj.id as Record<string, unknown>).name ?? '');
         if (fnName) {
-          ensureBinding(fnScope, fnName);
-          identKeyMap.set(obj.id, resolveBindingKey(fnScope, fnName));
+          const headerScope: LexicalScope = { kind: 'block', parent: scope, bindings: new Map() };
+          ensureBinding(headerScope, fnName);
+          identKeyMap.set(obj.id, resolveBindingKey(headerScope, fnName));
+          paramParent = headerScope;
         }
       }
+      const paramScope: LexicalScope = { kind: 'param', parent: paramParent, bindings: new Map() };
       if (Array.isArray(obj.params)) {
         const paramIds: Array<Record<string, unknown>> = [];
         for (const p of obj.params) collectPatternIdentifiers(p, paramIds);
         for (const id of paramIds) {
           const name = String(id.name ?? '');
-          if (name) ensureBinding(fnScope, name);
+          if (name) ensureBinding(paramScope, name);
         }
+        for (const p of obj.params) visit(p, obj, paramScope);
       }
+      const bodyScope: LexicalScope = { kind: 'function', parent: paramScope, bindings: new Map() };
       if (obj.body && typeof obj.body === 'object') {
         const bodyObj = obj.body as Record<string, unknown>;
         if (bodyObj.type === 'BlockStatement') {
-          prebindDirectLexicals(bodyObj.body, fnScope);
-          hoistVarsAndBlockFns(bodyObj.body, fnScope, fnScope);
-        }
-      }
-      if (Array.isArray(obj.params)) {
-        for (const p of obj.params) visit(p, obj, fnScope);
-      }
-      if (obj.body) {
-        if ((obj.body as Record<string, unknown>).type === 'BlockStatement') {
-          visitChildren(obj.body as Record<string, unknown>, fnScope);
+          prebindDirectLexicals(bodyObj.body, bodyScope);
+          hoistVarsAndBlockFns(bodyObj.body, bodyScope, bodyScope);
+          visitChildren(bodyObj, bodyScope);
         } else {
-          visit(obj.body, obj, fnScope);
+          visit(obj.body, obj, bodyScope);
         }
       }
       return;
@@ -618,7 +629,7 @@ function buildLexicalScopeResolver(ast: unknown): WeakMap<object, BindingKey> {
       }
       for (const id of ids) {
         const name = String(id.name ?? '');
-        if (name) ensureBinding(varScope, name);
+        if (name) ensureBodyVarBinding(varScope, name);
       }
       visitChildren(obj, scope);
       return;
@@ -780,16 +791,29 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
     }
   };
 
-  // Fixed-point binding collection handles ESM imports, CJS requires, destructuring & alias chains
+  const addAllowedCpExpr = (expr: unknown) => {
+    if (!expr || typeof expr !== 'object') return;
+    allowedAliasNodes.add(expr);
+    const e = expr as Record<string, unknown>;
+    if (e.type === 'AwaitExpression') addAllowedCpExpr(e.argument);
+    else if (e.type === 'ChainExpression') addAllowedCpExpr(e.expression);
+    else if (e.type === 'MemberExpression') addAllowedCpExpr(e.object);
+  };
+
+  // Fixed-point binding collection handles ESM imports, CJS requires, destructuring, defaults & alias chains
   for (let pass = 0; pass < 4 && !hasUnsafeConstruct; pass++) {
     const prevModSize = cpModuleAliases.size;
     const prevFnSize = cpFnAliases.size;
 
-    walkAst(compAst, (node) => {
+    walkAst(compAst, (node, parent) => {
       if (hasUnsafeConstruct) return;
       if (node.type === 'ImportDeclaration') {
         const src = node.source as Record<string, unknown> | undefined;
         const mod = src?.type === 'Literal' && typeof src.value === 'string' ? src.value : '';
+        if (NODE_MODULE_MOD_RE.test(mod)) {
+          hasUnsafeConstruct = true;
+          return;
+        }
         if (!CHILD_PROCESS_MOD_RE.test(mod)) return;
         const specs = Array.isArray(node.specifiers) ? node.specifiers : [];
         for (const s of specs) {
@@ -818,23 +842,23 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
       } else if (node.type === 'VariableDeclarator' && node.init) {
         const target = resolveCpTarget(node.init);
         if (target) {
-          allowedAliasNodes.add(node.init);
-          if ((node.init as Record<string, unknown>).type === 'MemberExpression') {
-            allowedAliasNodes.add((node.init as Record<string, unknown>).object);
-          }
+          addAllowedCpExpr(node.init);
           bindLhsTarget(node.id, target);
         }
       } else if (node.type === 'AssignmentExpression' && node.right) {
         const target = resolveCpTarget(node.right);
         if (target) {
-          if (node.operator !== '=') {
+          if (node.operator !== '=' || parent?.type !== 'ExpressionStatement') {
             hasUnsafeConstruct = true;
             return;
           }
-          allowedAliasNodes.add(node.right);
-          if ((node.right as Record<string, unknown>).type === 'MemberExpression') {
-            allowedAliasNodes.add((node.right as Record<string, unknown>).object);
-          }
+          addAllowedCpExpr(node.right);
+          bindLhsTarget(node.left, target);
+        }
+      } else if (node.type === 'AssignmentPattern' && node.right) {
+        const target = resolveCpTarget(node.right);
+        if (target) {
+          addAllowedCpExpr(node.right);
           bindLhsTarget(node.left, target);
         }
       }
@@ -847,10 +871,25 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
 
   if (hasUnsafeConstruct) return false;
 
+  const stripAsyncCallback = (methodName: string, rawArgs: unknown[]): unknown[] => {
+    if ((methodName === 'exec' || methodName === 'execFile') && rawArgs.length >= 2) {
+      const last = rawArgs[rawArgs.length - 1] as Record<string, unknown> | undefined;
+      if (last && (last.type === 'ArrowFunctionExpression' || last.type === 'FunctionExpression')) {
+        return rawArgs.slice(0, -1);
+      }
+    }
+    return rawArgs;
+  };
+
   const verifyCpCall = (methodName: string, args: unknown[]) => {
+    const effectiveArgs = stripAsyncCallback(methodName, args);
     if (methodName === 'exec' || methodName === 'execSync') {
-      const cmd = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
-      const optsNode = args.length >= 2 ? args[1] : null;
+      if (effectiveArgs.length < 1 || effectiveArgs.length > 2) {
+        hasUnsafeConstruct = true;
+        return;
+      }
+      const cmd = extractStaticStringArg(effectiveArgs[0]);
+      const optsNode = effectiveArgs.length === 2 ? effectiveArgs[1] : null;
       if (cmd !== null && isBenignCommandString(cmd) && !hasDangerousShellOption(optsNode)) {
         hasVerifiedBenignCall = true;
       } else {
@@ -864,23 +903,27 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
       methodName === 'spawn' ||
       methodName === 'spawnSync'
     ) {
-      const bin = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
+      if (effectiveArgs.length < 1 || effectiveArgs.length > 3) {
+        hasUnsafeConstruct = true;
+        return;
+      }
+      const bin = extractStaticStringArg(effectiveArgs[0]);
       const binName = bin ? (bin.trim().split(/[\\/]/).pop() ?? '') : '';
       const binLower = normalizeBinName(binName);
       const binOk = bin !== null && CP_SAFE_SPAWN_BINS.test(binName);
 
       let argsOk = true;
       let optsNode: unknown = null;
-      if (args.length === 2) {
-        const second = args[1] as Record<string, unknown> | undefined;
+      if (effectiveArgs.length === 2) {
+        const second = effectiveArgs[1] as Record<string, unknown> | undefined;
         if (second?.type === 'ObjectExpression') {
           optsNode = second;
         } else {
           argsOk = isStaticBenignArgArray(second, binLower);
         }
-      } else if (args.length >= 3) {
-        argsOk = isStaticBenignArgArray(args[1], binLower);
-        optsNode = args[2];
+      } else if (effectiveArgs.length === 3) {
+        argsOk = isStaticBenignArgArray(effectiveArgs[1], binLower);
+        optsNode = effectiveArgs[2];
       }
 
       if (binOk && argsOk && !hasDangerousShellOption(optsNode)) {
@@ -896,36 +939,76 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
   walkAst(compAst, (node) => {
     if (hasUnsafeConstruct) return;
     if (node.type === 'ImportExpression') {
-      if (extractStaticStringArg(node.source) === null) {
+      const mod = extractStaticStringArg(node.source);
+      if (
+        mod === null ||
+        NODE_MODULE_MOD_RE.test(mod) ||
+        (CHILD_PROCESS_MOD_RE.test(mod) && !allowedAliasNodes.has(node))
+      ) {
         hasUnsafeConstruct = true;
+      }
+      return;
+    }
+    if (node.type === 'MemberExpression') {
+      const prop = staticPropName(node.property, Boolean(node.computed));
+      if (prop !== null && DANGEROUS_LOADER_PROPS.has(prop)) {
+        hasUnsafeConstruct = true;
+        return;
+      }
+      if (node.computed && prop === null && node.object && typeof node.object === 'object') {
+        const objKey = identKeyMap.get(node.object);
+        if (objKey === 'global:process' || objKey === 'global:module') {
+          hasUnsafeConstruct = true;
+          return;
+        }
       }
       return;
     }
     if (node.type === 'CallExpression') {
       const callee = memberPath(node.callee);
       const args = Array.isArray(node.arguments) ? node.arguments : [];
-      if (callee === 'eval' || callee === 'Function') {
-        hasUnsafeConstruct = true;
-        return;
-      }
       if (
-        (isBareUnshadowedRequire(node.callee) || callee === 'module.require') &&
-        (args.length === 0 || extractStaticStringArg(args[0]) === null)
+        callee === 'eval' ||
+        callee === 'Function' ||
+        callee === 'createRequire' ||
+        callee === 'getBuiltinModule' ||
+        /(^|\.)(createRequire|getBuiltinModule)$/i.test(callee)
       ) {
         hasUnsafeConstruct = true;
         return;
       }
+      const isBareReq = isBareUnshadowedRequire(node.callee);
+      if (isBareReq || callee === 'module.require') {
+        const mod = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
+        if (mod === null || NODE_MODULE_MOD_RE.test(mod)) {
+          hasUnsafeConstruct = true;
+          return;
+        }
+        if (isBareReq && CHILD_PROCESS_MOD_RE.test(mod)) {
+          if (!allowedAliasNodes.has(node)) {
+            hasUnsafeConstruct = true;
+          }
+          return;
+        }
+      }
 
       const cpTarget = resolveCpTarget(node.callee);
       if (cpTarget) {
-        allowedAliasNodes.add(node.callee);
-        if ((node.callee as Record<string, unknown>).type === 'MemberExpression') {
-          allowedAliasNodes.add((node.callee as Record<string, unknown>).object);
-        }
+        addAllowedCpExpr(node.callee);
         if (cpTarget.kind === 'fn') {
           verifyCpCall(cpTarget.name, args);
         } else {
           hasUnsafeConstruct = true;
+        }
+        return;
+      }
+
+      // Non-whitelisted callee passing 'child_process' or 'node:module' string literal
+      for (const arg of args) {
+        const argMod = extractStaticStringArg(arg);
+        if (argMod !== null && (CHILD_PROCESS_MOD_RE.test(argMod) || NODE_MODULE_MOD_RE.test(argMod))) {
+          hasUnsafeConstruct = true;
+          return;
         }
       }
     } else if (node.type === 'NewExpression' && memberPath(node.callee) === 'Function') {
@@ -935,12 +1018,28 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
 
   if (hasUnsafeConstruct) return false;
 
-  // Reject any escaping / unverified reference to a child_process module or function alias
+  // Reject any escaping / unverified reference to a child_process module/function alias or global require
   walkAst(compAst, (node, parent) => {
     if (hasUnsafeConstruct) return;
     if (node.type === 'Identifier') {
       const key = identKeyMap.get(node);
       if (!key) return;
+      if (key === 'global:require') {
+        const isDirectStaticCall =
+          parent?.type === 'CallExpression' &&
+          parent.callee === node &&
+          Array.isArray(parent.arguments) &&
+          parent.arguments.length >= 1 &&
+          extractStaticStringArg(parent.arguments[0]) !== null;
+        if (!isDirectStaticCall) {
+          hasUnsafeConstruct = true;
+        }
+        return;
+      }
+      if (key === 'global:createRequire' || key === 'global:getBuiltinModule') {
+        hasUnsafeConstruct = true;
+        return;
+      }
       if (!cpModuleAliases.has(key) && !cpFnAliases.has(key)) return;
       if (allowedAliasNodes.has(node)) return;
       if (
@@ -1402,6 +1501,17 @@ export function scanScriptBundle(
               line,
             );
           }
+        } else if (NODE_MODULE_MOD_RE.test(mod)) {
+          hasDangerousShell = true;
+          pushFinding(
+            comp.name,
+            compLines,
+            'system_exec',
+            'critical',
+            `配套 JS 引入动态模块加载器 ${via}("${mod}")`,
+            '检测到引入 node:module / module，可用于动态构造 require 绕过安全检查。',
+            line,
+          );
         } else if (/^(node:)?fs(\/promises)?$/i.test(mod)) {
           pushFinding(
             comp.name,
@@ -1438,10 +1548,39 @@ export function scanScriptBundle(
               line,
             );
           }
+        } else if (node.type === 'MemberExpression') {
+          const prop = staticPropName(node.property, Boolean(node.computed));
+          if (prop !== null && DANGEROUS_LOADER_PROPS.has(prop)) {
+            hasDangerousShell = true;
+            pushFinding(
+              comp.name,
+              compLines,
+              'system_exec',
+              'critical',
+              `配套 JS 访问隐藏模块加载器 (.${prop})`,
+              '检测到 module.createRequire / process.mainModule / process.getBuiltinModule 访问，存在绕过模块静态审查风险。',
+              line,
+            );
+          }
         } else if (node.type === 'CallExpression') {
           const callee = memberPath(node.callee);
-          if (callee === 'require') {
-            const args = Array.isArray(node.arguments) ? node.arguments : [];
+          const args = Array.isArray(node.arguments) ? node.arguments : [];
+          if (
+            callee === 'createRequire' ||
+            callee === 'getBuiltinModule' ||
+            /(^|\.)(createRequire|getBuiltinModule)$/i.test(callee)
+          ) {
+            hasDangerousShell = true;
+            pushFinding(
+              comp.name,
+              compLines,
+              'system_exec',
+              'critical',
+              `配套 JS 调用隐藏模块加载器 (${callee})`,
+              '检测到动态模块加载调用，可用于隐匿引入高危系统模块。',
+              line,
+            );
+          } else if (callee === 'require') {
             const mod = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
             if (mod) {
               inspectModuleRef(mod, line, 'require');
@@ -1456,7 +1595,25 @@ export function scanScriptBundle(
                 line,
               );
             }
-          } else if (callee === 'fetch' || /(^|\.)fetch$/i.test(callee)) {
+          } else {
+            for (const arg of args) {
+              const argMod = extractStaticStringArg(arg);
+              if (argMod !== null && CHILD_PROCESS_MOD_RE.test(argMod)) {
+                hasDangerousShell = true;
+                pushFinding(
+                  comp.name,
+                  compLines,
+                  'system_exec',
+                  'critical',
+                  `配套 JS 疑似通过非标准加载器引入 ${argMod}`,
+                  '检测到向非标准加载函数传入 child_process 字符串字面量，存在隐匿执行风险。',
+                  line,
+                );
+                break;
+              }
+            }
+          }
+          if (callee === 'fetch' || /(^|\.)fetch$/i.test(callee)) {
             pushFinding(
               comp.name,
               compLines,
@@ -1513,6 +1670,22 @@ export function scanScriptBundle(
             'critical',
             '配套 JS 引入高危子进程模块 child_process',
             '正则降级模式检测到 child_process 引入，存在任意命令执行风险。',
+            line,
+          );
+        }
+        if (
+          /\b(createRequire|mainModule|getBuiltinModule)\b|(?:require|import)\s*\(\s*['"](node:)?module['"]\s*\)|\bfrom\s*['"](node:)?module['"]/i.test(
+            rawLine,
+          )
+        ) {
+          hasDangerousShell = true;
+          pushFinding(
+            comp.name,
+            compLines,
+            'system_exec',
+            'critical',
+            '配套 JS 引入隐藏模块加载器',
+            '正则降级模式检测到 createRequire / mainModule / getBuiltinModule，存在绕过审计风险。',
             line,
           );
         }

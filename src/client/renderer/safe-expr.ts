@@ -958,7 +958,7 @@ function step(state: EvalState): void {
   }
 }
 
-function safeToNumber(val: unknown, state: EvalState, depth = 0): number {
+function safeToNumber(val: unknown, state: EvalState): number {
   if (typeof val === 'number') return val;
   if (typeof val === 'boolean') return val ? 1 : 0;
   if (val === null) return 0;
@@ -972,11 +972,7 @@ function safeToNumber(val: unknown, state: EvalState, depth = 0): number {
   if (Array.isArray(val)) {
     if (val.length === 0) return 0;
     if (val.length > 1) return NaN;
-    if (depth >= MAX_COERCE_DEPTH) {
-      throw new Error('Safe expression coercion depth limit exceeded');
-    }
-    step(state);
-    return safeToNumber(val[0], state, depth + 1);
+    return Number(safeToString(val, state));
   }
   return NaN;
 }

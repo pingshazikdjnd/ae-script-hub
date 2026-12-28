@@ -1484,8 +1484,26 @@ export function bootAeSandboxEngine(
     activeComp = null;
 
     const allowedVideoSet = new Set<string>();
-    const isSafeVid = (u: string) =>
-      u.indexOf('blob:') === 0 || (u.indexOf('/api/vfx/') === 0 || u.indexOf('/api/scripts/') === 0) && u.indexOf('..') === -1;
+    const isSafeVid = (u: string) => {
+      if (u.indexOf('blob:') === 0) return true;
+      if (u.indexOf('/api/vfx/') !== 0 && u.indexOf('/api/scripts/') !== 0) return false;
+      const pathname = u.split(/[?#]/, 1)[0];
+      if (u.indexOf('\\') !== -1 || /%2e%2e/i.test(pathname)) return false;
+      const parts = pathname.split('/');
+      for (let pi = 0; pi < parts.length; pi++) {
+        const seg = parts[pi];
+        if (seg === '.' || seg === '..') return false;
+        try {
+          const dec = decodeURIComponent(seg);
+          if (dec === '.' || dec === '..' || dec.indexOf('\\') !== -1 || dec.indexOf('/') !== -1) {
+            return false;
+          }
+        } catch {
+          return false;
+        }
+      }
+      return true;
+    };
     if (typeof virtualAssets?.videoUrl === 'string' && isSafeVid(virtualAssets.videoUrl)) {
       allowedVideoSet.add(virtualAssets.videoUrl);
     }
@@ -1970,7 +1988,8 @@ export function bootAeSandboxEngine(
     } catch (err) {
       let msg = '脚本运行时错误';
       try {
-        msg = err instanceof Error && typeof err.message === 'string' ? err.message : String(err);
+        const rawMsg = err instanceof Error ? err.message : undefined;
+        msg = typeof rawMsg === 'string' ? rawMsg : String(err);
       } catch {
         msg = '脚本运行时错误';
       }
@@ -2011,7 +2030,8 @@ export function bootAeSandboxEngine(
     } catch (err) {
       let msg = '交互回调错误';
       try {
-        msg = err instanceof Error && typeof err.message === 'string' ? err.message : String(err);
+        const rawMsg = err instanceof Error ? err.message : undefined;
+        msg = typeof rawMsg === 'string' ? rawMsg : String(err);
       } catch {
         msg = '交互回调错误';
       }

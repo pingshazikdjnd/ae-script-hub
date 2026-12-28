@@ -60,6 +60,33 @@ function makeTimeoutSnapshot(message: string, error: string): SandboxSnapshot {
   };
 }
 
+function makeSanitizeErrorSnapshot(error: string): SandboxSnapshot {
+  return {
+    uiRoot: null,
+    comps: [],
+    activeCompId: null,
+    logs: [
+      {
+        level: 'error',
+        message: error,
+        timestamp: Date.now(),
+      },
+    ],
+    executionMs: 0,
+    isolationMode: 'iframe-worker-csp',
+    error,
+  };
+}
+
+function safeCoerceString(value: unknown, fallback = ''): string {
+  if (typeof value === 'string') return value;
+  try {
+    return String(value);
+  } catch {
+    return fallback;
+  }
+}
+
 export interface AssetUrlWhitelist {
   imageUrls: ReadonlySet<string>;
   videoUrls: ReadonlySet<string>;
@@ -75,9 +102,31 @@ function isWhitelistedImageScheme(url: unknown): url is string {
   );
 }
 
+function hasVideoTraversalSegment(url: string): boolean {
+  const pathname = url.split(/[?#]/, 1)[0];
+  if (url.includes('\\') || pathname.includes('\\') || /%2e%2e/i.test(pathname)) {
+    return true;
+  }
+  for (const seg of pathname.split('/')) {
+    if (seg === '.' || seg === '..') return true;
+    try {
+      const dec = decodeURIComponent(seg);
+      if (dec === '.' || dec === '..' || dec.includes('\\') || dec.includes('/')) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isWhitelistedVideoScheme(url: unknown): url is string {
   if (typeof url !== 'string' || !url) return false;
-  return url.startsWith('blob:') || (/^\/api\/(?:vfx|scripts)\//.test(url) && !url.includes('..'));
+  return (
+    url.startsWith('blob:') ||
+    (/^\/api\/(?:vfx|scripts)\//.test(url) && !hasVideoTraversalSegment(url))
+  );
 }
 
 export function collectVirtualAssetWhitelist(virtualAssets?: VirtualAssetsInput): AssetUrlWhitelist {
@@ -205,19 +254,11 @@ function sanitizeUiTree(root: ScriptUINode | null | undefined): ScriptUINode | n
         ? (node.type as ScriptUIControlType)
         : 'group';
     const safeText =
-      node.text === undefined
-        ? undefined
-        : typeof node.text === 'string'
-          ? node.text
-          : String(node.text);
+      node.text === undefined ? undefined : safeCoerceString(node.text);
     const safeTitle =
-      node.title === undefined
-        ? undefined
-        : typeof node.title === 'string'
-          ? node.title
-          : String(node.title);
+      node.title === undefined ? undefined : safeCoerceString(node.title);
     const safeItems = Array.isArray(node.items)
-      ? node.items.slice(0, 200).map(String)
+      ? node.items.slice(0, 200).map((item) => safeCoerceString(item))
       : undefined;
 
     return {
@@ -265,7 +306,7 @@ export function sanitizeSnapshotAssets(
             entry.level === 'security'
               ? entry.level
               : 'info',
-          message: typeof entry.message === 'string' ? entry.message : String(entry.message ?? ''),
+          message: safeCoerceString(entry.message ?? ''),
           timestamp:
             typeof entry.timestamp === 'number' && Number.isFinite(entry.timestamp)
               ? entry.timestamp
@@ -335,15 +376,7 @@ export function sanitizeSnapshotAssets(
 
   let safeError: string | undefined;
   if (snapshot.error !== undefined && snapshot.error !== null) {
-    if (typeof snapshot.error === 'string') {
-      safeError = snapshot.error;
-    } else {
-      try {
-        safeError = String(snapshot.error);
-      } catch {
-        safeError = '沙箱返回了无效错误对象';
-      }
-    }
+    safeError = safeCoerceString(snapshot.error, '沙箱返回了无效错误对象');
   }
 
   return {
@@ -547,9 +580,20 @@ export class AeSandboxClient {
       if (entry) {
         clearTimeout(entry.timer);
         this.pending.delete(requestId);
-        entry.resolve(sanitizeSnapshotAssets(snapshot, this.activeWhitelist));
+        let sanitized: SandboxSnapshot;
+        try {
+          sanitized = sanitizeSnapshotAssets(snapshot, this.activeWhitelist);
+        } catch {
+          sanitized = makeSanitizeErrorSnapshot('沙箱快照解析失败');
+        }
+        entry.resolve(sanitized);
       } else if (requestId === -1) {
-        const sanitized = sanitizeSnapshotAssets(snapshot, this.activeWhitelist);
+        let sanitized: SandboxSnapshot;
+        try {
+          sanitized = sanitizeSnapshotAssets(snapshot, this.activeWhitelist);
+        } catch {
+          sanitized = makeSanitizeErrorSnapshot('沙箱启动快照解析失败');
+        }
         if (this.resolveReady) {
           const resolve = this.resolveReady;
           this.resolveReady = null;

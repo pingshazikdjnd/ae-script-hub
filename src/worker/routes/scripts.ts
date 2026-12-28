@@ -402,7 +402,7 @@ scriptsRoutes.post('/:id/reaudit', async (c) => {
       `UPDATE scripts
        SET status = CASE WHEN status = 'rejected' THEN 'rejected' ELSE ? END,
            risk_level = ?, static_report_json = ?, ai_audit_json = ?, tags_json = ?, updated_at = ?
-       WHERE id = ?`,
+       WHERE id = ? AND r2_key = ?`,
     )
       .bind(
         computedStatus,
@@ -412,15 +412,25 @@ scriptsRoutes.post('/:id/reaudit', async (c) => {
         JSON.stringify(nextTags),
         now,
         id,
+        row.r2_key,
       )
       .run();
     if (Number(updateRes.meta?.changes ?? 0) === 0) {
-      return c.json({ error: '脚本不存在' }, 404);
+      const latestRow = await c.env.DB.prepare('SELECT id, r2_key FROM scripts WHERE id = ?')
+        .bind(id)
+        .first<{ id: string; r2_key: string }>();
+      if (!latestRow) {
+        return c.json({ error: '脚本不存在' }, 404);
+      }
+      return c.json({ error: '审计期间脚本已更新，请刷新后重试' }, 409);
     }
     const persistedRow = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
       .bind(id)
       .first<DbScriptRow>();
     if (!persistedRow) return c.json({ error: '脚本不存在' }, 404);
+    if (persistedRow.r2_key !== row.r2_key) {
+      return c.json({ error: '审计期间脚本已更新，请刷新后重试' }, 409);
+    }
     const persistedRecord = rowToRecord(persistedRow);
     const updated: ScriptDetail = {
       ...persistedRecord,
@@ -433,7 +443,7 @@ scriptsRoutes.post('/:id/reaudit', async (c) => {
   const updateRes = await c.env.DB.prepare(
     `UPDATE scripts
      SET status = ?, risk_level = ?, static_report_json = ?, ai_audit_json = ?, tags_json = ?, updated_at = ?
-     WHERE id = ? AND status != 'rejected'`,
+     WHERE id = ? AND status != 'rejected' AND r2_key = ?`,
   )
     .bind(
       computedStatus,
@@ -443,17 +453,21 @@ scriptsRoutes.post('/:id/reaudit', async (c) => {
       JSON.stringify(nextTags),
       now,
       id,
+      row.r2_key,
     )
     .run();
   if (Number(updateRes.meta?.changes ?? 0) === 0) {
-    const latestRow = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
+    const latestRow = await c.env.DB.prepare('SELECT status, r2_key FROM scripts WHERE id = ?')
       .bind(id)
-      .first<{ status: string }>();
+      .first<{ status: string; r2_key: string }>();
     if (!latestRow) {
       return c.json({ error: '脚本不存在' }, 404);
     }
     if (latestRow.status === 'rejected') {
       return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
+    }
+    if (latestRow.r2_key !== row.r2_key) {
+      return c.json({ error: '审计期间脚本已更新，请刷新后重试' }, 409);
     }
     return c.json({ error: '脚本状态已变更，请刷新后重试' }, 409);
   }

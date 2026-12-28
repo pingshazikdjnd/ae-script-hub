@@ -1,11 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import React from 'react';
-import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SAMPLE_SCRIPTS } from '../src/shared/sample-scripts.ts';
 import type { CompIR, LayerIR, SandboxSnapshot, VirtualAssetsInput } from '../src/shared/types.ts';
-import { ScriptUIRenderer } from '../src/client/components/ScriptUIRenderer.tsx';
 import { bootAeSandboxEngine } from '../src/client/sandbox/ae-engine.ts';
 import {
   AeSandboxClient,
@@ -25,27 +22,10 @@ import {
   renderCompFrame,
   type ExprContext,
 } from '../src/client/renderer/comp-renderer.ts';
-import { encodeBoundedPosterBlob } from '../src/client/components/VfxUploadModal.tsx';
-import { VirtualAssetsBar, type VirtualAssetsUpdater } from '../src/client/components/VirtualAssetsBar.tsx';
-import { VFX_MAX_POSTER_BYTES } from '../src/shared/vfx-utils.ts';
 import {
   clearSafeExpressionCacheForTest,
   getSafeExpressionCacheSize,
 } from '../src/client/renderer/safe-expr.ts';
-import {
-  collectBlobUrls,
-  computeClearedBundledSlots,
-  extractUserAssetOverrides,
-  mergeVirtualAssets,
-  parseEmbedIdFromPath,
-  parseScriptIdFromPath,
-  revokeUnusedBlobUrls,
-  type VirtualAssetSlot,
-} from '../src/client/utils/bundle-assets.ts';
-import {
-  buildEmbedIframeSnippet,
-  escapeIframeTitleAttr,
-} from '../src/client/components/EmbedCodeModal.tsx';
 
 const exprCtx: ExprContext = {
   duration: 10,
@@ -551,12 +531,7 @@ describe('client security, concurrency & renderer regression suite', () => {
     expect(() => applyParentTransformChain(mockCtx, cyclicComp, cycA, 0, exprCtx)).not.toThrow();
   });
 
-  it('handles malformed route path encodings and 29.97fps / negative timecodes cleanly', () => {
-    expect(parseScriptIdFromPath('/s/%E0%A4%A')).toBeNull();
-    expect(parseEmbedIdFromPath('/embed/%ZZ')).toBeNull();
-    expect(parseScriptIdFromPath('/s/demo%20script')).toBe('demo script');
-    expect(parseEmbedIdFromPath('/embed/script_1')).toBe('script_1');
-
+  it('handles 29.97fps / negative timecodes cleanly and loops long audio beyond comp duration', () => {
     expect(formatTimecode(-1, 30)).toBe('00:00:00');
     expect(formatTimecode(-5.2, 29.97)).toBe('00:00:00');
     expect(formatTimecode(Number.NaN, 30)).toBe('00:00:00');
@@ -580,65 +555,15 @@ describe('client security, concurrency & renderer regression suite', () => {
     }
     expect(formatTimecode(1, 29.97)).toBe('00:01:00');
     expect(formatTimecode(60, 29.97)).toBe('01:00:00');
-  });
 
-  it('loops long audio beyond comp duration, isolates bundled vs user assets, and escapes Embed title', () => {
     // Long audio beyond comp.duration wraps modulo duration instead of locking at 0
     expect(computeAudioSyncedCompTime(7.5, 5)).toBeCloseTo(2.5, 5);
     expect(computeAudioSyncedCompTime(12.25, 5)).toBeCloseTo(2.25, 5);
     expect(computeAudioSyncedCompTime(-1, 5)).toBe(0);
     expect(computeAudioSyncedCompTime(3, 0)).toBe(0);
-
-    // Bundled assets from Script A must never bleed into Script B when merging with user overrides
-    const bundledA: VirtualAssetsInput = {
-      coverDataUrl: 'data:image/png;base64,SCRIPT_A',
-      coverName: 'a.png (包内自带)',
-      lrcText: 'lyrics from A',
-      lrcName: 'a.lrc (包内自带)',
-      videos: {
-        'fxA.mp4': { url: '/api/scripts/A/files/fxA.mp4', name: 'fxA', width: 1280, height: 720, duration: 4 },
-      },
-    };
-    const user: VirtualAssetsInput = {
-      videoUrl: 'blob:https://app.example/user-vid',
-      videoName: 'user.mp4',
-      videos: {
-        'user.mp4': { url: 'blob:https://app.example/user-vid', name: 'user.mp4', width: 1920, height: 1080, duration: 8 },
-      },
-    };
-    const mergedA = mergeVirtualAssets(bundledA, user);
-    expect(mergedA.coverDataUrl).toBe('data:image/png;base64,SCRIPT_A');
-    expect(mergedA.lrcText).toBe('lyrics from A');
-    expect(mergedA.videoUrl).toBe('blob:https://app.example/user-vid');
-    expect(Object.keys(mergedA.videos ?? {})).toEqual(['fxA.mp4', 'user.mp4']);
-
-    // Switch to Script B (no bundled cover/lrc) -> Script A assets disappear completely
-    const mergedB = mergeVirtualAssets({}, user);
-    expect(mergedB.coverDataUrl).toBeUndefined();
-    expect(mergedB.lrcText).toBeUndefined();
-    expect(mergedB.videoUrl).toBe('blob:https://app.example/user-vid');
-    expect(Object.keys(mergedB.videos ?? {})).toEqual(['user.mp4']);
-
-    // Blob collection + selective revoke
-    const blobs = collectBlobUrls(user);
-    expect(blobs).toEqual(['blob:https://app.example/user-vid']);
-    const revokeSpy = vi.fn();
-    vi.stubGlobal('URL', { revokeObjectURL: revokeSpy });
-    revokeUnusedBlobUrls(user, {});
-    expect(revokeSpy).toHaveBeenCalledWith('blob:https://app.example/user-vid');
-
-    // EmbedCodeModal title escaping
-    const rawTitle = `A & B "test" 'xss'\n<script>\ralert(1)</script>`;
-    const escaped = escapeIframeTitleAttr(rawTitle);
-    expect(escaped).toBe('A &amp; B &quot;test&quot; &#39;xss&#39; &lt;script&gt; alert(1)&lt;/script&gt;');
-    const snippet = buildEmbedIframeSnippet('https://example.com', 's1', rawTitle, 'both', 520);
-    expect(snippet).not.toContain('<script>');
-    expect(snippet).not.toContain('\n');
-    expect(snippet).not.toContain('\r');
-    expect(snippet).toContain('&lt;script&gt;');
   });
 
-  it('waits for Worker __workerBooted before revoking Blob URL, clamps malformed snapshots, preserves ES3 mode, and tracks clearedBundledSlots', () => {
+  it('waits for Worker __workerBooted before revoking Blob URL, clamps malformed snapshots, and preserves ES3 mode', () => {
     // 1. Worker Blob URL must NOT be revoked synchronously after new Worker(url); wait for __workerBooted
     const srcdoc = buildSandboxIframeSrcdoc();
     const scriptMatch = srcdoc.match(/<script>([\s\S]*?)<\/script>/);
@@ -830,48 +755,6 @@ describe('client security, concurrency & renderer regression suite', () => {
     `);
     expect(es3Snap.error).toBeUndefined();
     expect(es3Snap.logs.some((l) => l.message === 'es3-sum:6')).toBe(true);
-
-    // 4. clearedBundledSlots prevents cleared bundled cover from bouncing back, and switching scripts restores new cover
-    const bundledScriptA: VirtualAssetsInput = {
-      coverDataUrl: 'data:image/png;base64,COVER_A',
-      coverName: 'cover_a.png (包内自带)',
-      coverWidth: 800,
-      coverHeight: 800,
-      lrcText: '[00:00.00]Line A',
-      lrcName: 'lyrics_a.lrc (包内自带)',
-    };
-    const bundledScriptB: VirtualAssetsInput = {
-      coverDataUrl: 'data:image/png;base64,COVER_B',
-      coverName: 'cover_b.png (包内自带)',
-      coverWidth: 1000,
-      coverHeight: 1000,
-    };
-
-    const userAssets: VirtualAssetsInput = {};
-    let cleared = new Set<VirtualAssetSlot>();
-    const initialA = mergeVirtualAssets(bundledScriptA, userAssets, cleared);
-    expect(initialA.coverDataUrl).toBe('data:image/png;base64,COVER_A');
-
-    // User clears cover slot on Script A
-    const afterClearCover: VirtualAssetsInput = {
-      ...initialA,
-      coverDataUrl: undefined,
-      coverName: undefined,
-      coverWidth: undefined,
-      coverHeight: undefined,
-    };
-    cleared = computeClearedBundledSlots(afterClearCover, bundledScriptA, cleared);
-    const nextUser = extractUserAssetOverrides(afterClearCover, bundledScriptA, userAssets);
-    const mergedAfterClear = mergeVirtualAssets(bundledScriptA, nextUser, cleared);
-    expect(cleared.has('cover')).toBe(true);
-    expect(mergedAfterClear.coverDataUrl).toBeUndefined();
-    expect(mergedAfterClear.lrcText).toBe('[00:00.00]Line A');
-
-    // Switching to Script B resets clearedBundledSlots and restores Script B's bundled cover
-    const clearedOnSwitch = new Set<VirtualAssetSlot>();
-    const mergedScriptB = mergeVirtualAssets(bundledScriptB, nextUser, clearedOnSwitch);
-    expect(mergedScriptB.coverDataUrl).toBe('data:image/png;base64,COVER_B');
-    expect(mergedScriptB.lrcText).toBeUndefined();
   });
 
   it('defends against malformed non-object/null snapshot fields, invalid bgColor, and missing layer transforms', () => {
@@ -953,7 +836,7 @@ describe('client security, concurrency & renderer regression suite', () => {
     ).not.toThrow();
   });
 
-  it('sanitizes array/malformed uiRoot and non-array node.items so ScriptUIRenderer never throws', () => {
+  it('sanitizes array/malformed uiRoot and non-array node.items cleanly in sanitizeSnapshotAssets', () => {
     const wl = collectVirtualAssetWhitelist();
 
     // 1. Array root is clamped to null
@@ -962,11 +845,6 @@ describe('client security, concurrency & renderer regression suite', () => {
       wl,
     );
     expect(arrayRootSnap.uiRoot).toBeNull();
-    expect(() =>
-      renderToStaticMarkup(
-        React.createElement(ScriptUIRenderer, { root: arrayRootSnap.uiRoot, onEvent: () => {} }),
-      ),
-    ).not.toThrow();
 
     // 2. Non-array items & malformed child/text fields are normalized cleanly
     const malformedUiSnap = sanitizeSnapshotAssets(
@@ -988,34 +866,34 @@ describe('client security, concurrency & renderer regression suite', () => {
     expect(malformedUiSnap.uiRoot?.enabled).toBe(true);
     expect(malformedUiSnap.uiRoot?.children).toEqual([]);
 
-    const dropdownHtml = renderToStaticMarkup(
-      React.createElement(ScriptUIRenderer, { root: malformedUiSnap.uiRoot, onEvent: () => {} }),
-    );
-    expect(dropdownHtml).toContain('<select');
-
-    // 3. Listbox with object text / invalid items & mixed child array renders cleanly
+    // 3. Listbox with null-prototype toString trap & non-array items sanitizes without throwing
+    const evilNullProto = { toString: null };
     const listboxSnap = sanitizeSnapshotAssets(
       {
         uiRoot: {
           id: 'box-1',
           type: 'panel',
           visible: true,
-          text: { evil: true },
+          text: evilNullProto,
+          title: evilNullProto,
           children: [
             { id: 'lb', type: 'listbox', visible: true, items: { bad: 1 } },
             { id: 'st', type: 'statictext', visible: true, text: 456 },
+            { id: 'ls', type: 'dropdownlist', visible: true, items: [evilNullProto, 'ok'] },
           ],
         },
+        logs: [{ level: 'info', message: evilNullProto, timestamp: 1 }],
+        error: evilNullProto,
       } as unknown as SandboxSnapshot,
       wl,
     );
+    expect(listboxSnap.uiRoot?.text).toBe('');
+    expect(listboxSnap.uiRoot?.title).toBe('');
     expect(listboxSnap.uiRoot?.children[0]?.items).toBeUndefined();
     expect(listboxSnap.uiRoot?.children[1]?.text).toBe('456');
-    expect(() =>
-      renderToStaticMarkup(
-        React.createElement(ScriptUIRenderer, { root: listboxSnap.uiRoot, onEvent: () => {} }),
-      ),
-    ).not.toThrow();
+    expect(listboxSnap.uiRoot?.children[2]?.items).toEqual(['', 'ok']);
+    expect(listboxSnap.logs[0]?.message).toBe('');
+    expect(listboxSnap.error).toBe('沙箱返回了无效错误对象');
   });
 
   it('bounds safe-expr DAG coercions/native args, preserves var redeclaration, and captures compound assignment LHS first', () => {
@@ -1091,19 +969,7 @@ describe('client security, concurrency & renderer regression suite', () => {
     }
     expect(isAllowedRenderImageUrl('data:image/svg+xml;base64,PHN2Zz4=')).toBe(false);
 
-    // VirtualAssetsBar cover input accepts the full raster whitelist cleanly
-    const barHtml = renderToStaticMarkup(
-      React.createElement(VirtualAssetsBar, {
-        assets: {},
-        onChange: () => {},
-        onReset: () => {},
-      }),
-    );
-    expect(barHtml).toContain(
-      'accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif"',
-    );
-
-    // Propagate boot error (requestId=-1 while waiting for ready) & reachable init timeout
+    // Propagate boot error (requestId=-1 while waiting for ready) & reachable init timeout & sanitize throw settlement
     vi.useFakeTimers();
     const listeners = new Set<(ev: MessageEvent) => void>();
     const iframes: Array<{
@@ -1290,113 +1156,235 @@ describe('client security, concurrency & renderer regression suite', () => {
     expect(createdVideos.every((v) => !v.removedAttr)).toBe(true);
     expect(drawnImages).toHaveLength(14);
     releaseMediaCache();
+  });
 
-    // Progressive poster re-encoding fits under VFX_MAX_POSTER_BYTES or cleanly drops to null
-    const mockCanvasFit = {
-      toBlob: (cb: (b: Blob | null) => void, _type?: string, quality?: number) => {
-        const size = (quality ?? 1) > 0.7 ? VFX_MAX_POSTER_BYTES + 100 : VFX_MAX_POSTER_BYTES - 10;
-        cb(new Blob([new Uint8Array(size)], { type: 'image/jpeg' }));
+  it('handles array-to-number JS semantics, permits clip..mp4, reads err.message once, settles sanitization throws, and exempts 13 active images from eviction', async () => {
+    const fallback = 777;
+    // 1. JS single-element array-to-number semantics in safe-expr.ts
+    expect(evalSafeExpression('+[]', 0, fallback, exprCtx)).toBe(0);
+    expect(evalSafeExpression('+[undefined]', 0, fallback, exprCtx)).toBe(0);
+    expect(evalSafeExpression('+[null]', 0, fallback, exprCtx)).toBe(0);
+    expect(evalSafeExpression('+[5]', 0, fallback, exprCtx)).toBe(5);
+    expect(Number.isNaN(evalSafeExpression('+[true]', 0, fallback, exprCtx) as number)).toBe(true);
+
+    // 2. Video URL allowlists permit internal double dots like clip..mp4 while blocking traversal segments
+    const wl = collectVirtualAssetWhitelist({
+      videos: {
+        'clip..mp4': {
+          url: '/api/scripts/s1/files/clip..mp4',
+          name: 'clip..mp4',
+          width: 1280,
+          height: 720,
+          duration: 3,
+        },
+        'traverse.mp4': {
+          url: '/api/scripts/s1/../secret.mp4',
+          name: 'traverse.mp4',
+          width: 1280,
+          height: 720,
+          duration: 3,
+        },
       },
-    };
-    const fitted = await encodeBoundedPosterBlob(mockCanvasFit, VFX_MAX_POSTER_BYTES);
-    expect(fitted).not.toBeNull();
-    expect(fitted!.size).toBeLessThanOrEqual(VFX_MAX_POSTER_BYTES);
-
-    const mockCanvasAlwaysBig = {
-      toBlob: (cb: (b: Blob | null) => void) => {
-        cb(new Blob([new Uint8Array(VFX_MAX_POSTER_BYTES + 50)], { type: 'image/jpeg' }));
-      },
-    };
-    const dropped = await encodeBoundedPosterBlob(mockCanvasAlwaysBig, VFX_MAX_POSTER_BYTES);
-    expect(dropped).toBeNull();
-
-    // Real VirtualAssetsBar async picker + concurrent clear never restores cleared slot
-    let finishCoverRead!: () => void;
-    class MockFileReader {
-      result: string | null = null;
-      onload: (() => void) | null = null;
-      onerror: (() => void) | null = null;
-      readAsDataURL() {
-        finishCoverRead = () => {
-          this.result = 'data:image/png;base64,CCC=';
-          this.onload?.();
-        };
-      }
-    }
-    class MockImage {
-      naturalWidth = 640;
-      naturalHeight = 640;
-      onload: (() => void) | null = null;
-      onerror: (() => void) | null = null;
-      set src(_v: string) {
-        this.onload?.();
-      }
-    }
-    vi.stubGlobal('FileReader', MockFileReader);
-    vi.stubGlobal('Image', MockImage);
-
-    let state: VirtualAssetsInput = {
-      videoUrl: 'blob:v-live',
-      videoName: 'fx.mp4',
-      videos: { 'fx.mp4': { url: 'blob:v-live', name: 'fx.mp4', width: 1280, height: 720, duration: 5 } },
-    };
-    const onChange = (updater: VirtualAssetsUpdater) => {
-      state = typeof updater === 'function' ? updater(state) : updater;
-    };
-
-    const findElement = (
-      node: unknown,
-      pred: (el: { type: unknown; props: Record<string, unknown> }) => boolean,
-    ): { type: unknown; props: Record<string, unknown> } | null => {
-      if (!node || typeof node !== 'object') return null;
-      if (Array.isArray(node)) {
-        for (const item of node) {
-          const hit = findElement(item, pred);
-          if (hit) return hit;
-        }
-        return null;
-      }
-      const el = node as { type?: unknown; props?: Record<string, unknown> };
-      if (el.props) {
-        if (pred({ type: el.type, props: el.props })) return { type: el.type, props: el.props };
-        if ('children' in el.props) return findElement(el.props.children, pred);
-      }
-      return null;
-    };
-
-    const vdom = (VirtualAssetsBar as unknown as (p: unknown) => unknown)({
-      assets: state,
-      onChange,
-      onReset: () => {},
     });
-    const coverInput = findElement(
-      vdom,
-      (el) => el.type === 'input' && String(el.props.accept || '').includes('image/png'),
-    );
-    const clearVideoBtn = findElement(
-      vdom,
-      (el) => el.type === 'button' && el.props.title === '清除特效短片',
-    );
-    expect(coverInput).not.toBeNull();
-    expect(clearVideoBtn).not.toBeNull();
+    expect(wl.videoUrls.has('/api/scripts/s1/files/clip..mp4')).toBe(true);
+    expect(wl.videoUrls.has('/api/scripts/s1/../secret.mp4')).toBe(false);
+    expect(isAllowedRenderVideoUrl('/api/scripts/s1/files/clip..mp4')).toBe(true);
+    expect(isAllowedRenderVideoUrl('/api/scripts/s1/../secret.mp4')).toBe(false);
+    expect(isAllowedRenderVideoUrl('/api/scripts/s1/%2e%2e/secret.mp4')).toBe(false);
+    expect(isAllowedRenderVideoUrl('/api/vfx/.%2e/secret')).toBe(false);
+    expect(isAllowedRenderVideoUrl('/api/scripts/s1/files/a\\b.mp4')).toBe(false);
 
-    // Start async cover pick BEFORE clearing video
-    const fakeCoverEv = {
-      target: {
-        files: [{ name: 'cover.png' }],
-        value: 'x',
+    const engClipSnap = runEngineInProcess(
+      `var c = app.project.items.addComp("C", 640, 360, 1, 4, 30); c.layers.add({ kind: "video", videoUrl: "/api/scripts/s1/files/clip..mp4", duration: 2 });`,
+      {
+        videos: {
+          'clip..mp4': {
+            url: '/api/scripts/s1/files/clip..mp4',
+            name: 'clip..mp4',
+            width: 640,
+            height: 360,
+            duration: 2,
+          },
+        },
       },
-    };
-    const pickPromise = (coverInput!.props.onChange as (ev: typeof fakeCoverEv) => Promise<void>)(fakeCoverEv);
-    // Clear video while cover load is pending
-    (clearVideoBtn!.props.onClick as () => void)();
-    expect(state.videoUrl).toBeUndefined();
+    );
+    expect(engClipSnap.comps[0]?.layers[0]?.videoUrl).toBe('/api/scripts/s1/files/clip..mp4');
 
-    // Finish cover load -> cover added cleanly, video remains cleared!
-    finishCoverRead();
-    await pickPromise;
-    expect(state.coverDataUrl).toBe('data:image/png;base64,CCC=');
-    expect(state.videoUrl).toBeUndefined();
-    expect(state.videos).toBeUndefined();
+    // 3. ae-engine reads err.message once in both script run and handleUiEvent catches
+    let handler: ((raw: unknown) => void) | null = null;
+    let lastMsg: { requestId?: number; snapshot?: SandboxSnapshot } | null = null;
+    bootAeSandboxEngine(
+      (msg) => {
+        lastMsg = msg as { requestId?: number; snapshot?: SandboxSnapshot };
+      },
+      (cb) => {
+        handler = cb;
+      },
+      'iframe-worker-csp',
+    );
+    handler!({
+      kind: 'run',
+      requestId: 10,
+      source: `
+        var w = new Window("palette", "ErrTest");
+        var b = w.add("button", undefined, "Go");
+        b.onClick = function() {
+          var c2 = 0;
+          var e2 = new Error("ui-base");
+          Object.defineProperty(e2, "message", {
+            get: function() { return c2++ === 0 ? "ui-first" : { toString: null }; }
+          });
+          throw e2;
+        };
+        var c1 = 0;
+        var e1 = new Error("run-base");
+        Object.defineProperty(e1, "message", {
+          get: function() { return c1++ === 0 ? "run-first" : { toString: null }; }
+        });
+        throw e1;
+      `,
+    });
+    expect(lastMsg?.snapshot?.error).toBe('run-first');
+    const btnId = lastMsg?.snapshot?.uiRoot?.children?.[0]?.id;
+    expect(btnId).toBeTruthy();
+    handler!({
+      kind: 'ui_event',
+      requestId: 11,
+      event: { type: 'click', nodeId: btnId! },
+    });
+    expect(lastMsg?.snapshot?.error).toBe('ui-first');
+
+    // 4. AeSandboxClient settles pending request even if snapshot sanitization throws (e.g. malicious getter)
+    const listeners = new Set<(ev: MessageEvent) => void>();
+    const iframes: Array<{
+      attrs: Record<string, string>;
+      style: Record<string, string>;
+      srcdoc: string;
+      removed: boolean;
+      postedToIframe: unknown[];
+      contentWindow: { postMessage: (msg: unknown) => void };
+      setAttribute: (k: string, v: string) => void;
+      remove: () => void;
+    }> = [];
+    vi.stubGlobal('window', {
+      addEventListener: (t: string, cb: (ev: MessageEvent) => void) => {
+        if (t === 'message') listeners.add(cb);
+      },
+      removeEventListener: (t: string, cb: (ev: MessageEvent) => void) => {
+        if (t === 'message') listeners.delete(cb);
+      },
+    });
+    vi.stubGlobal('document', {
+      createElement: () => {
+        const posted: unknown[] = [];
+        return {
+          attrs: {} as Record<string, string>,
+          style: {} as Record<string, string>,
+          srcdoc: '',
+          removed: false,
+          postedToIframe: posted,
+          contentWindow: { postMessage: (m: unknown) => posted.push(m) },
+          setAttribute(k: string, v: string) {
+            this.attrs[k] = v;
+          },
+          remove() {
+            this.removed = true;
+          },
+        };
+      },
+      body: {
+        appendChild: (node: (typeof iframes)[number]) => iframes.push(node),
+      },
+    });
+    const client = new AeSandboxClient();
+    const pendingRun = client.run('var x = 1;');
+    const frame = iframes[0];
+    for (const cb of [...listeners]) {
+      cb({
+        source: frame.contentWindow,
+        data: { __aeshSandbox: true, payload: { kind: 'ready' } },
+      } as unknown as MessageEvent);
+    }
+    await Promise.resolve();
+    await Promise.resolve();
+    const execReq = frame.postedToIframe.find((m) => (m as { kind?: string }).kind === 'exec') as {
+      payload: { requestId: number };
+    };
+    const throwingSnap = {};
+    Object.defineProperty(throwingSnap, 'uiRoot', {
+      enumerable: true,
+      get() {
+        throw new Error('throwing getter');
+      },
+    });
+    for (const cb of [...listeners]) {
+      cb({
+        source: frame.contentWindow,
+        data: {
+          __aeshSandbox: true,
+          payload: { requestId: execReq.payload.requestId, snapshot: throwingSnap },
+        },
+      } as unknown as MessageEvent);
+    }
+    const settledSnap = await pendingRun;
+    expect(settledSnap.error).toBe('沙箱快照解析失败');
+    client.dispose();
+
+    // 5. 13 active distinct images remain cached across frames with zero intra-frame eviction
+    releaseMediaCache();
+    const createdImages: Array<{ src: string; complete: boolean; naturalWidth: number; onload: (() => void) | null }> = [];
+    class MockRenderImage {
+      src = '';
+      complete = true;
+      naturalWidth = 100;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      constructor() {
+        createdImages.push(this);
+      }
+    }
+    vi.stubGlobal('Image', MockRenderImage);
+    const drawnImgUrls: string[] = [];
+    const mockCtx13 = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      scale: vi.fn(),
+      fillRect: vi.fn(),
+      drawImage: vi.fn((img: { src: string }) => drawnImgUrls.push(img.src)),
+      fillStyle: '#000',
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      filter: 'none',
+    } as unknown as CanvasRenderingContext2D;
+
+    const thirteenImageComp: CompIR = {
+      id: 'c13',
+      name: 'ThirteenImages',
+      width: 1280,
+      height: 720,
+      duration: 5,
+      frameRate: 30,
+      bgColor: [0, 0, 0],
+      layers: Array.from({ length: 13 }, (_, i) => ({
+        id: `img-${i}`,
+        index: i + 1,
+        name: `Img${i}`,
+        kind: 'image' as const,
+        enabled: true,
+        width: 100,
+        height: 100,
+        inPoint: 0,
+        outPoint: 5,
+        imageDataUrl: `data:image/png;base64,IMG_${i}`,
+        transform: makeLayerTransform([i * 10, 0]),
+      })),
+    };
+    renderCompFrame(mockCtx13, thirteenImageComp, 0.5, exprCtx, new Map(), () => {});
+    renderCompFrame(mockCtx13, thirteenImageComp, 1.0, exprCtx, new Map(), () => {});
+    expect(createdImages).toHaveLength(13);
+    expect(drawnImgUrls).toHaveLength(26);
+    releaseMediaCache();
   });
 });

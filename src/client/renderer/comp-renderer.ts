@@ -179,15 +179,38 @@ export function isAllowedRenderImageUrl(url: string): boolean {
   );
 }
 
+function hasVideoPathTraversal(url: string): boolean {
+  const pathname = url.split(/[?#]/, 1)[0];
+  if (url.includes('\\') || pathname.includes('\\') || /%2e%2e/i.test(pathname)) {
+    return true;
+  }
+  for (const seg of pathname.split('/')) {
+    if (seg === '.' || seg === '..') return true;
+    try {
+      const dec = decodeURIComponent(seg);
+      if (dec === '.' || dec === '..' || dec.includes('\\') || dec.includes('/')) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function isAllowedRenderVideoUrl(url: string): boolean {
   if (typeof url !== 'string' || !url) return false;
   return (
     url.startsWith('blob:') ||
-    (/^\/api\/(?:vfx|scripts)\//.test(url) && !url.includes('..'))
+    (/^\/api\/(?:vfx|scripts)\//.test(url) && !hasVideoPathTraversal(url))
   );
 }
 
-function getCachedImage(dataUrl: string, onReady: () => void): HTMLImageElement | null {
+function getCachedImage(
+  dataUrl: string,
+  onReady: () => void,
+  activeImageUrls?: ReadonlySet<string>,
+): HTMLImageElement | null {
   if (!isAllowedRenderImageUrl(dataUrl)) return null;
   let entry = imageElementCache.get(dataUrl);
   if (entry) {
@@ -195,12 +218,14 @@ function getCachedImage(dataUrl: string, onReady: () => void): HTMLImageElement 
     imageElementCache.delete(dataUrl);
     imageElementCache.set(dataUrl, entry);
   } else {
-    while (imageElementCache.size >= IMAGE_CACHE_LIMIT) {
-      const oldestKey = imageElementCache.keys().next().value;
-      if (oldestKey === undefined) break;
-      const oldEntry = imageElementCache.get(oldestKey);
-      imageElementCache.delete(oldestKey);
-      if (oldEntry) disposeImageEntry(oldEntry);
+    if (imageElementCache.size >= IMAGE_CACHE_LIMIT) {
+      for (const oldestKey of Array.from(imageElementCache.keys())) {
+        if (imageElementCache.size < IMAGE_CACHE_LIMIT) break;
+        if (activeImageUrls?.has(oldestKey)) continue;
+        const oldEntry = imageElementCache.get(oldestKey);
+        imageElementCache.delete(oldestKey);
+        if (oldEntry) disposeImageEntry(oldEntry);
+      }
     }
     const img = new Image();
     entry = { img, onReady };
@@ -697,6 +722,7 @@ function drawLayerGeometry(
   onImageLoaded: () => void,
   isPlaying = true,
   activeVideoUrls?: ReadonlySet<string>,
+  activeImageUrls?: ReadonlySet<string>,
 ) {
   if (layer.kind === 'solid') {
     const w = layer.width ?? compCtx.width;
@@ -706,7 +732,7 @@ function drawLayerGeometry(
   } else if (layer.kind === 'image' && layer.imageDataUrl) {
     const w = layer.width ?? 720;
     const h = layer.height ?? 720;
-    const img = getCachedImage(layer.imageDataUrl, onImageLoaded);
+    const img = getCachedImage(layer.imageDataUrl, onImageLoaded, activeImageUrls);
     if (img) {
       ctx.drawImage(img, 0, 0, w, h);
     } else {
@@ -844,6 +870,7 @@ function drawTransformedLayer(
   overrideAlpha?: number,
   isPlaying = true,
   activeVideoUrls?: ReadonlySet<string>,
+  activeImageUrls?: ReadonlySet<string>,
 ) {
   const pos = sampleVec2(layer.transform.position, time, compCtx, layer.textKeyframes);
   const anchor = sampleVec2(layer.transform.anchorPoint, time, compCtx, layer.textKeyframes);
@@ -872,7 +899,16 @@ function drawTransformedLayer(
   ctx.rotate((rot * Math.PI) / 180);
   ctx.scale(scale[0] / 100, scale[1] / 100);
   ctx.translate(-anchor[0], -anchor[1]);
-  drawLayerGeometry(ctx, layer, time, compCtx, onImageLoaded, isPlaying, activeVideoUrls);
+  drawLayerGeometry(
+    ctx,
+    layer,
+    time,
+    compCtx,
+    onImageLoaded,
+    isPlaying,
+    activeVideoUrls,
+    activeImageUrls,
+  );
   ctx.restore();
 }
 
@@ -944,6 +980,7 @@ function renderLayer(
   forceVisible = false,
   isPlaying = true,
   activeVideoUrls?: ReadonlySet<string>,
+  activeImageUrls?: ReadonlySet<string>,
 ) {
   if ((!forceVisible && !layer.enabled) || layer.kind === 'audio' || time < layer.inPoint || time > layer.outPoint) {
     return;
@@ -968,7 +1005,19 @@ function renderLayer(
       sCtx.clearRect(0, 0, comp.width, comp.height);
       sCtx.save();
       if (filterStr !== 'none') sCtx.filter = filterStr;
-      drawTransformedLayer(sCtx, comp, layer, time, compCtx, onImageLoaded, spectrumSlot, 1, isPlaying, activeVideoUrls);
+      drawTransformedLayer(
+        sCtx,
+        comp,
+        layer,
+        time,
+        compCtx,
+        onImageLoaded,
+        spectrumSlot,
+        1,
+        isPlaying,
+        activeVideoUrls,
+        activeImageUrls,
+      );
       sCtx.restore();
 
       // Apply Fill effect preserving alpha
@@ -986,7 +1035,19 @@ function renderLayer(
         const mCtx = matteCanvas?.getContext('2d');
         if (matteCanvas && mCtx) {
           mCtx.clearRect(0, 0, comp.width, comp.height);
-          drawTransformedLayer(mCtx, comp, matteLayer, time, compCtx, onImageLoaded, undefined, 1, isPlaying, activeVideoUrls);
+          drawTransformedLayer(
+            mCtx,
+            comp,
+            matteLayer,
+            time,
+            compCtx,
+            onImageLoaded,
+            undefined,
+            1,
+            isPlaying,
+            activeVideoUrls,
+            activeImageUrls,
+          );
 
           if (layer.trackMatteType === 'luma' || layer.trackMatteType === 'lumaInverted') {
             try {
@@ -1063,7 +1124,19 @@ function renderLayer(
     ctx.shadowOffsetX = dx;
     ctx.shadowOffsetY = dy;
   }
-  drawTransformedLayer(ctx, comp, layer, time, compCtx, onImageLoaded, spectrumSlot, undefined, isPlaying, activeVideoUrls);
+  drawTransformedLayer(
+    ctx,
+    comp,
+    layer,
+    time,
+    compCtx,
+    onImageLoaded,
+    spectrumSlot,
+    undefined,
+    isPlaying,
+    activeVideoUrls,
+    activeImageUrls,
+  );
   ctx.restore();
 }
 
@@ -1109,9 +1182,13 @@ export function renderCompFrame(
   const isPlaying = options?.isPlaying ?? true;
 
   const activeVideoUrls = new Set<string>();
+  const activeImageUrls = new Set<string>();
   for (const l of comp.layers) {
     if (l.kind === 'video' && l.videoUrl && isAllowedRenderVideoUrl(l.videoUrl)) {
       activeVideoUrls.add(l.videoUrl);
+    }
+    if (l.kind === 'image' && l.imageDataUrl && isAllowedRenderImageUrl(l.imageDataUrl)) {
+      activeImageUrls.add(l.imageDataUrl);
     }
   }
 
@@ -1133,6 +1210,7 @@ export function renderCompFrame(
       soloId === layer.id,
       isPlaying,
       activeVideoUrls,
+      activeImageUrls,
     );
   }
 

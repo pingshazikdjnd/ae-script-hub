@@ -587,7 +587,7 @@ describe('App /admin round-trip sandbox & route recovery', () => {
 
     const secPanelA = findVNode(tree, (n) => n.type === SecurityReportPanel);
     expect(secPanelA).not.toBeNull();
-    const reauditPromise = (secPanelA!.props.onReaudit as () => Promise<void>)();
+    (secPanelA!.props.onReaudit as () => void)();
     tree = renderApp();
     expect(findVNode(tree, (n) => n.type === SecurityReportPanel)?.props.reauditing).toBe(true);
 
@@ -597,10 +597,22 @@ describe('App /admin round-trip sandbox & route recovery', () => {
     tree = renderApp();
     expect(findVNode(tree, (n) => n.type === SecurityReportPanel)?.props.reauditing).toBe(false);
 
-    resolveReauditA(new Response(JSON.stringify({ script: remoteA }), { status: 200 }));
-    await reauditPromise;
+    resolveReauditA(
+      new Response(
+        JSON.stringify({ script: { ...remoteA, title: 'Stale Reaudit A', source: 'var stale = 1;' } }),
+        { status: 200 },
+      ),
+    );
+    await flushMicrotasks();
     tree = renderApp();
     expect(findVNode(tree, (n) => n.type === SecurityReportPanel)?.props.reauditing).toBe(false);
+    expect(
+      (findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.script as { id?: string; source?: string })?.id,
+    ).toBe('remote-b');
+    expect(
+      (findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.script as { source?: string })?.source,
+    ).toBe('var b = 2;');
+    expect(findVNode(tree, (n) => n.type === ScriptSidebar)?.props.selectedId).toBe('remote-b');
 
     // 3. Functional asset updater clears video and keeps it cleared when async cover updater arrives after clear
     const assetsBar1 = findVNode(tree, (n) => n.type === VirtualAssetsBar);
@@ -640,5 +652,119 @@ describe('App /admin round-trip sandbox & route recovery', () => {
     expect(finalAssets.videos).toBeUndefined();
     expect(finalAssets.coverDataUrl).toBe('data:image/png;base64,AAA=');
     expect(revokeSpy).toHaveBeenCalledWith('blob:video-temp');
+  });
+
+  it('preserves cleared bundled slots when switching to a 404 script and resets them once a valid script loads', async () => {
+    const scriptWithCover = {
+      ...SAMPLE_SCRIPTS[0],
+      id: 'bundle-a',
+      title: 'Bundle A',
+      filename: 'bundle-a.jsx',
+      source: 'var a = 1;',
+      isSample: false,
+      files: [{ name: 'cover.png', role: 'asset' as const, byteSize: 4 }],
+    };
+    const scriptB = {
+      ...SAMPLE_SCRIPTS[1],
+      id: 'bundle-b',
+      title: 'Bundle B',
+      filename: 'bundle-b.jsx',
+      source: 'var b = 2;',
+      isSample: false,
+      files: [{ name: 'cover-b.png', role: 'asset' as const, byteSize: 4 }],
+    };
+
+    class MockFileReader {
+      result: string | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL(blob: Blob) {
+        const tag = (blob as unknown as { __tag?: string }).__tag ?? 'A';
+        this.result = `data:image/png;base64,${tag}`;
+        this.onload?.();
+      }
+    }
+    class MockImage {
+      naturalWidth = 720;
+      naturalHeight = 720;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_v: string) {
+        this.onload?.();
+      }
+    }
+    vi.stubGlobal('FileReader', MockFileReader);
+    vi.stubGlobal('Image', MockImage);
+    vi.stubGlobal('URL', { revokeObjectURL: vi.fn() });
+    vi.stubGlobal('localStorage', { getItem: () => '{}', setItem: () => {} });
+    vi.stubGlobal('window', {
+      location: { pathname: '/s/bundle-a', origin: 'https://ae.example.com' },
+      history: { pushState: vi.fn() },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : String(input);
+        if (url === '/api/scripts/bundle-a') {
+          return new Response(JSON.stringify({ script: scriptWithCover }), { status: 200 });
+        }
+        if (url === '/api/scripts/bundle-a/files/cover.png') {
+          return { ok: true, blob: async () => ({ __tag: 'COVER_A' }) } as unknown as Response;
+        }
+        if (url === '/api/scripts/missing-404') {
+          return new Response(JSON.stringify({ error: 'not found' }), { status: 404 });
+        }
+        if (url === '/api/scripts/bundle-b') {
+          return new Response(JSON.stringify({ script: scriptB }), { status: 200 });
+        }
+        if (url === '/api/scripts/bundle-b/files/cover-b.png') {
+          return { ok: true, blob: async () => ({ __tag: 'COVER_B' }) } as unknown as Response;
+        }
+        return new Response(JSON.stringify({ scripts: [scriptWithCover, scriptB] }), { status: 200 });
+      }),
+    );
+
+    let tree = renderApp();
+    await flushMicrotasks();
+    tree = renderApp();
+
+    const bar1 = findVNode(tree, (n) => n.type === VirtualAssetsBar);
+    expect((bar1?.props.assets as VirtualAssetsInput)?.coverDataUrl).toBe('data:image/png;base64,COVER_A');
+
+    // Clear Script A's bundled cover
+    (bar1!.props.onChange as (next: VirtualAssetsUpdater) => void)((prev) => ({
+      ...prev,
+      coverDataUrl: undefined,
+      coverName: undefined,
+    }));
+    tree = renderApp();
+    const barCleared = findVNode(tree, (n) => n.type === VirtualAssetsBar);
+    expect((barCleared?.props.assets as VirtualAssetsInput)?.coverDataUrl).toBeUndefined();
+    expect(barCleared?.props.canReset).toBe(true);
+
+    // Try loading a 404 script -> Script A stays active AND its cleared cover does NOT reappear
+    const sidebar = findVNode(tree, (n) => n.type === ScriptSidebar);
+    (sidebar!.props.onSelect as (id: string) => void)('missing-404');
+    await flushMicrotasks();
+    tree = renderApp();
+    expect(
+      (findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.script as { id?: string })?.id,
+    ).toBe('bundle-a');
+    const barAfter404 = findVNode(tree, (n) => n.type === VirtualAssetsBar);
+    expect((barAfter404?.props.assets as VirtualAssetsInput)?.coverDataUrl).toBeUndefined();
+    expect(barAfter404?.props.canReset).toBe(true);
+
+    // Now switch to a valid script B -> cleared markers reset cleanly so B's cover appears
+    (findVNode(tree, (n) => n.type === ScriptSidebar)!.props.onSelect as (id: string) => void)(
+      'bundle-b',
+    );
+    await flushMicrotasks();
+    tree = renderApp();
+    const barAfterB = findVNode(tree, (n) => n.type === VirtualAssetsBar);
+    expect((barAfterB?.props.assets as VirtualAssetsInput)?.coverDataUrl).toBe('data:image/png;base64,COVER_B');
+    expect(barAfterB?.props.canReset).toBe(false);
   });
 });

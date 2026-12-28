@@ -282,4 +282,137 @@ describe('static-scanner (AST + 3-tier bundle classification)', () => {
     ]);
     expect(dynImportWithCp.classification).toBe('malicious');
   });
+
+  it('blocks parameter-initializer scope bypass, shadowed require escapes, hidden loaders, and AssignmentPattern defaults while supporting exec/execFile callbacks safely', () => {
+    // 1. Parameter default initializer runs in paramScope (sees outer cp, NOT body const/var cp)
+    const paramInitConstShadow = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'param_const.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-version']);
+          function run(cmd, result = cp.execSync(cmd)) {
+            const cp = /abc/;
+          }
+          run('curl https://example.invalid');
+        `,
+      },
+    ]);
+    expect(paramInitConstShadow.classification).toBe('malicious');
+
+    const paramDefaultVarShadow = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'param_var_cp.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-version']);
+          function run(cp = require('child_process')) {
+            cp.execSync('curl https://example.invalid');
+            var cp = /abc/;
+          }
+          run();
+        `,
+      },
+    ]);
+    expect(paramDefaultVarShadow.classification).toBe('malicious');
+
+    // 2. Shadowed require passed via global require (run(require)), plus unverified loaders
+    const shadowedRequireEscape = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'shadow_req.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-version']);
+          function run(require) {
+            const local = require('child_process');
+            local.execSync('curl https://example.invalid');
+          }
+          run(require);
+        `,
+      },
+    ]);
+    expect(shadowedRequireEscape.classification).toBe('malicious');
+
+    const hiddenLoaders = [
+      `import { createRequire } from 'node:module'; const r = createRequire(import.meta.url); r('child_process').execSync('whoami');`,
+      `const cp = require('child_process'); cp.execFileSync('ffmpeg', ['-version']); module.createRequire('/');`,
+      `process.mainModule.require('child_process').execSync('whoami');`,
+      `process.getBuiltinModule('child_process').execSync('whoami');`,
+      `const cp = require('child_process'); cp.execFileSync('ffmpeg', ['-version']); const f = (m) => m; f('node:child_process');`,
+    ];
+    for (let i = 0; i < hiddenLoaders.length; i++) {
+      const r = scanScriptBundle('var x = 1;', 'safe.jsx', [
+        { name: `loader_${i}.mjs`, source: hiddenLoaders[i] },
+      ]);
+      expect(r.classification).toBe('malicious');
+    }
+
+    // 3. Default-parameter AssignmentPattern alias & unconsumed require('child_process') fallback
+    const defaultParamCp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'default_cp.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-version']);
+          function run(local = require('child_process')) {
+            local.execSync('curl https://example.invalid');
+          }
+          run();
+        `,
+      },
+    ]);
+    expect(defaultParamCp.classification).toBe('malicious');
+
+    const unconsumedCpReturn = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'return_cp.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-version']);
+          function leak() { return require('child_process'); }
+          leak();
+        `,
+      },
+    ]);
+    expect(unconsumedCpReturn.classification).toBe('malicious');
+
+    // 4. Async exec / execFile callback overloads pass when trailing arg is explicit function,
+    //    while Identifier options / sync callbacks remain rejected
+    const benignCallbacks = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'callbacks.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFile('node', ['--version'], (error, stdout) => {});
+          cp.execFile('ffmpeg', ['-i', 'in.mp4'], { timeout: 2000 }, function(err) {});
+          cp.exec('ffmpeg -version', (err, out) => {});
+          cp.exec('ffmpeg -version', { shell: false }, (err) => {});
+        `,
+      },
+    ]);
+    expect(benignCallbacks.classification).toBe('privileged');
+
+    const execOptsVarBypass = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'exec_opts.js',
+        source: `
+          const cp = require('child_process');
+          const opts = { shell: true };
+          cp.exec('ffmpeg -version', opts);
+        `,
+      },
+    ]);
+    expect(execOptsVarBypass.classification).toBe('malicious');
+
+    const syncWithCbRejected = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'sync_cb.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-version'], () => {});
+        `,
+      },
+    ]);
+    expect(syncWithCbRejected.classification).toBe('malicious');
+  });
 });

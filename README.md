@@ -76,7 +76,7 @@ pnpm run build
    - **推荐（Cloudflare Zero Trust Access JWT 验签）**：
      1. 在 Cloudflare Zero Trust → *Access → Applications* 为 `https://你的域名/admin` 和 `https://你的域名/api/admin/*` 配置策略；
      2. 在 Zero Trust 应用设置与 Overview 中获取 **Team Domain**（例如 `<team>.cloudflareaccess.com`）与 **Application Audience (AUD) Tag**；
-     3. 在 `wrangler.jsonc` 的 `vars`（或 Cloudflare Dashboard Worker 环境变量）中同时配置 `CF_ACCESS_TEAM_DOMAIN` 与 `CF_ACCESS_AUD`：
+     3. 在 **Cloudflare Dashboard → Worker → Settings → Variables and Secrets** 中添加环境变量 `CF_ACCESS_TEAM_DOMAIN` 与 `CF_ACCESS_AUD`（`wrangler.jsonc` 已设置 `"keep_vars": true` 以防止后续 `wrangler deploy` 清空面板环境变量；若使用本地未提交覆盖配置，也**切勿**向公共仓库 `wrangler.jsonc` 提交空字符串默认值以免覆盖线上配置）：
         ```jsonc
         "CF_ACCESS_TEAM_DOMAIN": "<your-team>.cloudflareaccess.com",
         "CF_ACCESS_AUD": "<your-access-application-aud-tag>"

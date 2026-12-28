@@ -230,23 +230,26 @@ export const App: React.FC = () => {
         }
       }
 
-      const emptyCleared = new Set<VirtualAssetSlot>();
-      clearedBundledSlotsRef.current = emptyCleared;
-      setClearedBundledSlots(emptyCleared);
-      const replaceBundled = (nextBundled: VirtualAssetsInput) => {
+      const replaceBundled = (
+        nextBundled: VirtualAssetsInput,
+        clearedSet: ReadonlySet<VirtualAssetSlot> = clearedBundledSlotsRef.current,
+      ) => {
         revokeUnusedBlobUrls(bundledAssetsRef.current, nextBundled, userVirtualAssetsRef.current);
         bundledAssetsRef.current = nextBundled;
         setBundledAssets(nextBundled);
         effectiveVirtualAssetsRef.current = mergeVirtualAssets(
           nextBundled,
           userVirtualAssetsRef.current,
-          clearedBundledSlotsRef.current,
+          clearedSet,
         );
       };
 
       const localSample = SAMPLE_SCRIPTS.find((s) => s.id === id);
       if (localSample) {
-        replaceBundled({});
+        const emptyCleared = new Set<VirtualAssetSlot>();
+        clearedBundledSlotsRef.current = emptyCleared;
+        setClearedBundledSlots(emptyCleared);
+        replaceBundled({}, emptyCleared);
         activeScriptIdRef.current = localSample.id;
         editorSourceRef.current = localSample.source;
         setActiveScript(localSample);
@@ -270,7 +273,10 @@ export const App: React.FC = () => {
         if (seq !== loadSeqRef.current || controller.signal.aborted || !mountedRef.current) {
           return;
         }
-        replaceBundled({});
+        const emptyCleared = new Set<VirtualAssetSlot>();
+        clearedBundledSlotsRef.current = emptyCleared;
+        setClearedBundledSlots(emptyCleared);
+        replaceBundled({}, emptyCleared);
         activeScriptIdRef.current = data.script.id;
         editorSourceRef.current = data.script.source;
         setActiveScript(data.script);
@@ -283,8 +289,9 @@ export const App: React.FC = () => {
         if (seq !== loadSeqRef.current || controller.signal.aborted || !mountedRef.current) {
           return;
         }
-        replaceBundled(bundled);
-        const mergedAssets = mergeVirtualAssets(bundled, userVirtualAssetsRef.current, emptyCleared);
+        const activeCleared = clearedBundledSlotsRef.current;
+        replaceBundled(bundled, activeCleared);
+        const mergedAssets = mergeVirtualAssets(bundled, userVirtualAssetsRef.current, activeCleared);
         void executeSource(data.script.source, mergedAssets);
       } catch {
         // Ignore transient fetch errors or aborted loads
