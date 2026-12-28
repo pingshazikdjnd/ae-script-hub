@@ -12,6 +12,7 @@ interface AuthorManageModalProps {
 }
 
 const STORAGE_KEY = 'aesh_manage_tokens';
+const MAX_REPLACEMENT_FILE_BYTES = 1024 * 1024;
 
 export function saveLocalManageToken(scriptId: string, token: string): void {
   try {
@@ -101,7 +102,7 @@ export const AuthorManageModal: React.FC<AuthorManageModalProps> = ({
         },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as { script?: ScriptDetail; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { script?: ScriptDetail; error?: string };
       if (!res.ok || !data.script) throw new Error(data.error || '更新失败');
 
       saveLocalManageToken(script.id, token.trim());
@@ -141,6 +142,11 @@ export const AuthorManageModal: React.FC<AuthorManageModalProps> = ({
     const f = e.target.files?.[0];
     e.target.value = '';
     if (!f) return;
+    if (f.size > MAX_REPLACEMENT_FILE_BYTES) {
+      setError(`替换脚本文件体积不能超过 1 MB（当前 ${(f.size / (1024 * 1024)).toFixed(2)} MB）。`);
+      return;
+    }
+    setError(null);
     setNewSource(await f.text());
     setUpdateCode(true);
   };

@@ -12,8 +12,11 @@ import {
 } from 'lucide-react';
 import type { CompIR } from '../../shared/types.ts';
 import {
+  computeAudioSyncedCompTime,
   detectSpectrumLayers,
   formatTimecode,
+  pauseCachedVideos,
+  releaseMediaCache,
   renderCompFrame,
 } from '../renderer/comp-renderer.ts';
 import { useCanvasMedia } from '../hooks/useCanvasMedia.ts';
@@ -45,6 +48,7 @@ export const CompViewport: React.FC<CompViewportProps> = ({
   const audioRef = useRef<HTMLAudioElement | null>(null);
 
   useEffect(() => {
+    pauseCachedVideos();
     setSelectedCompId(activeCompId);
     setCurrentTime(0);
     setIsPlaying(true);
@@ -52,13 +56,28 @@ export const CompViewport: React.FC<CompViewportProps> = ({
     setSoloLayerId(null);
     setSelectedLayerId(null);
     if (audioRef.current) audioRef.current.currentTime = 0;
+    return () => {
+      pauseCachedVideos();
+    };
   }, [activeCompId, comps]);
+
+  useEffect(() => {
+    return () => {
+      releaseMediaCache();
+    };
+  }, []);
 
   const comp = useMemo(() => {
     return comps.find((c) => c.id === selectedCompId) ?? comps[0] ?? null;
   }, [comps, selectedCompId]);
 
   const spectrumLayerMap = useMemo(() => detectSpectrumLayers(comp), [comp]);
+
+  useEffect(() => {
+    return () => {
+      pauseCachedVideos();
+    };
+  }, [comp?.id]);
 
   const restartForRecord = useCallback(() => {
     setCurrentTime(0);
@@ -91,12 +110,12 @@ export const CompViewport: React.FC<CompViewportProps> = ({
     let lastTs = performance.now();
 
     const tick = (now: number) => {
-      const dt = (now - lastTs) / 1000;
+      const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
       setCurrentTime((prev) => {
         const audioEl = audioRef.current;
         if (audioEl && audioObjectUrl && !audioEl.paused && Number.isFinite(audioEl.currentTime)) {
-          return audioEl.currentTime >= comp.duration ? 0 : audioEl.currentTime;
+          return computeAudioSyncedCompTime(audioEl.currentTime, comp.duration);
         }
         const next = prev + dt;
         return next >= comp.duration ? 0 : next;
@@ -114,8 +133,8 @@ export const CompViewport: React.FC<CompViewportProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    canvas.width = comp.width;
-    canvas.height = comp.height;
+    if (canvas.width !== comp.width) canvas.width = comp.width;
+    if (canvas.height !== comp.height) canvas.height = comp.height;
 
     const { bins, sampleRate } = readLiveFreqBins();
     renderCompFrame(
