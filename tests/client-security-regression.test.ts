@@ -21,9 +21,13 @@ import {
   formatTimecode,
   isAllowedRenderImageUrl,
   isAllowedRenderVideoUrl,
+  releaseMediaCache,
   renderCompFrame,
   type ExprContext,
 } from '../src/client/renderer/comp-renderer.ts';
+import { encodeBoundedPosterBlob } from '../src/client/components/VfxUploadModal.tsx';
+import { VirtualAssetsBar, type VirtualAssetsUpdater } from '../src/client/components/VirtualAssetsBar.tsx';
+import { VFX_MAX_POSTER_BYTES } from '../src/shared/vfx-utils.ts';
 import {
   clearSafeExpressionCacheForTest,
   getSafeExpressionCacheSize,
@@ -1012,5 +1016,387 @@ describe('client security, concurrency & renderer regression suite', () => {
         React.createElement(ScriptUIRenderer, { root: listboxSnap.uiRoot, onEvent: () => {} }),
       ),
     ).not.toThrow();
+  });
+
+  it('bounds safe-expr DAG coercions/native args, preserves var redeclaration, and captures compound assignment LHS first', () => {
+    const fallback = 999;
+
+    // 1. Exponential DAG coercion traps (a=[a,a]) abort quickly without hanging
+    const dagUnary = `var a = [0]; for (var i = 0; i < 22; i++) { a = [a, a]; } +a;`;
+    const dagNative = `var a = [0]; for (var i = 0; i < 22; i++) { a = [a, a]; } Math.sin(a);`;
+    const dagString = `var a = [0]; for (var i = 0; i < 22; i++) { a = [a, a]; } "" + a;`;
+    const dagCompare = `var a = [0]; for (var i = 0; i < 22; i++) { a = [a, a]; } a < 1;`;
+    const dagEq = `var a = [0]; for (var i = 0; i < 22; i++) { a = [a, a]; } a == 1;`;
+    const dagSingle = `var a = [0]; for (var i = 0; i < 25; i++) { a = [a]; } +a;`;
+
+    const t0 = performance.now();
+    expect(evalSafeExpression(dagUnary, 0, fallback, exprCtx)).toBeNaN();
+    expect(evalSafeExpression(dagNative, 0, fallback, exprCtx)).toBe(fallback);
+    expect(evalSafeExpression(dagString, 0, fallback, exprCtx)).toBe(fallback);
+    expect(evalSafeExpression(dagCompare, 0, fallback, exprCtx)).toBe(fallback);
+    expect(evalSafeExpression(dagEq, 0, fallback, exprCtx)).toBe(fallback);
+    expect(evalSafeExpression(dagSingle, 0, fallback, exprCtx)).toBe(fallback);
+    expect(performance.now() - t0).toBeLessThan(150);
+
+    // 2. var redeclaration without initializer preserves value, explicit undefined clears it
+    expect(evalSafeExpression('var a = 10; var a; a;', 0, fallback, exprCtx)).toBe(10);
+    expect(evalSafeExpression('var a = 10; var a = undefined; a;', 0, fallback, exprCtx)).toBe(fallback);
+    expect(
+      evalSafeExpression('var s = 0; for (var i = 0; i < 4; i++) { var s; s += 2; } s;', 0, fallback, exprCtx),
+    ).toBe(8);
+
+    // 3. Compound assignment reads LHS before RHS mutates binding
+    expect(evalSafeExpression('var a = 10; a += (a = 2); a;', 0, fallback, exprCtx)).toBe(12);
+    expect(evalSafeExpression('var a = 10; a -= (a = 2); a;', 0, fallback, exprCtx)).toBe(8);
+  });
+
+  it('normalizes non-string sandbox errors, preserves BMP/AVIF covers, and propagates boot errors and init timeouts', async () => {
+    const wl = collectVirtualAssetWhitelist({
+      coverDataUrl: 'data:image/bmp;base64,Qk0=',
+    });
+    expect(wl.imageUrls.has('data:image/bmp;base64,Qk0=')).toBe(true);
+
+    // Non-string error normalized + cancelled not forwarded from sandbox + isolationMode fixed
+    const evilSnap = sanitizeSnapshotAssets(
+      {
+        uiRoot: null,
+        comps: [],
+        activeCompId: null,
+        logs: [],
+        executionMs: 1,
+        isolationMode: 'worker',
+        cancelled: true,
+        error: { message: 'object-err' },
+      } as unknown as SandboxSnapshot,
+      wl,
+    );
+    expect(typeof evilSnap.error).toBe('string');
+    expect(evilSnap.cancelled).toBeUndefined();
+    expect(evilSnap.isolationMode).toBe('iframe-worker-csp');
+
+    // ae-engine handles thrown Error with non-string message safely
+    const engErrSnap = runEngineInProcess(
+      `var e = new Error("ignored"); e.message = { weird: 1 }; throw e;`,
+    );
+    expect(typeof engErrSnap.error).toBe('string');
+
+    // BMP and AVIF pass across ae-engine, sandbox-client, and comp-renderer while SVG remains blocked
+    for (const mime of ['bmp', 'avif']) {
+      const url = `data:image/${mime};base64,AAAA`;
+      expect(isAllowedRenderImageUrl(url)).toBe(true);
+      const s = runEngineInProcess(
+        `var c = app.project.items.addComp("C", 640, 360, 1, 4, 30); c.layers.add({ kind: "image", imageDataUrl: "${url}", duration: 2 });`,
+      );
+      expect(s.comps[0]?.layers[0]?.imageDataUrl).toBe(url);
+    }
+    expect(isAllowedRenderImageUrl('data:image/svg+xml;base64,PHN2Zz4=')).toBe(false);
+
+    // VirtualAssetsBar cover input accepts the full raster whitelist cleanly
+    const barHtml = renderToStaticMarkup(
+      React.createElement(VirtualAssetsBar, {
+        assets: {},
+        onChange: () => {},
+        onReset: () => {},
+      }),
+    );
+    expect(barHtml).toContain(
+      'accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif"',
+    );
+
+    // Propagate boot error (requestId=-1 while waiting for ready) & reachable init timeout
+    vi.useFakeTimers();
+    const listeners = new Set<(ev: MessageEvent) => void>();
+    const iframes: Array<{
+      attrs: Record<string, string>;
+      style: Record<string, string>;
+      srcdoc: string;
+      removed: boolean;
+      contentWindow: { postMessage: (msg: unknown) => void };
+      setAttribute: (k: string, v: string) => void;
+      remove: () => void;
+    }> = [];
+
+    vi.stubGlobal('window', {
+      addEventListener: (t: string, cb: (ev: MessageEvent) => void) => {
+        if (t === 'message') listeners.add(cb);
+      },
+      removeEventListener: (t: string, cb: (ev: MessageEvent) => void) => {
+        if (t === 'message') listeners.delete(cb);
+      },
+    });
+    vi.stubGlobal('document', {
+      createElement: () => ({
+        attrs: {} as Record<string, string>,
+        style: {} as Record<string, string>,
+        srcdoc: '',
+        removed: false,
+        contentWindow: { postMessage: vi.fn() },
+        setAttribute(k: string, v: string) {
+          this.attrs[k] = v;
+        },
+        remove() {
+          this.removed = true;
+        },
+      }),
+      body: {
+        appendChild: (node: (typeof iframes)[number]) => iframes.push(node),
+      },
+    });
+
+    const client = new AeSandboxClient();
+
+    // Case A: Worker fails during boot (requestId = -1 before ready)
+    const bootErrRun = client.run('var x = 1;');
+    const f1 = iframes[0];
+    const bootPayload = {
+      source: f1.contentWindow,
+      data: {
+        __aeshSandbox: true,
+        payload: {
+          requestId: -1,
+          snapshot: {
+            uiRoot: null,
+            comps: [],
+            activeCompId: null,
+            logs: [{ level: 'error', message: 'CSP blocked worker', timestamp: 1 }],
+            executionMs: 0,
+            error: 'CSP blocked worker',
+          },
+        },
+      },
+    } as unknown as MessageEvent;
+    for (const cb of [...listeners]) cb(bootPayload);
+    const bootSnap = await bootErrRun;
+    expect(bootSnap.cancelled).toBeUndefined();
+    expect(bootSnap.error).toBe('CSP blocked worker');
+
+    // Case B: Initialization times out -> timeout snapshot (NOT cancelled) reaches caller
+    const timeoutRun = client.run('var y = 2;');
+    await vi.advanceTimersByTimeAsync(5050);
+    const timeoutSnap = await timeoutRun;
+    expect(timeoutSnap.cancelled).toBeUndefined();
+    expect(timeoutSnap.error).toBe('沙箱初始化超时');
+    client.dispose();
+  });
+
+  it('keeps 7 active composition video elements cached across frames and re-encodes oversized VFX posters', async () => {
+    releaseMediaCache();
+    const createdVideos: Array<{
+      src: string;
+      readyState: number;
+      videoWidth: number;
+      duration: number;
+      currentTime: number;
+      paused: boolean;
+      loop: boolean;
+      seeking: boolean;
+      crossOrigin: string;
+      muted: boolean;
+      playsInline: boolean;
+      preload: string;
+      removedAttr: boolean;
+      addEventListener: () => void;
+      removeEventListener: () => void;
+      pause: () => void;
+      play: () => Promise<void>;
+      removeAttribute: (attr: string) => void;
+      load: () => void;
+    }> = [];
+
+    vi.stubGlobal('document', {
+      createElement: (tag: string) => {
+        if (tag === 'video') {
+          const vid = {
+            src: '',
+            readyState: 4,
+            videoWidth: 640,
+            duration: 5,
+            currentTime: 0,
+            paused: true,
+            loop: true,
+            seeking: false,
+            crossOrigin: '',
+            muted: true,
+            playsInline: true,
+            preload: 'auto',
+            removedAttr: false,
+            addEventListener: () => {},
+            removeEventListener: () => {},
+            pause: () => {
+              vid.paused = true;
+            },
+            play: async () => {
+              vid.paused = false;
+            },
+            removeAttribute: (attr: string) => {
+              if (attr === 'src') {
+                vid.src = '';
+                vid.removedAttr = true;
+              }
+            },
+            load: () => {},
+          };
+          createdVideos.push(vid);
+          return vid;
+        }
+        return {};
+      },
+    });
+
+    const drawnImages: unknown[] = [];
+    const mockCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      scale: vi.fn(),
+      fillRect: vi.fn(),
+      drawImage: vi.fn((img: unknown) => drawnImages.push(img)),
+      fillStyle: '#000',
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      filter: 'none',
+    } as unknown as CanvasRenderingContext2D;
+
+    const sevenVideoComp: CompIR = {
+      id: 'c7',
+      name: 'SevenVideos',
+      width: 1280,
+      height: 720,
+      duration: 5,
+      frameRate: 30,
+      bgColor: [0, 0, 0],
+      layers: Array.from({ length: 7 }, (_, i) => ({
+        id: `v-${i}`,
+        index: i + 1,
+        name: `V${i}`,
+        kind: 'video' as const,
+        enabled: true,
+        width: 320,
+        height: 180,
+        inPoint: 0,
+        outPoint: 5,
+        videoUrl: `/api/vfx/clip-${i}/video`,
+        videoDuration: 5,
+        transform: makeLayerTransform([i * 10, 0]),
+      })),
+    };
+
+    renderCompFrame(mockCtx, sevenVideoComp, 0.5, exprCtx, new Map(), () => {});
+    renderCompFrame(mockCtx, sevenVideoComp, 1.0, exprCtx, new Map(), () => {});
+
+    // 7 distinct active sources created once, zero intra-frame eviction, drawn across both frames (14 draws)
+    expect(createdVideos).toHaveLength(7);
+    expect(createdVideos.every((v) => !v.removedAttr)).toBe(true);
+    expect(drawnImages).toHaveLength(14);
+    releaseMediaCache();
+
+    // Progressive poster re-encoding fits under VFX_MAX_POSTER_BYTES or cleanly drops to null
+    const mockCanvasFit = {
+      toBlob: (cb: (b: Blob | null) => void, _type?: string, quality?: number) => {
+        const size = (quality ?? 1) > 0.7 ? VFX_MAX_POSTER_BYTES + 100 : VFX_MAX_POSTER_BYTES - 10;
+        cb(new Blob([new Uint8Array(size)], { type: 'image/jpeg' }));
+      },
+    };
+    const fitted = await encodeBoundedPosterBlob(mockCanvasFit, VFX_MAX_POSTER_BYTES);
+    expect(fitted).not.toBeNull();
+    expect(fitted!.size).toBeLessThanOrEqual(VFX_MAX_POSTER_BYTES);
+
+    const mockCanvasAlwaysBig = {
+      toBlob: (cb: (b: Blob | null) => void) => {
+        cb(new Blob([new Uint8Array(VFX_MAX_POSTER_BYTES + 50)], { type: 'image/jpeg' }));
+      },
+    };
+    const dropped = await encodeBoundedPosterBlob(mockCanvasAlwaysBig, VFX_MAX_POSTER_BYTES);
+    expect(dropped).toBeNull();
+
+    // Real VirtualAssetsBar async picker + concurrent clear never restores cleared slot
+    let finishCoverRead!: () => void;
+    class MockFileReader {
+      result: string | null = null;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      readAsDataURL() {
+        finishCoverRead = () => {
+          this.result = 'data:image/png;base64,CCC=';
+          this.onload?.();
+        };
+      }
+    }
+    class MockImage {
+      naturalWidth = 640;
+      naturalHeight = 640;
+      onload: (() => void) | null = null;
+      onerror: (() => void) | null = null;
+      set src(_v: string) {
+        this.onload?.();
+      }
+    }
+    vi.stubGlobal('FileReader', MockFileReader);
+    vi.stubGlobal('Image', MockImage);
+
+    let state: VirtualAssetsInput = {
+      videoUrl: 'blob:v-live',
+      videoName: 'fx.mp4',
+      videos: { 'fx.mp4': { url: 'blob:v-live', name: 'fx.mp4', width: 1280, height: 720, duration: 5 } },
+    };
+    const onChange = (updater: VirtualAssetsUpdater) => {
+      state = typeof updater === 'function' ? updater(state) : updater;
+    };
+
+    const findElement = (
+      node: unknown,
+      pred: (el: { type: unknown; props: Record<string, unknown> }) => boolean,
+    ): { type: unknown; props: Record<string, unknown> } | null => {
+      if (!node || typeof node !== 'object') return null;
+      if (Array.isArray(node)) {
+        for (const item of node) {
+          const hit = findElement(item, pred);
+          if (hit) return hit;
+        }
+        return null;
+      }
+      const el = node as { type?: unknown; props?: Record<string, unknown> };
+      if (el.props) {
+        if (pred({ type: el.type, props: el.props })) return { type: el.type, props: el.props };
+        if ('children' in el.props) return findElement(el.props.children, pred);
+      }
+      return null;
+    };
+
+    const vdom = (VirtualAssetsBar as unknown as (p: unknown) => unknown)({
+      assets: state,
+      onChange,
+      onReset: () => {},
+    });
+    const coverInput = findElement(
+      vdom,
+      (el) => el.type === 'input' && String(el.props.accept || '').includes('image/png'),
+    );
+    const clearVideoBtn = findElement(
+      vdom,
+      (el) => el.type === 'button' && el.props.title === '清除特效短片',
+    );
+    expect(coverInput).not.toBeNull();
+    expect(clearVideoBtn).not.toBeNull();
+
+    // Start async cover pick BEFORE clearing video
+    const fakeCoverEv = {
+      target: {
+        files: [{ name: 'cover.png' }],
+        value: 'x',
+      },
+    };
+    const pickPromise = (coverInput!.props.onChange as (ev: typeof fakeCoverEv) => Promise<void>)(fakeCoverEv);
+    // Clear video while cover load is pending
+    (clearVideoBtn!.props.onClick as () => void)();
+    expect(state.videoUrl).toBeUndefined();
+
+    // Finish cover load -> cover added cleanly, video remains cleared!
+    finishCoverRead();
+    await pickPromise;
+    expect(state.coverDataUrl).toBe('data:image/png;base64,CCC=');
+    expect(state.videoUrl).toBeUndefined();
+    expect(state.videos).toBeUndefined();
   });
 });

@@ -183,4 +183,103 @@ describe('static-scanner (AST + 3-tier bundle classification)', () => {
     ]);
     expect(validEsmCp.classification).toBe('privileged');
   });
+
+  it('avoids false positives on FFmpeg -c/-r options, unrelated strings, handlers[i](), re.exec(), and shadowed cp bindings while remaining fail-closed on dynamic require/import', () => {
+    // 1. FFmpeg codec (-c) and frame-rate (-r) flags remain privileged in both callSystem and execFileSync
+    const ffmpegEntry = scanAeScript(`
+      system.callSystem("ffmpeg -i in.mp4 -c copy out.mp4");
+      system.callSystem("ffmpeg -r 30 -i in.mp4 -c:v libx264 out.mp4");
+    `);
+    expect(ffmpegEntry.classification).toBe('privileged');
+
+    const ffmpegComp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'render.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-i', 'in.mp4', '-c', 'copy', '-r', '60', 'out.mp4']);
+        `,
+      },
+    ]);
+    expect(ffmpegComp.classification).toBe('privileged');
+
+    // 2. Unrelated string literals (\n, ;, <>) & computed callback dispatches & RegExp.exec() do not escalate privileged FFmpeg companion
+    const benignHelpers = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'bake.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-version']);
+          const text = ['a', 'b'].join('\\n');
+          const marker = 'time;amplitude';
+          const handlers = [() => 1];
+          const index = 0;
+          handlers[index]();
+          const pattern = /abc/;
+          pattern.exec('abc');
+        `,
+      },
+    ]);
+    expect(benignHelpers.classification).toBe('privileged');
+
+    // 3. Lexical shadowing prevents false positive while keeping module-level or local unshadowed child_process escape blocked
+    const shadowedParam = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'shadow.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-version']);
+          function parse(cp) {
+            return cp.exec('abc');
+          }
+          function parseBlock() {
+            const cp = /def/;
+            return cp.exec('def');
+          }
+          parse(/abc/);
+          parseBlock();
+        `,
+      },
+    ]);
+    expect(shadowedParam.classification).toBe('privileged');
+
+    // 4. Local child_process inside function or dynamic require/import alongside child_process remain malicious
+    const localLeak = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'local_leak.js',
+        source: `
+          function wrapper() {
+            const cp = require('child_process');
+            return cp;
+          }
+        `,
+      },
+    ]);
+    expect(localLeak.classification).toBe('malicious');
+
+    const dynRequireWithCp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'dyn_req.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-version']);
+          const modName = 'child_process';
+          require(modName);
+        `,
+      },
+    ]);
+    expect(dynRequireWithCp.classification).toBe('malicious');
+
+    const dynImportWithCp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'dyn_imp.mjs',
+        source: `
+          import cp from 'node:child_process';
+          cp.execFileSync('ffmpeg', ['-version']);
+          async function load(p) { return await import(p); }
+        `,
+      },
+    ]);
+    expect(dynImportWithCp.classification).toBe('malicious');
+  });
 });

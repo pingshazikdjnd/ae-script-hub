@@ -53,14 +53,15 @@ pnpm run build
    pnpm exec wrangler r2 bucket create ae-script-hub-files
    ```
 2. **填入真实 `database_id`**：将上一步返回的 `database_id` 填入 `wrangler.jsonc`。
-3. **应用线上数据库迁移**：
+3. **应用线上数据库迁移（部署前必做）**：
    ```bash
    pnpm run db:migrate:remote
    ```
+   > 包含新表/新索引的变更发布到 Worker 前，请务必先执行 `pnpm run db:migrate:remote`。
 4. **绑定 GitHub 自动部署（Workers Builds）**：
    - 在 Cloudflare Dashboard → *Workers & Pages* → *Create* → *Connect to Git* 选择本仓库。
    - 构建命令（Build command）：`pnpm run build`
-   - 部署命令（Deploy command）：`pnpm exec wrangler deploy`
+   - 部署命令（Deploy command）：`pnpm run db:migrate:remote && pnpm exec wrangler deploy`（若未在 CI 授权 D1 迁移，请在合并/部署新版本前手动执行一次 `pnpm run db:migrate:remote`）。
    - 以后每次 `git push` 到 `main` 分支都会自动构建并部署到全球边缘节点。
 
 ## 公网安全配置（推荐上线前完成）
@@ -72,5 +73,14 @@ pnpm run build
      pnpm exec wrangler secret put TURNSTILE_SECRET_KEY
      ```
 2. **保护 `/admin` 审核后台**：
-   - **推荐**：在 Cloudflare Zero Trust → *Access → Applications* 中为 `https://你的域名/admin` 和 `https://你的域名/api/admin/*` 配置邮箱白名单，Worker 会自动校验 `Cf-Access-Authenticated-User-Email`。
-   - **备选密钥**：运行 `pnpm exec wrangler secret put ADMIN_SECRET` 设置管理员密钥，访问 `/admin` 时输入解锁。
+   - **推荐（Cloudflare Zero Trust Access JWT 验签）**：
+     1. 在 Cloudflare Zero Trust → *Access → Applications* 为 `https://你的域名/admin` 和 `https://你的域名/api/admin/*` 配置策略；
+     2. 在 Zero Trust 应用设置与 Overview 中获取 **Team Domain**（例如 `<team>.cloudflareaccess.com`）与 **Application Audience (AUD) Tag**；
+     3. 在 `wrangler.jsonc` 的 `vars`（或 Cloudflare Dashboard Worker 环境变量）中同时配置 `CF_ACCESS_TEAM_DOMAIN` 与 `CF_ACCESS_AUD`：
+        ```jsonc
+        "CF_ACCESS_TEAM_DOMAIN": "<your-team>.cloudflareaccess.com",
+        "CF_ACCESS_AUD": "<your-access-application-aud-tag>"
+        ```
+        Worker 会从 `https://${CF_ACCESS_TEAM_DOMAIN}/cdn-cgi/access/certs` 拉取公钥并用 Web Crypto 对 `Cf-Access-Jwt-Assertion` 进行严格验签，不会信任未验签的 `Cf-Access-Authenticated-User-Email` 请求头。
+   - **备选密钥**：运行 `pnpm exec wrangler secret put ADMIN_SECRET` 设置管理员密钥，访问 `/admin` 时通过 `X-Admin-Key` 解锁。
+   - **存量部署升级提示**：此前仅配置 Cloudflare Access 邮箱白名单、未设置 `CF_ACCESS_TEAM_DOMAIN` 与 `CF_ACCESS_AUD`（且未设置 `ADMIN_SECRET`）的线上实例，升级后 `/api/admin/*` 将按 fail-closed 原则返回 `401`，请补齐上述两个 Access 变量（或配置 `ADMIN_SECRET`）。

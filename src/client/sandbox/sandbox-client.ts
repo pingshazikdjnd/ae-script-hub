@@ -17,14 +17,18 @@ interface PendingRequest {
 }
 
 const EXECUTION_TIMEOUT_MS = 5000;
-const SAFE_DATA_IMAGE_URL_RE = /^data:image\/(png|jpeg|webp|gif);base64,/i;
+const SAFE_DATA_IMAGE_URL_RE = /^data:image\/(png|jpeg|webp|gif|bmp|avif);base64,/i;
 const MAX_SNAPSHOT_COMPS = 16;
 const MAX_COMP_LAYERS = 200;
 const MAX_SNAPSHOT_LOGS = 200;
 const MAX_UI_TREE_DEPTH = 32;
 const MAX_UI_TREE_NODES = 500;
 
-type ReadyStatus = 'ready' | 'cancelled' | 'timeout';
+type ReadyStatus =
+  | { status: 'ready' }
+  | { status: 'cancelled' }
+  | { status: 'timeout' }
+  | { status: 'error'; snapshot: SandboxSnapshot };
 
 function makeCancelledSnapshot(): SandboxSnapshot {
   return {
@@ -329,8 +333,20 @@ export function sanitizeSnapshotAssets(
         })
     : [];
 
+  let safeError: string | undefined;
+  if (snapshot.error !== undefined && snapshot.error !== null) {
+    if (typeof snapshot.error === 'string') {
+      safeError = snapshot.error;
+    } else {
+      try {
+        safeError = String(snapshot.error);
+      } catch {
+        safeError = '沙箱返回了无效错误对象';
+      }
+    }
+  }
+
   return {
-    ...snapshot,
     uiRoot: safeUiRoot,
     comps: safeComps,
     activeCompId: typeof snapshot.activeCompId === 'string' ? snapshot.activeCompId : null,
@@ -339,6 +355,8 @@ export function sanitizeSnapshotAssets(
       typeof snapshot.executionMs === 'number' && Number.isFinite(snapshot.executionMs)
         ? snapshot.executionMs
         : 0,
+    isolationMode: 'iframe-worker-csp',
+    ...(safeError !== undefined ? { error: safeError } : {}),
   };
 }
 
@@ -487,7 +505,7 @@ export class AeSandboxClient {
       if (this.resolveReady) {
         const res = this.resolveReady;
         this.resolveReady = null;
-        res('timeout');
+        res({ status: 'timeout' });
       }
       this.resetSandbox();
     }, EXECUTION_TIMEOUT_MS);
@@ -516,7 +534,7 @@ export class AeSandboxClient {
           clearTimeout(this.readyTimer);
           this.readyTimer = null;
         }
-        this.resolveReady?.('ready');
+        this.resolveReady?.({ status: 'ready' });
         this.resolveReady = null;
         return;
       }
@@ -532,6 +550,11 @@ export class AeSandboxClient {
         entry.resolve(sanitizeSnapshotAssets(snapshot, this.activeWhitelist));
       } else if (requestId === -1) {
         const sanitized = sanitizeSnapshotAssets(snapshot, this.activeWhitelist);
+        if (this.resolveReady) {
+          const resolve = this.resolveReady;
+          this.resolveReady = null;
+          resolve({ status: 'error', snapshot: sanitized });
+        }
         for (const [, p] of this.pending) {
           clearTimeout(p.timer);
           p.resolve(sanitized);
@@ -566,7 +589,7 @@ export class AeSandboxClient {
     if (this.resolveReady) {
       const resolve = this.resolveReady;
       this.resolveReady = null;
-      resolve('cancelled');
+      resolve({ status: 'cancelled' });
     }
     this.readyPromise = null;
     if (this.messageListener) {
@@ -590,15 +613,18 @@ export class AeSandboxClient {
       | { kind: 'ui_event'; event: UIEventPayload },
   ): Promise<SandboxSnapshot> {
     const epoch = this.sandboxEpoch;
-    const readyStatus = await this.ensureSandbox(epoch);
-    if (readyStatus === 'cancelled' || epoch !== this.sandboxEpoch) {
-      return makeCancelledSnapshot();
-    }
-    if (readyStatus === 'timeout') {
+    const readyResult = await this.ensureSandbox(epoch);
+    if (readyResult.status === 'timeout') {
       return makeTimeoutSnapshot(
         `双层强隔离沙箱初始化超过 ${EXECUTION_TIMEOUT_MS}ms，已自动销毁容器并取消执行。`,
         '沙箱初始化超时',
       );
+    }
+    if (readyResult.status === 'error') {
+      return readyResult.snapshot;
+    }
+    if (readyResult.status === 'cancelled' || epoch !== this.sandboxEpoch) {
+      return makeCancelledSnapshot();
     }
 
     const iframeWin = this.iframe?.contentWindow;

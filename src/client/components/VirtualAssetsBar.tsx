@@ -2,10 +2,14 @@ import React from 'react';
 import { FileText, Film, Image as ImageIcon, Music, RotateCcw, X } from 'lucide-react';
 import type { VirtualAssetsInput } from '../../shared/types.ts';
 
+export type VirtualAssetsUpdater =
+  | VirtualAssetsInput
+  | ((prev: VirtualAssetsInput) => VirtualAssetsInput);
+
 interface VirtualAssetsBarProps {
   assets: VirtualAssetsInput;
   canReset?: boolean;
-  onChange: (next: VirtualAssetsInput, audioUrl?: string | null) => void;
+  onChange: (next: VirtualAssetsUpdater, audioUrl?: string | null) => void;
   onReset: () => void;
 }
 
@@ -72,26 +76,34 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    const meta = await loadImageMeta(file);
-    onChange({
-      ...assets,
-      coverDataUrl: meta.dataUrl,
-      coverName: file.name,
-      coverWidth: meta.width,
-      coverHeight: meta.height,
-    });
+    try {
+      const meta = await loadImageMeta(file);
+      onChange((prev) => ({
+        ...prev,
+        coverDataUrl: meta.dataUrl,
+        coverName: file.name,
+        coverWidth: meta.width,
+        coverHeight: meta.height,
+      }));
+    } catch {
+      // Ignore invalid/unreadable cover image
+    }
   };
 
   const handleLrcPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
-    const text = await file.text();
-    onChange({
-      ...assets,
-      lrcText: text,
-      lrcName: file.name,
-    });
+    try {
+      const text = await file.text();
+      onChange((prev) => ({
+        ...prev,
+        lrcText: text,
+        lrcName: file.name,
+      }));
+    } catch {
+      // Ignore unreadable lyrics file
+    }
   };
 
   const handleAudioPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -100,11 +112,11 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
     if (!file) return;
     const meta = await loadAudioMeta(file);
     onChange(
-      {
-        ...assets,
+      (prev) => ({
+        ...prev,
         audioName: file.name,
         audioDuration: meta.duration,
-      },
+      }),
       meta.objectUrl,
     );
   };
@@ -114,15 +126,15 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
     e.target.value = '';
     if (!file) return;
     const meta = await loadVideoMeta(file);
-    onChange({
-      ...assets,
+    onChange((prev) => ({
+      ...prev,
       videoUrl: meta.objectUrl,
       videoName: file.name,
       videoWidth: meta.width,
       videoHeight: meta.height,
       videoDuration: meta.duration,
       videos: {
-        ...(assets.videos ?? {}),
+        ...(prev.videos ?? {}),
         [file.name]: {
           url: meta.objectUrl,
           name: file.name,
@@ -131,7 +143,7 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
           duration: meta.duration,
         },
       },
-    });
+    }));
   };
 
   return (
@@ -152,19 +164,24 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
           >
             <ImageIcon className="w-3 h-3" />
             <span className="max-w-[110px] truncate">{assets.coverName || '替换封面图'}</span>
-            <input type="file" accept="image/*" onChange={(e) => void handleCoverPick(e)} className="hidden" />
+            <input
+              type="file"
+              accept="image/png,image/jpeg,image/webp,image/gif,image/bmp,image/avif"
+              onChange={(e) => void handleCoverPick(e)}
+              className="hidden"
+            />
           </label>
           {assets.coverName && (
             <button
               type="button"
               onClick={() =>
-                onChange({
-                  ...assets,
+                onChange((prev) => ({
+                  ...prev,
                   coverDataUrl: undefined,
                   coverName: undefined,
                   coverWidth: undefined,
                   coverHeight: undefined,
-                })
+                }))
               }
               className="pr-1.5 pl-0.5 py-1 text-violet-300/80 hover:text-white cursor-pointer"
               title="清除封面图"
@@ -194,11 +211,11 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
             <button
               type="button"
               onClick={() =>
-                onChange({
-                  ...assets,
+                onChange((prev) => ({
+                  ...prev,
                   lrcText: undefined,
                   lrcName: undefined,
-                })
+                }))
               }
               className="pr-1.5 pl-0.5 py-1 text-sky-300/80 hover:text-white cursor-pointer"
               title="清除歌词"
@@ -229,11 +246,11 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
               type="button"
               onClick={() =>
                 onChange(
-                  {
-                    ...assets,
+                  (prev) => ({
+                    ...prev,
                     audioName: undefined,
                     audioDuration: undefined,
-                  },
+                  }),
                   null,
                 )
               }
@@ -270,15 +287,15 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
             <button
               type="button"
               onClick={() =>
-                onChange({
-                  ...assets,
+                onChange((prev) => ({
+                  ...prev,
                   videoUrl: undefined,
                   videoName: undefined,
                   videoWidth: undefined,
                   videoHeight: undefined,
                   videoDuration: undefined,
                   videos: undefined,
-                })
+                }))
               }
               className="pr-1.5 pl-0.5 py-1 text-cyan-300/80 hover:text-white cursor-pointer"
               title="清除特效短片"

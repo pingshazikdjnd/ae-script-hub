@@ -244,6 +244,31 @@ async function runSchemaMigrations(db: D1Database): Promise<void> {
 
   await db
     .prepare(
+      `WITH ranked AS (
+         SELECT
+           id,
+           ROW_NUMBER() OVER (
+             PARTITION BY script_id
+             ORDER BY version_number ASC, created_at ASC, id ASC
+           ) AS new_version_number
+         FROM script_versions
+         WHERE script_id IN (
+           SELECT script_id
+           FROM script_versions
+           GROUP BY script_id, version_number
+           HAVING COUNT(*) > 1
+         )
+       )
+       UPDATE script_versions
+       SET version_number = (
+         SELECT new_version_number FROM ranked WHERE ranked.id = script_versions.id
+       )
+       WHERE id IN (SELECT id FROM ranked)`,
+    )
+    .run();
+
+  await db
+    .prepare(
       `CREATE UNIQUE INDEX IF NOT EXISTS idx_script_versions_uniq
        ON script_versions (script_id, version_number)`,
     )
@@ -495,13 +520,20 @@ export async function cleanupPendingVersionSnapshot(
   versionId: string | null | undefined,
   versionKey: string | null | undefined,
 ): Promise<void> {
+  let dbDeleteSucceeded = true;
   if (versionId) {
-    await env.DB.prepare('DELETE FROM script_versions WHERE id = ?')
-      .bind(versionId)
-      .run()
-      .catch(() => {});
+    try {
+      const res = await env.DB.prepare('DELETE FROM script_versions WHERE id = ?')
+        .bind(versionId)
+        .run();
+      if ((res as { success?: unknown } | null | undefined)?.success === false) {
+        dbDeleteSucceeded = false;
+      }
+    } catch {
+      dbDeleteSucceeded = false;
+    }
   }
-  if (versionKey) {
+  if (versionKey && dbDeleteSucceeded) {
     await env.SCRIPTS_BUCKET.delete(versionKey).catch(() => {});
   }
 }

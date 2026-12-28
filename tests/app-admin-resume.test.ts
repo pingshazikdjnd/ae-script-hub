@@ -186,7 +186,11 @@ import { App } from '../src/client/App.tsx';
 import { AdminDashboard } from '../src/client/components/AdminDashboard.tsx';
 import { CodeEditor } from '../src/client/components/CodeEditor.tsx';
 import { ScriptUIRenderer } from '../src/client/components/ScriptUIRenderer.tsx';
+import { SecurityReportPanel } from '../src/client/components/SecurityReportPanel.tsx';
 import { ScriptActionHeader, StudioTopBar } from '../src/client/components/StudioHeader.tsx';
+import { VirtualAssetsBar, type VirtualAssetsUpdater } from '../src/client/components/VirtualAssetsBar.tsx';
+import { ScriptSidebar } from '../src/client/components/ScriptSidebar.tsx';
+import type { VirtualAssetsInput } from '../src/shared/types.ts';
 
 function findVNode(root: unknown, predicate: (node: MockVNode) => boolean): MockVNode | null {
   if (!root || typeof root !== 'object') return null;
@@ -464,5 +468,177 @@ describe('App /admin round-trip sandbox & route recovery', () => {
     expect(sandboxInstances).toHaveLength(4);
     expect(sandboxInstances[3].runs).toEqual([previewTarget.source]);
     expect(findVNode(tree, (n) => n.type === CodeEditor)?.props.value).toBe(previewTarget.source);
+  });
+
+  it('releases running across overlapping UI events, resets reauditing on script change, and preserves cleared slots for functional asset updaters', async () => {
+    const remoteA = {
+      ...SAMPLE_SCRIPTS[0],
+      id: 'remote-a',
+      title: 'Remote A',
+      filename: 'a.jsx',
+      source: 'var a = 1;',
+      isSample: false,
+      files: [],
+    };
+    const remoteB = {
+      ...SAMPLE_SCRIPTS[1],
+      id: 'remote-b',
+      title: 'Remote B',
+      filename: 'b.jsx',
+      source: 'var b = 2;',
+      isSample: false,
+      files: [],
+    };
+
+    let resolveReauditA!: (res: Response) => void;
+    const reauditAPromise = new Promise<Response>((resolve) => {
+      resolveReauditA = resolve;
+    });
+
+    const popListeners = new Set<() => void>();
+    const fakeWindow = {
+      location: { pathname: '/s/remote-a', origin: 'https://ae.example.com' },
+      history: { pushState: vi.fn() },
+      addEventListener: vi.fn((type: string, cb: () => void) => {
+        if (type === 'popstate') popListeners.add(cb);
+      }),
+      removeEventListener: vi.fn((type: string, cb: () => void) => {
+        if (type === 'popstate') popListeners.delete(cb);
+      }),
+    };
+    const revokeSpy = vi.fn();
+    vi.stubGlobal('URL', { revokeObjectURL: revokeSpy });
+    vi.stubGlobal('window', fakeWindow);
+    vi.stubGlobal('localStorage', { getItem: () => '{}', setItem: () => {} });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = typeof input === 'string' ? input : String(input);
+        if (url === '/api/scripts/remote-a') {
+          return new Response(JSON.stringify({ script: remoteA }), { status: 200 });
+        }
+        if (url === '/api/scripts/remote-b') {
+          return new Response(JSON.stringify({ script: remoteB }), { status: 200 });
+        }
+        if (url === '/api/scripts/remote-a/reaudit') {
+          return reauditAPromise;
+        }
+        if (url === '/api/scripts') {
+          return new Response(JSON.stringify({ scripts: [remoteA, remoteB] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }),
+    );
+
+    let tree = renderApp();
+    await flushMicrotasks();
+    tree = renderApp();
+
+    // 1. Overlapping UI event during executeSource must NOT leave `running` stuck at true
+    let resolveRun!: (snap: unknown) => void;
+    sandboxInstances[0].run.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRun = resolve;
+        }),
+    );
+    sandboxInstances[0].sendUiEvent.mockImplementationOnce(async () => ({
+      uiRoot: null,
+      comps: [],
+      activeCompId: null,
+      logs: [{ level: 'info', message: 'ui-event-latest', timestamp: 2 }],
+      executionMs: 1,
+      isolationMode: 'iframe-worker-csp',
+    }));
+
+    const headerBefore = findVNode(tree, (n) => n.type === ScriptActionHeader);
+    const runPromise = (headerBefore!.props.onRunSandbox as () => Promise<void>)();
+    tree = renderApp();
+    expect(findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.running).toBe(true);
+
+    const uiEventPromise = (
+      findVNode(tree, (n) => n.type === ScriptUIRenderer)!.props.onEvent as (ev: {
+        type: 'click';
+        nodeId: string;
+      }) => Promise<void>
+    )({ type: 'click', nodeId: 'btn' });
+    await uiEventPromise;
+
+    resolveRun({
+      uiRoot: null,
+      comps: [],
+      activeCompId: null,
+      logs: [{ level: 'info', message: 'stale-run-snap', timestamp: 1 }],
+      executionMs: 1,
+      isolationMode: 'iframe-worker-csp',
+    });
+    await runPromise;
+    tree = renderApp();
+    expect(findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.running).toBe(false);
+
+    // 2. Switch to security tab and verify script change during reaudit resets reauditing=false & ignores stale completion
+    const secTabBtn = findVNode(
+      tree,
+      (n) => n.type === 'button' && JSON.stringify(n.props.children).includes('安全与 Workers AI 审毒'),
+    );
+    expect(secTabBtn).not.toBeNull();
+    (secTabBtn!.props.onClick as () => void)();
+    tree = renderApp();
+
+    const secPanelA = findVNode(tree, (n) => n.type === SecurityReportPanel);
+    expect(secPanelA).not.toBeNull();
+    const reauditPromise = (secPanelA!.props.onReaudit as () => Promise<void>)();
+    tree = renderApp();
+    expect(findVNode(tree, (n) => n.type === SecurityReportPanel)?.props.reauditing).toBe(true);
+
+    const sidebar = findVNode(tree, (n) => n.type === ScriptSidebar);
+    (sidebar!.props.onSelect as (id: string) => void)('remote-b');
+    await flushMicrotasks();
+    tree = renderApp();
+    expect(findVNode(tree, (n) => n.type === SecurityReportPanel)?.props.reauditing).toBe(false);
+
+    resolveReauditA(new Response(JSON.stringify({ script: remoteA }), { status: 200 }));
+    await reauditPromise;
+    tree = renderApp();
+    expect(findVNode(tree, (n) => n.type === SecurityReportPanel)?.props.reauditing).toBe(false);
+
+    // 3. Functional asset updater clears video and keeps it cleared when async cover updater arrives after clear
+    const assetsBar1 = findVNode(tree, (n) => n.type === VirtualAssetsBar);
+    const onAssetsChange = assetsBar1!.props.onChange as (
+      next: VirtualAssetsUpdater,
+      audioUrl?: string | null,
+    ) => void;
+    onAssetsChange((prev: VirtualAssetsInput) => ({
+      ...prev,
+      videoUrl: 'blob:video-temp',
+      videoName: 'v.mp4',
+      videos: { 'v.mp4': { url: 'blob:video-temp', name: 'v.mp4', width: 1280, height: 720, duration: 5 } },
+    }));
+    tree = renderApp();
+
+    // Clear video first, then apply functional cover update (asynchronously resolved picker)
+    const assetsBar2 = findVNode(tree, (n) => n.type === VirtualAssetsBar);
+    const onAssetsChange2 = assetsBar2!.props.onChange as (
+      next: VirtualAssetsUpdater,
+      audioUrl?: string | null,
+    ) => void;
+    onAssetsChange2((prev: VirtualAssetsInput) => ({
+      ...prev,
+      videoUrl: undefined,
+      videoName: undefined,
+      videos: undefined,
+    }));
+    onAssetsChange2((prev: VirtualAssetsInput) => ({
+      ...prev,
+      coverDataUrl: 'data:image/png;base64,AAA=',
+      coverName: 'cover.png',
+    }));
+    tree = renderApp();
+    const finalAssets = findVNode(tree, (n) => n.type === VirtualAssetsBar)?.props
+      .assets as VirtualAssetsInput;
+    expect(finalAssets.videoUrl).toBeUndefined();
+    expect(finalAssets.videos).toBeUndefined();
+    expect(finalAssets.coverDataUrl).toBe('data:image/png;base64,AAA=');
+    expect(revokeSpy).toHaveBeenCalledWith('blob:video-temp');
   });
 });

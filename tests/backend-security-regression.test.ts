@@ -1,8 +1,11 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { createRequire } from 'node:module';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { scanScriptBundle } from '../src/shared/static-scanner.ts';
 import { runWorkersAiAudit } from '../src/worker/ai-auditor.ts';
 import {
+  cleanupPendingVersionSnapshot,
   ensureSchema,
   getBundleZipCacheKey,
   resetSchemaForTest,
@@ -1654,5 +1657,288 @@ describe('backend security & data consistency regression suite', () => {
     expect(afterRow.title).toBe('Keep Original Title');
     expect(afterRow.status).toBe('published');
     expect(afterRow.ai_audit_json).toBe(beforeRow.ai_audit_json);
+  });
+
+  it('reconciles duplicate version_number rows safely and runs migration 0007 idempotently regardless of ensureSchema order', async () => {
+    const mig0007 = fs.readFileSync(
+      path.resolve(process.cwd(), 'migrations/0007_security_and_consistency.sql'),
+      'utf8',
+    );
+
+    const seedLegacySchemaWithDupes = (db: InstanceType<typeof DatabaseSync>, withExpiresAt: boolean) => {
+      db.exec(`
+        CREATE TABLE rate_limits (
+          ip_hash TEXT NOT NULL,
+          action TEXT NOT NULL,
+          window_start INTEGER NOT NULL,
+          count INTEGER NOT NULL DEFAULT 1,
+          ${withExpiresAt ? 'expires_at INTEGER NOT NULL DEFAULT 0,' : ''}
+          PRIMARY KEY (ip_hash, action, window_start)
+        );
+        INSERT INTO rate_limits (ip_hash, action, window_start, count) VALUES ('ip1', 'upload', 1000, 2);
+        CREATE TABLE script_versions (
+          id TEXT PRIMARY KEY,
+          script_id TEXT NOT NULL,
+          version_number INTEGER NOT NULL,
+          version_label TEXT NOT NULL DEFAULT '',
+          changelog TEXT NOT NULL DEFAULT '',
+          filename TEXT NOT NULL,
+          r2_key TEXT NOT NULL,
+          byte_size INTEGER NOT NULL DEFAULT 0,
+          risk_level TEXT NOT NULL DEFAULT 'low',
+          created_at TEXT NOT NULL
+        );
+        INSERT INTO script_versions VALUES
+          ('v-old-1', 's1', 1, 'v1', '', 'a.jsx', 'k1', 10, 'low', '2026-01-01T00:00:00Z'),
+          ('v-dup-a', 's1', 2, 'v2a', '', 'a.jsx', 'k2a', 10, 'low', '2026-01-02T00:00:00Z'),
+          ('v-dup-b', 's1', 2, 'v2b', '', 'a.jsx', 'k2b', 10, 'low', '2026-01-03T00:00:00Z'),
+          ('v-clean-1', 's2', 1, 'v1', '', 'b.jsx', 'k3', 10, 'low', '2026-01-01T00:00:00Z'),
+          ('v-clean-5', 's2', 5, 'v5', '', 'b.jsx', 'k4', 10, 'low', '2026-01-02T00:00:00Z');
+      `);
+    };
+
+    // Case 1: Pre-ensureSchema DB runs 0007 migration directly -> succeeds, preserves all 5 snapshots, deduplicates s1
+    const h1 = createTestHarness();
+    seedLegacySchemaWithDupes(h1.rawDb, false);
+    h1.rawDb.exec(mig0007);
+    const rows1 = h1.rawDb
+      .prepare('SELECT id, script_id, version_number FROM script_versions ORDER BY script_id, version_number')
+      .all() as Array<{ id: string; script_id: string; version_number: number }>;
+    expect(rows1).toHaveLength(5);
+    expect(rows1.filter((r) => r.script_id === 's1')).toEqual([
+      { id: 'v-old-1', script_id: 's1', version_number: 1 },
+      { id: 'v-dup-a', script_id: 's1', version_number: 2 },
+      { id: 'v-dup-b', script_id: 's1', version_number: 3 },
+    ]);
+    // Unrelated clean script keeps exact version numbers
+    expect(rows1.filter((r) => r.script_id === 's2').map((r) => r.version_number)).toEqual([1, 5]);
+    expect(h1.rawDb.prepare('SELECT ip_hash, action, window_start, count, expires_at FROM rate_limits').all()).toHaveLength(1);
+    // Subsequent ensureSchema also succeeds
+    resetSchemaForTest();
+    await expect(ensureSchema(h1.env.DB)).resolves.toBeUndefined();
+
+    // Case 2: Post-ensureSchema DB (already has expires_at + duplicate rows) -> ensureSchema reconciles dupes, then 0007 succeeds!
+    const h2 = createTestHarness();
+    seedLegacySchemaWithDupes(h2.rawDb, false);
+    resetSchemaForTest();
+    await expect(ensureSchema(h2.env.DB)).resolves.toBeUndefined();
+    const rows2 = h2.rawDb
+      .prepare('SELECT id, script_id, version_number FROM script_versions ORDER BY script_id, version_number')
+      .all() as Array<{ id: string; script_id: string; version_number: number }>;
+    expect(rows2.filter((r) => r.script_id === 's1').map((r) => r.version_number)).toEqual([1, 2, 3]);
+    expect(() => h2.rawDb.exec(mig0007)).not.toThrow();
+  });
+
+  it('prevents 404 R2 orphan deletes on cleanup failure, preserves rejected status on reaudit race, cleans up 409 snapshots, and avoids caching incomplete zips', async () => {
+    const h = createTestHarness({
+      AI: {
+        run: async () => ({
+          response: JSON.stringify({
+            verdict: 'safe',
+            confidence: 0.98,
+            summary: 'Safe',
+            tags: ['OK'],
+            reasons: ['clean'],
+          }),
+        }),
+      },
+    });
+    await ensureSchema(h.env.DB);
+
+    // 1. cleanupPendingVersionSnapshot preserves R2 key when DB version deletion fails
+    await h.env.SCRIPTS_BUCKET.put('scripts/s1/versions/v9/a.jsx', 'snap');
+    h.rawDb.exec(`
+      INSERT INTO script_versions (id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at)
+      VALUES ('v9', 's1', 9, 'v9', '', 'a.jsx', 'scripts/s1/versions/v9/a.jsx', 4, 'low', '2026-01-01T00:00:00Z');
+    `);
+    const failingDb = {
+      prepare: () => ({
+        bind: () => ({
+          run: async () => {
+            throw new Error('simulated D1 delete failure');
+          },
+        }),
+      }),
+    } as unknown as D1Database;
+    await cleanupPendingVersionSnapshot({ DB: failingDb, SCRIPTS_BUCKET: h.env.SCRIPTS_BUCKET }, 'v9', 'scripts/s1/versions/v9/a.jsx');
+    expect(h.r2Store.has('scripts/s1/versions/v9/a.jsx')).toBe(true);
+
+    // 2. Upload multi-file script, simulate partial download miss -> does not poison ZIP cache
+    const upRes = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Bundle Cache Guard',
+          filename: 'main.jsx',
+          source: 'var m = 1;',
+          companions: [{ name: 'helper.js', content: 'var h = 2;' }],
+        }),
+      }),
+      h.env,
+    );
+    expect(upRes.status).toBe(201);
+    const { script, manageToken } = (await upRes.json()) as {
+      script: { id: string; files: Array<{ name: string; r2Key?: string }> };
+      manageToken: string;
+    };
+    const helperKey = script.files.find((f) => f.name === 'helper.js')!.r2Key!;
+    const savedHelper = h.r2Store.get(helperKey)!;
+    h.r2Store.delete(helperKey);
+
+    const partialDl = await app.fetch(new Request(`https://ae.example.com/api/scripts/${script.id}/download`), h.env);
+    expect(partialDl.status).toBe(200);
+    const entryKey = h.rawDb.prepare('SELECT r2_key FROM scripts WHERE id = ?').get(script.id) as { r2_key: string };
+    expect(h.r2Store.has(getBundleZipCacheKey(script.id, entryKey.r2_key))).toBe(false);
+
+    // Restore helper and download again -> now ZIP cache is populated cleanly
+    h.r2Store.set(helperKey, savedHelper);
+    const fullDl = await app.fetch(new Request(`https://ae.example.com/api/scripts/${script.id}/download`), h.env);
+    expect(fullDl.status).toBe(200);
+    expect(h.r2Store.has(getBundleZipCacheKey(script.id, entryKey.r2_key))).toBe(true);
+
+    // 3. Reaudit mid-flight race when admin rejects the script
+    h.setSqlHook((sql) => {
+      if (sql.startsWith('UPDATE scripts') && sql.includes("status != 'rejected'") && sql.includes('ai_audit_json')) {
+        h.rawDb.prepare(`UPDATE scripts SET status = 'rejected' WHERE id = ?`).run(script.id);
+      }
+    });
+    const authorReaudit = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/reaudit`, {
+        method: 'POST',
+        headers: { 'X-Manage-Token': manageToken },
+      }),
+      h.env,
+    );
+    h.setSqlHook(null);
+    expect(authorReaudit.status).toBe(403);
+    expect((h.rawDb.prepare('SELECT status FROM scripts WHERE id = ?').get(script.id) as { status: string }).status).toBe('rejected');
+
+    // Admin reaudit updates audit fields while preserving rejected status atomically
+    const adminReaudit = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/reaudit`, {
+        method: 'POST',
+        headers: { 'X-Admin-Key': 'test-admin-secret' },
+      }),
+      h.env,
+    );
+    expect(adminReaudit.status).toBe(200);
+    const adminReauditBody = (await adminReaudit.json()) as { script: { status: string } };
+    expect(adminReauditBody.script.status).toBe('rejected');
+    expect((h.rawDb.prepare('SELECT status FROM scripts WHERE id = ?').get(script.id) as { status: string }).status).toBe('rejected');
+
+    // 4. 409 conflict on PATCH and rollback cleans up pending script_versions and R2 snapshot
+    h.rawDb.prepare(`UPDATE scripts SET status = 'published' WHERE id = ?`).run(script.id);
+    const versionsBefore409 = (
+      h.rawDb.prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?').get(script.id) as { c: number }
+    ).c;
+    const keysBefore409 = Array.from(h.r2Store.keys()).sort();
+
+    let bumpedForPatch = false;
+    h.setSqlHook((sql) => {
+      if (!bumpedForPatch && sql.includes('UPDATE scripts') && sql.includes('MAX(version_number)')) {
+        bumpedForPatch = true;
+        h.rawDb
+          .prepare(
+            `INSERT INTO script_versions (id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at)
+             VALUES ('win-v', ?, 99, 'v99', '', 'main.jsx', 'win-k', 5, 'low', '2026-01-05T00:00:00Z')`,
+          )
+          .run(script.id);
+      }
+    });
+    const patch409 = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Manage-Token': manageToken },
+        body: JSON.stringify({ source: 'var lose = 1;' }),
+      }),
+      h.env,
+    );
+    h.setSqlHook(null);
+    expect(patch409.status).toBe(409);
+    expect(
+      (h.rawDb.prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?').get(script.id) as { c: number }).c,
+    ).toBe(versionsBefore409 + 1); // Only win-v remains, pending PATCH snapshot cleaned!
+    expect(Array.from(h.r2Store.keys()).sort()).toEqual(keysBefore409);
+
+    const v1Row = h.rawDb
+      .prepare('SELECT id FROM script_versions WHERE script_id = ? AND version_number = 1')
+      .get(script.id) as { id: string };
+    let bumpedForRb = false;
+    h.setSqlHook((sql) => {
+      if (!bumpedForRb && sql.includes('UPDATE scripts') && sql.includes('MAX(version_number)')) {
+        bumpedForRb = true;
+        h.rawDb
+          .prepare(
+            `INSERT INTO script_versions (id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at)
+             VALUES ('win-v2', ?, 105, 'v105', '', 'main.jsx', 'win-k2', 5, 'low', '2026-01-06T00:00:00Z')`,
+          )
+          .run(script.id);
+      }
+    });
+    const rollback409 = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/versions/${v1Row.id}/rollback`, {
+        method: 'POST',
+        headers: { 'X-Manage-Token': manageToken },
+      }),
+      h.env,
+    );
+    h.setSqlHook(null);
+    expect(rollback409.status).toBe(409);
+    expect(
+      (h.rawDb.prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?').get(script.id) as { c: number }).c,
+    ).toBe(versionsBefore409 + 2); // Only win-v and win-v2 remain, pending rollback snapshot cleaned!
+    expect(Array.from(h.r2Store.keys()).sort()).toEqual(keysBefore409);
+
+    // 5. POST /api/scripts catch preserves R2 objects if compensating script delete fails leaving surviving row
+    const origBatch = h.env.DB.batch.bind(h.env.DB);
+    const origPrepare = h.env.DB.prepare.bind(h.env.DB);
+    let insertedSurvivingId: string | null = null;
+    const customEnv: Bindings = {
+      ...h.env,
+      DB: {
+        ...h.env.DB,
+        async batch(stmts: D1PreparedStatement[]) {
+          await stmts[0].run();
+          // Capture inserted script id then simulate stmt[1] failure
+          const latest = h.rawDb.prepare('SELECT id FROM scripts ORDER BY created_at DESC LIMIT 1').get() as { id: string };
+          insertedSurvivingId = latest.id;
+          throw new Error('simulated batch step 2 failure');
+        },
+        prepare(sql: string) {
+          if (sql.startsWith('DELETE FROM scripts WHERE id = ?')) {
+            return {
+              bind: () => ({
+                run: async () => {
+                  throw new Error('simulated compensating delete failure');
+                },
+              }),
+            } as unknown as D1PreparedStatement;
+          }
+          return origPrepare(sql);
+        },
+      } as unknown as D1Database,
+    };
+    expect(origBatch).toBeTypeOf('function');
+    await expect(
+      app.fetch(
+        new Request('https://ae.example.com/api/scripts', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            title: 'Surviving Row Keep R2',
+            filename: 'survive.jsx',
+            source: 'var keep = 1;',
+          }),
+        }),
+        customEnv,
+      ),
+    ).resolves.toHaveProperty('status', 500);
+    expect(insertedSurvivingId).toBeTruthy();
+    const surviving = h.rawDb
+      .prepare('SELECT r2_key FROM scripts WHERE id = ?')
+      .get(insertedSurvivingId!) as { r2_key: string } | undefined;
+    expect(surviving).toBeDefined();
+    expect(h.r2Store.has(surviving!.r2_key)).toBe(true);
   });
 });

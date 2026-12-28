@@ -16,6 +16,8 @@ export const MAX_SAFE_STRING_LENGTH = 4096;
 const MAX_PARSE_DEPTH = 64;
 const MAX_CALL_DEPTH = 32;
 const MAX_ARRAY_ITEMS = 256;
+const MAX_COERCE_DEPTH = 16;
+const MAX_COERCE_NODES = 128;
 
 const FORBIDDEN_PROPS = new Set([
   '__proto__',
@@ -956,6 +958,207 @@ function step(state: EvalState): void {
   }
 }
 
+function safeToNumber(val: unknown, state: EvalState, depth = 0): number {
+  if (typeof val === 'number') return val;
+  if (typeof val === 'boolean') return val ? 1 : 0;
+  if (val === null) return 0;
+  if (val === undefined) return NaN;
+  if (typeof val === 'string') {
+    if (val.length > MAX_SAFE_STRING_LENGTH) {
+      throw new Error('Safe expression string length limit exceeded');
+    }
+    return Number(val);
+  }
+  if (Array.isArray(val)) {
+    if (val.length === 0) return 0;
+    if (val.length > 1) return NaN;
+    if (depth >= MAX_COERCE_DEPTH) {
+      throw new Error('Safe expression coercion depth limit exceeded');
+    }
+    step(state);
+    return safeToNumber(val[0], state, depth + 1);
+  }
+  return NaN;
+}
+
+interface StringifyBudget {
+  parts: string[];
+  totalLen: number;
+  nodes: number;
+}
+
+function appendStringBudget(budget: StringifyBudget, chunk: string): void {
+  if (budget.totalLen + chunk.length > MAX_SAFE_STRING_LENGTH) {
+    throw new Error('Safe expression string length limit exceeded');
+  }
+  budget.parts.push(chunk);
+  budget.totalLen += chunk.length;
+}
+
+function appendArrayToStringBudget(
+  arr: unknown[],
+  state: EvalState,
+  depth: number,
+  budget: StringifyBudget,
+): void {
+  if (depth > MAX_COERCE_DEPTH) {
+    throw new Error('Safe expression coercion depth limit exceeded');
+  }
+  for (let i = 0; i < arr.length; i++) {
+    if (i > 0) appendStringBudget(budget, ',');
+    step(state);
+    if (++budget.nodes > MAX_COERCE_NODES) {
+      throw new Error('Safe expression coercion node limit exceeded');
+    }
+    const el = arr[i];
+    if (el === null || el === undefined) continue;
+    if (typeof el === 'string') {
+      appendStringBudget(budget, el);
+    } else if (typeof el === 'number' || typeof el === 'boolean') {
+      appendStringBudget(budget, String(el));
+    } else if (Array.isArray(el)) {
+      appendArrayToStringBudget(el, state, depth + 1, budget);
+    } else if (isSafeClosure(el) || typeof el === 'function') {
+      appendStringBudget(budget, '[Function]');
+    } else {
+      appendStringBudget(budget, '[object Object]');
+    }
+  }
+}
+
+function safeToString(val: unknown, state: EvalState): string {
+  if (typeof val === 'string') {
+    if (val.length > MAX_SAFE_STRING_LENGTH) {
+      throw new Error('Safe expression string length limit exceeded');
+    }
+    return val;
+  }
+  if (val === null) return 'null';
+  if (val === undefined) return 'undefined';
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  if (isSafeClosure(val) || typeof val === 'function') return '[Function]';
+  if (Array.isArray(val)) {
+    const budget: StringifyBudget = { parts: [], totalLen: 0, nodes: 1 };
+    step(state);
+    appendArrayToStringBudget(val, state, 1, budget);
+    return budget.parts.join('');
+  }
+  return '[object Object]';
+}
+
+function safeToPrimitive(val: unknown, state: EvalState): string | number | boolean | null | undefined {
+  if (
+    val === null ||
+    val === undefined ||
+    typeof val === 'string' ||
+    typeof val === 'number' ||
+    typeof val === 'boolean'
+  ) {
+    return val;
+  }
+  if (Array.isArray(val)) {
+    return safeToString(val, state);
+  }
+  return '[object Object]';
+}
+
+function safeRelationalCompare(
+  op: '<' | '<=' | '>' | '>=',
+  l: unknown,
+  r: unknown,
+  state: EvalState,
+): boolean {
+  const pl = safeToPrimitive(l, state);
+  const pr = safeToPrimitive(r, state);
+  if (typeof pl === 'string' && typeof pr === 'string') {
+    if (op === '<') return pl < pr;
+    if (op === '<=') return pl <= pr;
+    if (op === '>') return pl > pr;
+    return pl >= pr;
+  }
+  const nl = safeToNumber(pl, state);
+  const nr = safeToNumber(pr, state);
+  if (op === '<') return nl < nr;
+  if (op === '<=') return nl <= nr;
+  if (op === '>') return nl > nr;
+  return nl >= nr;
+}
+
+function safeLooseEqual(l: unknown, r: unknown, state: EvalState): boolean {
+  if (l === r) return true;
+  if (l == null && r == null) return true;
+  if (l == null || r == null) return false;
+  if (typeof l === typeof r) return l === r;
+  if (typeof l === 'boolean') return safeLooseEqual(l ? 1 : 0, r, state);
+  if (typeof r === 'boolean') return safeLooseEqual(l, r ? 1 : 0, state);
+  if (typeof l === 'number' && typeof r === 'string') return l === safeToNumber(r, state);
+  if (typeof l === 'string' && typeof r === 'number') return safeToNumber(l, state) === r;
+  if (typeof l === 'object' && (typeof r === 'string' || typeof r === 'number')) {
+    return Array.isArray(l) ? safeLooseEqual(safeToString(l, state), r, state) : false;
+  }
+  if (typeof r === 'object' && (typeof l === 'string' || typeof l === 'number')) {
+    return Array.isArray(r) ? safeLooseEqual(l, safeToString(r, state), state) : false;
+  }
+  return false;
+}
+
+function assertBoundedNativeValue(
+  val: unknown,
+  state: EvalState,
+  depth: number,
+  budget: { nodes: number },
+): void {
+  if (typeof val === 'string') {
+    if (val.length > MAX_SAFE_STRING_LENGTH) {
+      throw new Error('Safe expression string length limit exceeded');
+    }
+    return;
+  }
+  if (
+    val === null ||
+    val === undefined ||
+    typeof val === 'number' ||
+    typeof val === 'boolean' ||
+    typeof val === 'function'
+  ) {
+    return;
+  }
+  if (++budget.nodes > MAX_COERCE_NODES) {
+    throw new Error('Safe expression coercion node limit exceeded');
+  }
+  if (depth > MAX_COERCE_DEPTH) {
+    throw new Error('Safe expression coercion depth limit exceeded');
+  }
+  step(state);
+  if (Array.isArray(val)) {
+    for (let i = 0; i < val.length; i++) {
+      assertBoundedNativeValue(val[i], state, depth + 1, budget);
+    }
+    return;
+  }
+  if (typeof val === 'object') {
+    const keys = Object.keys(val as Record<string, unknown>);
+    if (keys.length > MAX_ARRAY_ITEMS) {
+      throw new Error('Safe expression object size limit exceeded');
+    }
+    for (const k of keys) {
+      assertBoundedNativeValue(
+        (val as Record<string, unknown>)[k],
+        state,
+        depth + 1,
+        budget,
+      );
+    }
+  }
+}
+
+function assertBoundedNativeArgs(args: unknown[], state: EvalState): void {
+  const budget = { nodes: 0 };
+  for (let i = 0; i < args.length; i++) {
+    assertBoundedNativeValue(args[i], state, 1, budget);
+  }
+}
+
 function createScope(parent: ScopeFrame | null): ScopeFrame {
   return {
     parent,
@@ -1059,8 +1262,17 @@ function evalStatements(
         break;
       case 'var':
         for (const d of stmt.decls) {
-          const val = d.init ? evalExpr(d.init, scope, state) : undefined;
-          declareBinding(scope, stmt.declKind, d.name, val);
+          if (d.init) {
+            const val = evalExpr(d.init, scope, state);
+            declareBinding(scope, stmt.declKind, d.name, val);
+          } else if (stmt.declKind === 'var') {
+            const varScope = getVarScope(scope);
+            if (!varScope.bindings.has(d.name)) {
+              varScope.bindings.set(d.name, { value: undefined, constant: false });
+            }
+          } else {
+            declareBinding(scope, stmt.declKind, d.name, undefined);
+          }
         }
         break;
       case 'return': {
@@ -1174,13 +1386,13 @@ function evalExpr(node: ExprNode, scope: ScopeFrame, state: EvalState): unknown 
       const val = evalExpr(node.arg, scope, state);
       switch (node.op) {
         case '+':
-          return Number(val);
+          return safeToNumber(val, state);
         case '-':
-          return -Number(val);
+          return -safeToNumber(val, state);
         case '!':
           return !val;
         case '~':
-          return ~Number(val);
+          return ~safeToNumber(val, state);
         case 'typeof':
           return isSafeClosure(val) ? 'function' : typeof val;
         default:
@@ -1188,35 +1400,36 @@ function evalExpr(node: ExprNode, scope: ScopeFrame, state: EvalState): unknown 
       }
     }
     case 'update': {
-      const current = Number(resolveBinding(scope, node.name).value);
+      const current = safeToNumber(resolveBinding(scope, node.name).value, state);
       const next = node.op === '++' ? current + 1 : current - 1;
       updateBinding(scope, node.name, next);
       return node.prefix ? next : current;
     }
     case 'assign': {
-      const rhs = evalExpr(node.value, scope, state);
       if (node.op === '=') {
+        const rhs = evalExpr(node.value, scope, state);
         updateBinding(scope, node.name, rhs);
         return rhs;
       }
       const curVal = resolveBinding(scope, node.name).value;
+      const rhs = evalExpr(node.value, scope, state);
       if (node.op === '+=') {
         let nextVal: string | number;
         if (typeof curVal === 'string' || typeof rhs === 'string') {
-          const lStr = String(curVal);
-          const rStr = String(rhs);
+          const lStr = safeToString(curVal, state);
+          const rStr = safeToString(rhs, state);
           if (lStr.length + rStr.length > MAX_SAFE_STRING_LENGTH) {
             throw new Error('Safe expression string length limit exceeded');
           }
           nextVal = lStr + rStr;
         } else {
-          nextVal = Number(curVal) + Number(rhs);
+          nextVal = safeToNumber(curVal, state) + safeToNumber(rhs, state);
         }
         updateBinding(scope, node.name, nextVal);
         return nextVal;
       }
-      const cur = Number(curVal);
-      const rNum = Number(rhs);
+      const cur = safeToNumber(curVal, state);
+      const rNum = safeToNumber(rhs, state);
       let next: number;
       if (node.op === '-=') next = cur - rNum;
       else if (node.op === '*=') next = cur * rNum;
@@ -1248,51 +1461,46 @@ function evalExpr(node: ExprNode, scope: ScopeFrame, state: EvalState): unknown 
       switch (node.op) {
         case '+': {
           if (typeof l === 'string' || typeof r === 'string') {
-            const lStr = String(l);
-            const rStr = String(r);
+            const lStr = safeToString(l, state);
+            const rStr = safeToString(r, state);
             if (lStr.length + rStr.length > MAX_SAFE_STRING_LENGTH) {
               throw new Error('Safe expression string length limit exceeded');
             }
             return lStr + rStr;
           }
-          return Number(l) + Number(r);
+          return safeToNumber(l, state) + safeToNumber(r, state);
         }
         case '-':
-          return Number(l) - Number(r);
+          return safeToNumber(l, state) - safeToNumber(r, state);
         case '*':
-          return Number(l) * Number(r);
+          return safeToNumber(l, state) * safeToNumber(r, state);
         case '/':
-          return Number(l) / Number(r);
+          return safeToNumber(l, state) / safeToNumber(r, state);
         case '%':
-          return Number(l) % Number(r);
+          return safeToNumber(l, state) % safeToNumber(r, state);
         case '**':
-          return Number(l) ** Number(r);
+          return safeToNumber(l, state) ** safeToNumber(r, state);
         case '<<':
-          return Number(l) << Number(r);
+          return safeToNumber(l, state) << safeToNumber(r, state);
         case '>>':
-          return Number(l) >> Number(r);
+          return safeToNumber(l, state) >> safeToNumber(r, state);
         case '>>>':
-          return Number(l) >>> Number(r);
+          return safeToNumber(l, state) >>> safeToNumber(r, state);
         case '&':
-          return Number(l) & Number(r);
+          return safeToNumber(l, state) & safeToNumber(r, state);
         case '|':
-          return Number(l) | Number(r);
+          return safeToNumber(l, state) | safeToNumber(r, state);
         case '^':
-          return Number(l) ^ Number(r);
+          return safeToNumber(l, state) ^ safeToNumber(r, state);
         case '<':
-          return (l as number) < (r as number);
         case '<=':
-          return (l as number) <= (r as number);
         case '>':
-          return (l as number) > (r as number);
         case '>=':
-          return (l as number) >= (r as number);
+          return safeRelationalCompare(node.op, l, r, state);
         case '==':
-          // eslint-disable-next-line eqeqeq
-          return l == r;
+          return safeLooseEqual(l, r, state);
         case '!=':
-          // eslint-disable-next-line eqeqeq
-          return l != r;
+          return !safeLooseEqual(l, r, state);
         case '===':
           return l === r;
         case '!==':
@@ -1341,6 +1549,7 @@ function evalExpr(node: ExprNode, scope: ScopeFrame, state: EvalState): unknown 
         typeof callee === 'function' &&
         state.allowedNativeFns.has(callee as (...args: never[]) => unknown)
       ) {
+        assertBoundedNativeArgs(args, state);
         return (callee as (...a: unknown[]) => unknown)(...args);
       }
       throw new Error('Blocked invocation of unapproved callee');

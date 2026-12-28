@@ -17,7 +17,7 @@ import { CompViewport } from './components/CompViewport.tsx';
 import { SecurityReportPanel } from './components/SecurityReportPanel.tsx';
 import { UploadModal } from './components/UploadModal.tsx';
 import { CodeEditor, type HighlightedLine, type JumpRequest } from './components/CodeEditor.tsx';
-import { VirtualAssetsBar } from './components/VirtualAssetsBar.tsx';
+import { VirtualAssetsBar, type VirtualAssetsUpdater } from './components/VirtualAssetsBar.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
 import {
   AuthorManageModal,
@@ -139,6 +139,8 @@ export const App: React.FC = () => {
   const pendingAdminScriptIdRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
   const execSeqRef = useRef(0);
+  const runSeqRef = useRef(0);
+  const reauditSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
   const sandboxRef = useRef<AeSandboxClient | null>(null);
 
@@ -192,6 +194,7 @@ export const App: React.FC = () => {
   const executeSource = useCallback(async (source: string, assetsOverride?: VirtualAssetsInput) => {
     if (!sandboxRef.current) return;
     const execSeq = ++execSeqRef.current;
+    const runSeq = ++runSeqRef.current;
     setRunning(true);
     try {
       const snap = await sandboxRef.current.run(
@@ -203,7 +206,7 @@ export const App: React.FC = () => {
       }
       setSnapshot(snap);
     } finally {
-      if (mountedRef.current && execSeq === execSeqRef.current) {
+      if (mountedRef.current && runSeq === runSeqRef.current) {
         setRunning(false);
       }
     }
@@ -216,6 +219,8 @@ export const App: React.FC = () => {
       const controller = new AbortController();
       loadAbortRef.current = controller;
 
+      reauditSeqRef.current++;
+      setReauditing(false);
       setSelectedId(id);
       setReauditError(null);
       if (syncUrl && typeof window !== 'undefined') {
@@ -225,14 +230,19 @@ export const App: React.FC = () => {
         }
       }
 
+      const emptyCleared = new Set<VirtualAssetSlot>();
+      clearedBundledSlotsRef.current = emptyCleared;
+      setClearedBundledSlots(emptyCleared);
       const replaceBundled = (nextBundled: VirtualAssetsInput) => {
         revokeUnusedBlobUrls(bundledAssetsRef.current, nextBundled, userVirtualAssetsRef.current);
         bundledAssetsRef.current = nextBundled;
         setBundledAssets(nextBundled);
+        effectiveVirtualAssetsRef.current = mergeVirtualAssets(
+          nextBundled,
+          userVirtualAssetsRef.current,
+          clearedBundledSlotsRef.current,
+        );
       };
-      const emptyCleared = new Set<VirtualAssetSlot>();
-      clearedBundledSlotsRef.current = emptyCleared;
-      setClearedBundledSlots(emptyCleared);
 
       const localSample = SAMPLE_SCRIPTS.find((s) => s.id === id);
       if (localSample) {
@@ -381,6 +391,7 @@ export const App: React.FC = () => {
   const handleReaudit = useCallback(async () => {
     if (activeScript.isSample) return;
     const targetId = activeScript.id;
+    const seq = ++reauditSeqRef.current;
     setReauditing(true);
     setReauditError(null);
     try {
@@ -392,16 +403,34 @@ export const App: React.FC = () => {
         method: 'POST',
         headers,
       });
-      if (!mountedRef.current || activeScriptIdRef.current !== targetId) return;
+      if (
+        !mountedRef.current ||
+        seq !== reauditSeqRef.current ||
+        activeScriptIdRef.current !== targetId
+      ) {
+        return;
+      }
 
       if (res.ok) {
         const data = (await res.json()) as { script: ScriptDetail };
-        if (!mountedRef.current || activeScriptIdRef.current !== targetId) return;
+        if (
+          !mountedRef.current ||
+          seq !== reauditSeqRef.current ||
+          activeScriptIdRef.current !== targetId
+        ) {
+          return;
+        }
         setActiveScript(data.script);
         void fetchScriptsList();
       } else {
         const errBody = (await res.json().catch(() => ({}))) as { error?: string };
-        if (!mountedRef.current || activeScriptIdRef.current !== targetId) return;
+        if (
+          !mountedRef.current ||
+          seq !== reauditSeqRef.current ||
+          activeScriptIdRef.current !== targetId
+        ) {
+          return;
+        }
         if (res.status === 401 || res.status === 403) {
           setReauditError(
             errBody.error ||
@@ -414,11 +443,15 @@ export const App: React.FC = () => {
         }
       }
     } catch {
-      if (mountedRef.current && activeScriptIdRef.current === targetId) {
+      if (
+        mountedRef.current &&
+        seq === reauditSeqRef.current &&
+        activeScriptIdRef.current === targetId
+      ) {
         setReauditError('重新审毒请求网络异常，请稍后重试。');
       }
     } finally {
-      if (mountedRef.current && activeScriptIdRef.current === targetId) {
+      if (mountedRef.current && seq === reauditSeqRef.current) {
         setReauditing(false);
       }
     }
@@ -494,8 +527,13 @@ export const App: React.FC = () => {
     const controller = new AbortController();
     loadAbortRef.current = controller;
 
+    reauditSeqRef.current++;
+    setReauditing(false);
     setScripts((prev) => [created, ...prev.filter((x) => x.id !== created.id)]);
     setSelectedId(created.id);
+    activeScriptIdRef.current = created.id;
+    editorSourceRef.current = created.source;
+    studioInitializedRef.current = true;
     setActiveScript(created);
     setEditorSource(created.source);
     setActiveCodeFile(created.filename);
@@ -514,6 +552,11 @@ export const App: React.FC = () => {
     const emptyCleared = new Set<VirtualAssetSlot>();
     clearedBundledSlotsRef.current = emptyCleared;
     setClearedBundledSlots(emptyCleared);
+    effectiveVirtualAssetsRef.current = mergeVirtualAssets(
+      {},
+      userVirtualAssetsRef.current,
+      emptyCleared,
+    );
     revokeUnusedBlobUrls(prevBundled, userVirtualAssetsRef.current);
 
     const bundled = await loadBundledPreviewAssets(created, controller.signal);
@@ -521,10 +564,9 @@ export const App: React.FC = () => {
     revokeUnusedBlobUrls(bundledAssetsRef.current, bundled, userVirtualAssetsRef.current);
     bundledAssetsRef.current = bundled;
     setBundledAssets(bundled);
-    void executeSource(
-      created.source,
-      mergeVirtualAssets(bundled, userVirtualAssetsRef.current, emptyCleared),
-    );
+    const mergedAssets = mergeVirtualAssets(bundled, userVirtualAssetsRef.current, emptyCleared);
+    effectiveVirtualAssetsRef.current = mergedAssets;
+    void executeSource(created.source, mergedAssets);
   };
 
   const handleAuthorUpdated = (updated: ScriptDetail) => {
@@ -565,8 +607,13 @@ export const App: React.FC = () => {
     [activeScript.filename, activeScript.companionSources],
   );
 
-  const handleVirtualAssetsChange = (next: VirtualAssetsInput, nextAudioUrl?: string | null) => {
+  const handleVirtualAssetsChange = (
+    nextOrUpdater: VirtualAssetsUpdater,
+    nextAudioUrl?: string | null,
+  ) => {
     const prevEffective = effectiveVirtualAssetsRef.current;
+    const next =
+      typeof nextOrUpdater === 'function' ? nextOrUpdater(prevEffective) : nextOrUpdater;
     const nextCleared = computeClearedBundledSlots(
       next,
       bundledAssetsRef.current,
@@ -584,13 +631,14 @@ export const App: React.FC = () => {
     setClearedBundledSlots(nextCleared);
     userVirtualAssetsRef.current = nextUser;
     setUserVirtualAssets(nextUser);
+    effectiveVirtualAssetsRef.current = nextEffective;
     if (nextAudioUrl !== undefined) {
       setAudioObjectUrl((prev) => {
         if (prev && prev !== nextAudioUrl) URL.revokeObjectURL(prev);
         return nextAudioUrl;
       });
     }
-    void executeSource(editorSource, nextEffective);
+    void executeSource(editorSourceRef.current, nextEffective);
   };
 
   const handleVirtualAssetsReset = () => {
@@ -603,11 +651,12 @@ export const App: React.FC = () => {
     setClearedBundledSlots(emptyCleared);
     userVirtualAssetsRef.current = {};
     setUserVirtualAssets({});
+    effectiveVirtualAssetsRef.current = nextEffective;
     setAudioObjectUrl((prev) => {
       if (prev) URL.revokeObjectURL(prev);
       return null;
     });
-    void executeSource(editorSource, nextEffective);
+    void executeSource(editorSourceRef.current, nextEffective);
   };
 
   const handleUseVfxInSandbox = (clip: VfxClipRecord) => {
@@ -640,9 +689,10 @@ export const App: React.FC = () => {
     setClearedBundledSlots(nextCleared);
     userVirtualAssetsRef.current = nextUser;
     setUserVirtualAssets(nextUser);
+    effectiveVirtualAssetsRef.current = nextEffective;
     setIsVfxRoute(false);
     window.history.pushState(null, '', `/s/${encodeURIComponent(activeScript.id)}`);
-    void executeSource(editorSource, nextEffective);
+    void executeSource(editorSourceRef.current, nextEffective);
   };
 
   const highlightedLinesForActiveFile = useMemo<HighlightedLine[]>(() => {

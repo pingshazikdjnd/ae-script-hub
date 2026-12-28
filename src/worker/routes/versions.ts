@@ -326,6 +326,7 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
       await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
       return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
     }
+    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
     return c.json({ error: '检测到并发版本更新，当前已有更新版本生效，请刷新后重试。' }, 409);
   }
 

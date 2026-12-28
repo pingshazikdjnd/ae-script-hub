@@ -7,6 +7,7 @@ import {
   VFX_BLEND_META,
   VFX_MAX_BYTES,
   VFX_MAX_DURATION_SEC,
+  VFX_MAX_POSTER_BYTES,
   VFX_MAX_TAGS,
   VFX_PRESET_TAGS,
 } from '../../shared/vfx-utils.ts';
@@ -26,6 +27,21 @@ interface ProbedVideo {
   width: number;
   height: number;
   posterBlob: Blob | null;
+}
+
+export async function encodeBoundedPosterBlob(
+  canvas: Pick<HTMLCanvasElement, 'toBlob'>,
+  maxBytes = VFX_MAX_POSTER_BYTES,
+): Promise<Blob | null> {
+  const qualities = [0.82, 0.68, 0.5];
+  for (const quality of qualities) {
+    const blob = await new Promise<Blob | null>((resolve) => {
+      canvas.toBlob((b) => resolve(b), 'image/jpeg', quality);
+    });
+    if (!blob) return null;
+    if (blob.size <= maxBytes) return blob;
+  }
+  return null;
 }
 
 async function probeVideoAndCapturePoster(file: File): Promise<ProbedVideo> {
@@ -93,17 +109,15 @@ async function probeVideoAndCapturePoster(file: File): Promise<ProbedVideo> {
         }
         try {
           const canvas = document.createElement('canvas');
-          const maxW = 640;
-          const scale = Math.min(1, maxW / w);
-          canvas.width = Math.max(160, Math.round(w * scale));
-          canvas.height = Math.max(90, Math.round(h * scale));
+          const maxEdge = 640;
+          const scale = Math.min(1, maxEdge / Math.max(1, w, h));
+          canvas.width = Math.max(1, Math.round(w * scale));
+          canvas.height = Math.max(1, Math.round(h * scale));
           const ctx = canvas.getContext('2d');
           if (ctx) {
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-            canvas.toBlob(
-              (blob) => finish(blob, dur, w, h),
-              'image/jpeg',
-              0.82,
+            void encodeBoundedPosterBlob(canvas, VFX_MAX_POSTER_BYTES).then((blob) =>
+              finish(blob, dur, w, h),
             );
             return;
           }
@@ -248,7 +262,7 @@ export const VfxUploadModal: React.FC<VfxUploadModalProps> = ({
     try {
       const fd = new FormData();
       fd.append('video', probed.file);
-      if (probed.posterBlob) {
+      if (probed.posterBlob && probed.posterBlob.size <= VFX_MAX_POSTER_BYTES) {
         fd.append('poster', new File([probed.posterBlob], 'poster.jpg', { type: 'image/jpeg' }));
       }
       fd.append('title', title.trim());

@@ -16,11 +16,34 @@ const RISK_WEIGHT: Record<RiskLevel, number> = {
 
 const BENIGN_TOOL_START =
   /^\s*["']?(node(?:\.exe)?|ffmpeg(?:\.exe)?|ffprobe(?:\.exe)?|python3?(?:\.exe)?)(?:["']?(?:\s|$))/i;
-const INLINE_EXEC_FLAGS =
-  /(?:^|\s)(?:-e|-c|\/c|--eval|-p|--print|-r|--require|--import|--input-type|-m)(?=["'\s=]|$)/i;
+const NODE_INLINE_EXEC_FLAGS =
+  /(?:^|\s)(?:-e|-p|-pe|-ep|--eval|--print|-r|--require|--import|--input-type|--loader)(?=["'\s=]|$)/i;
+const PYTHON_INLINE_EXEC_FLAGS = /(?:^|\s)(?:-c|-m)(?=["'\s=]|$)/i;
 const SHELL_CHAINING_OR_NL = /&&|\|\||[;|`<>]|\$\(|\r|\n/;
 const DANGEROUS_SHELL_INDICATORS =
   /\b(powershell|pwsh|encodedcommand|cmd\.exe|certutil|bitsadmin|curl\s+|wget\s+|invoke-webrequest|iwr\s+|bash\s+-c|sh\s+-c|rm\s+-rf|reg\s+add|schtasks|mshta|wscript|cscript)\b|https?:\/\//i;
+
+function normalizeBinName(rawBin: string): string {
+  return (
+    rawBin
+      .trim()
+      .replace(/^['"]+|['"]+$/g, '')
+      .split(/[\\/]/)
+      .pop()
+      ?.toLowerCase()
+      .replace(/\.exe$/, '') ?? ''
+  );
+}
+
+function hasDisallowedInlineExecFlag(argOrCmd: string, binLower: string): boolean {
+  if (binLower === 'node') {
+    return NODE_INLINE_EXEC_FLAGS.test(argOrCmd);
+  }
+  if (binLower === 'python' || binLower === 'python3') {
+    return PYTHON_INLINE_EXEC_FLAGS.test(argOrCmd);
+  }
+  return false;
+}
 
 function stripDirectivesForAst(source: string): { cleaned: string; directives: string[] } {
   const directives: string[] = [];
@@ -70,10 +93,12 @@ function extractStaticStringArg(node: unknown): string | null {
 }
 
 function isBenignCommandString(cmd: string): boolean {
+  const match = cmd.match(BENIGN_TOOL_START);
+  if (!match) return false;
+  const binLower = normalizeBinName(match[1]);
   return (
-    BENIGN_TOOL_START.test(cmd) &&
     !DANGEROUS_SHELL_INDICATORS.test(cmd) &&
-    !INLINE_EXEC_FLAGS.test(cmd) &&
+    !hasDisallowedInlineExecFlag(cmd, binLower) &&
     !SHELL_CHAINING_OR_NL.test(cmd)
   );
 }
@@ -125,27 +150,6 @@ function walkAst(
       walkAst(val, visitor, obj);
     }
   }
-}
-
-function collectStringLiterals(node: unknown, out: string[] = []): string[] {
-  if (!node || typeof node !== 'object') return out;
-  if (Array.isArray(node)) {
-    for (const item of node) collectStringLiterals(item, out);
-    return out;
-  }
-  const obj = node as Record<string, unknown>;
-  if (obj.type === 'Literal' && typeof obj.value === 'string') {
-    out.push(obj.value);
-  } else if (obj.type === 'TemplateElement' && obj.value && typeof obj.value === 'object') {
-    const raw = (obj.value as { raw?: string }).raw;
-    if (raw) out.push(raw);
-  }
-  for (const key of Object.keys(obj)) {
-    if (key === 'loc' || key === 'start' || key === 'end') continue;
-    const val = obj[key];
-    if (val && typeof val === 'object') collectStringLiterals(val, out);
-  }
-  return out;
 }
 
 function classifyBundle(
@@ -222,7 +226,7 @@ function hasDangerousShellOption(argNode: unknown): boolean {
   return false;
 }
 
-function isStaticBenignArgArray(argNode: unknown): boolean {
+function isStaticBenignArgArray(argNode: unknown, binLower: string): boolean {
   if (!argNode || typeof argNode !== 'object') return false;
   const arr = argNode as Record<string, unknown>;
   if (arr.type !== 'ArrayExpression' || !Array.isArray(arr.elements)) return false;
@@ -233,7 +237,7 @@ function isStaticBenignArgArray(argNode: unknown): boolean {
     if (val === null) return false;
     if (
       DANGEROUS_SHELL_INDICATORS.test(val) ||
-      INLINE_EXEC_FLAGS.test(val) ||
+      hasDisallowedInlineExecFlag(val, binLower) ||
       SHELL_CHAINING_OR_NL.test(val)
     ) {
       return false;
@@ -243,30 +247,426 @@ function isStaticBenignArgArray(argNode: unknown): boolean {
   const joined = parts.join(' ');
   return (
     !DANGEROUS_SHELL_INDICATORS.test(joined) &&
-    !INLINE_EXEC_FLAGS.test(joined) &&
+    !hasDisallowedInlineExecFlag(joined, binLower) &&
     !SHELL_CHAINING_OR_NL.test(joined)
   );
 }
 
-function isCompChildProcessBenign(compAst: unknown): boolean {
-  const allStrings = collectStringLiterals(compAst);
-  for (const s of allStrings) {
-    if (
-      DANGEROUS_SHELL_INDICATORS.test(s) ||
-      INLINE_EXEC_FLAGS.test(s) ||
-      SHELL_CHAINING_OR_NL.test(s)
-    ) {
-      return false;
-    }
+interface LexicalBinding {
+  id: number;
+  name: string;
+}
+
+type BindingKey = LexicalBinding | string;
+
+interface LexicalScope {
+  kind: 'program' | 'function' | 'block';
+  parent: LexicalScope | null;
+  bindings: Map<string, LexicalBinding>;
+}
+
+function collectPatternIdentifiers(pat: unknown, out: Array<Record<string, unknown>>): void {
+  if (!pat || typeof pat !== 'object') return;
+  const p = pat as Record<string, unknown>;
+  switch (p.type) {
+    case 'Identifier':
+      out.push(p);
+      return;
+    case 'RestElement':
+      collectPatternIdentifiers(p.argument, out);
+      return;
+    case 'AssignmentPattern':
+      collectPatternIdentifiers(p.left, out);
+      return;
+    case 'ArrayPattern':
+      if (Array.isArray(p.elements)) {
+        for (const el of p.elements) collectPatternIdentifiers(el, out);
+      }
+      return;
+    case 'ObjectPattern':
+      if (Array.isArray(p.properties)) {
+        for (const prop of p.properties) {
+          if (!prop || typeof prop !== 'object') continue;
+          const pr = prop as Record<string, unknown>;
+          if (pr.type === 'RestElement') {
+            collectPatternIdentifiers(pr.argument, out);
+          } else if (pr.type === 'Property') {
+            collectPatternIdentifiers(pr.value, out);
+          }
+        }
+      }
+      return;
   }
+}
+
+function buildLexicalScopeResolver(ast: unknown): WeakMap<object, BindingKey> {
+  const identKeyMap = new WeakMap<object, BindingKey>();
+  let nextBindingId = 1;
+
+  const ensureBinding = (scope: LexicalScope, name: string): LexicalBinding => {
+    let b = scope.bindings.get(name);
+    if (!b) {
+      b = { id: nextBindingId++, name };
+      scope.bindings.set(name, b);
+    }
+    return b;
+  };
+
+  const nearestVarScope = (scope: LexicalScope): LexicalScope => {
+    let cur: LexicalScope | null = scope;
+    while (cur && cur.kind === 'block' && cur.parent) {
+      cur = cur.parent;
+    }
+    return cur ?? scope;
+  };
+
+  const resolveBindingKey = (scope: LexicalScope, name: string): BindingKey => {
+    let cur: LexicalScope | null = scope;
+    while (cur) {
+      const hit = cur.bindings.get(name);
+      if (hit) return hit;
+      cur = cur.parent;
+    }
+    return `global:${name}`;
+  };
+
+  const hoistVarsAndBlockFns = (node: unknown, varScope: LexicalScope, lexScope: LexicalScope) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) hoistVarsAndBlockFns(item, varScope, lexScope);
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    if (
+      obj.type === 'FunctionDeclaration' ||
+      obj.type === 'FunctionExpression' ||
+      obj.type === 'ArrowFunctionExpression' ||
+      obj.type === 'StaticBlock'
+    ) {
+      if (obj.type === 'FunctionDeclaration' && obj.id && typeof obj.id === 'object') {
+        const name = String((obj.id as Record<string, unknown>).name ?? '');
+        if (name) ensureBinding(lexScope, name);
+      }
+      return;
+    }
+    if (obj.type === 'VariableDeclaration') {
+      const target = obj.kind === 'var' ? varScope : lexScope === varScope ? varScope : null;
+      if (target && Array.isArray(obj.declarations)) {
+        const ids: Array<Record<string, unknown>> = [];
+        for (const d of obj.declarations) {
+          if (d && typeof d === 'object') {
+            collectPatternIdentifiers((d as Record<string, unknown>).id, ids);
+          }
+        }
+        for (const id of ids) {
+          const name = String(id.name ?? '');
+          if (name) ensureBinding(target, name);
+        }
+      }
+    }
+    if (obj.type === 'ClassDeclaration' && lexScope === varScope && obj.id && typeof obj.id === 'object') {
+      const name = String((obj.id as Record<string, unknown>).name ?? '');
+      if (name) ensureBinding(varScope, name);
+    }
+    if (obj.type === 'ImportDeclaration' && lexScope === varScope && Array.isArray(obj.specifiers)) {
+      for (const s of obj.specifiers) {
+        const loc = (s as Record<string, unknown> | undefined)?.local as
+          | Record<string, unknown>
+          | undefined;
+        const name = typeof loc?.name === 'string' ? loc.name : '';
+        if (name) ensureBinding(varScope, name);
+      }
+    }
+    if (obj.type === 'BlockStatement' || obj.type === 'SwitchStatement') {
+      // Only descend into nested blocks for hoisted `var` (not lexical bindings of inner blocks)
+      for (const key of Object.keys(obj)) {
+        if (key === 'loc' || key === 'start' || key === 'end') continue;
+        hoistVarsInSubtree(obj[key], varScope);
+      }
+      return;
+    }
+    for (const key of Object.keys(obj)) {
+      if (key === 'loc' || key === 'start' || key === 'end') continue;
+      hoistVarsAndBlockFns(obj[key], varScope, lexScope);
+    }
+  };
+
+  const hoistVarsInSubtree = (node: unknown, varScope: LexicalScope) => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) hoistVarsInSubtree(item, varScope);
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    if (
+      obj.type === 'FunctionDeclaration' ||
+      obj.type === 'FunctionExpression' ||
+      obj.type === 'ArrowFunctionExpression' ||
+      obj.type === 'StaticBlock'
+    ) {
+      return;
+    }
+    if (obj.type === 'VariableDeclaration' && obj.kind === 'var' && Array.isArray(obj.declarations)) {
+      const ids: Array<Record<string, unknown>> = [];
+      for (const d of obj.declarations) {
+        if (d && typeof d === 'object') {
+          collectPatternIdentifiers((d as Record<string, unknown>).id, ids);
+        }
+      }
+      for (const id of ids) {
+        const name = String(id.name ?? '');
+        if (name) ensureBinding(varScope, name);
+      }
+    }
+    for (const key of Object.keys(obj)) {
+      if (key === 'loc' || key === 'start' || key === 'end') continue;
+      hoistVarsInSubtree(obj[key], varScope);
+    }
+  };
+
+  const prebindDirectLexicals = (stmts: unknown, scope: LexicalScope) => {
+    if (!Array.isArray(stmts)) return;
+    for (const st of stmts) {
+      if (!st || typeof st !== 'object') continue;
+      const s = st as Record<string, unknown>;
+      if (s.type === 'VariableDeclaration' && s.kind !== 'var' && Array.isArray(s.declarations)) {
+        const ids: Array<Record<string, unknown>> = [];
+        for (const d of s.declarations) {
+          if (d && typeof d === 'object') {
+            collectPatternIdentifiers((d as Record<string, unknown>).id, ids);
+          }
+        }
+        for (const id of ids) {
+          const name = String(id.name ?? '');
+          if (name) ensureBinding(scope, name);
+        }
+      } else if (s.type === 'ClassDeclaration' && s.id && typeof s.id === 'object') {
+        const name = String((s.id as Record<string, unknown>).name ?? '');
+        if (name) ensureBinding(scope, name);
+      } else if (s.type === 'FunctionDeclaration' && s.id && typeof s.id === 'object') {
+        const name = String((s.id as Record<string, unknown>).name ?? '');
+        if (name) ensureBinding(scope, name);
+      }
+    }
+  };
+
+  const visitChildren = (
+    obj: Record<string, unknown>,
+    scope: LexicalScope,
+    skipKeys?: ReadonlySet<string>,
+  ) => {
+    for (const key of Object.keys(obj)) {
+      if (key === 'loc' || key === 'start' || key === 'end' || skipKeys?.has(key)) continue;
+      const val = obj[key];
+      if (val && typeof val === 'object') {
+        visit(val, obj, scope);
+      }
+    }
+  };
+
+  const visit = (node: unknown, parent: Record<string, unknown> | null, scope: LexicalScope): void => {
+    if (!node || typeof node !== 'object') return;
+    if (Array.isArray(node)) {
+      for (const item of node) visit(item, parent, scope);
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    const type = obj.type as string | undefined;
+
+    if (type === 'Program') {
+      const progScope: LexicalScope = { kind: 'program', parent: null, bindings: new Map() };
+      hoistVarsAndBlockFns(obj.body, progScope, progScope);
+      visitChildren(obj, progScope);
+      return;
+    }
+
+    if (
+      type === 'FunctionDeclaration' ||
+      type === 'FunctionExpression' ||
+      type === 'ArrowFunctionExpression'
+    ) {
+      if (type === 'FunctionDeclaration' && obj.id && typeof obj.id === 'object') {
+        const name = String((obj.id as Record<string, unknown>).name ?? '');
+        if (name) {
+          ensureBinding(scope, name);
+          identKeyMap.set(obj.id, resolveBindingKey(scope, name));
+        }
+      }
+      const fnScope: LexicalScope = { kind: 'function', parent: scope, bindings: new Map() };
+      if (type === 'FunctionExpression' && obj.id && typeof obj.id === 'object') {
+        const fnName = String((obj.id as Record<string, unknown>).name ?? '');
+        if (fnName) {
+          ensureBinding(fnScope, fnName);
+          identKeyMap.set(obj.id, resolveBindingKey(fnScope, fnName));
+        }
+      }
+      if (Array.isArray(obj.params)) {
+        const paramIds: Array<Record<string, unknown>> = [];
+        for (const p of obj.params) collectPatternIdentifiers(p, paramIds);
+        for (const id of paramIds) {
+          const name = String(id.name ?? '');
+          if (name) ensureBinding(fnScope, name);
+        }
+      }
+      if (obj.body && typeof obj.body === 'object') {
+        const bodyObj = obj.body as Record<string, unknown>;
+        if (bodyObj.type === 'BlockStatement') {
+          prebindDirectLexicals(bodyObj.body, fnScope);
+          hoistVarsAndBlockFns(bodyObj.body, fnScope, fnScope);
+        }
+      }
+      if (Array.isArray(obj.params)) {
+        for (const p of obj.params) visit(p, obj, fnScope);
+      }
+      if (obj.body) {
+        if ((obj.body as Record<string, unknown>).type === 'BlockStatement') {
+          visitChildren(obj.body as Record<string, unknown>, fnScope);
+        } else {
+          visit(obj.body, obj, fnScope);
+        }
+      }
+      return;
+    }
+
+    if (type === 'StaticBlock') {
+      const sbScope: LexicalScope = { kind: 'function', parent: scope, bindings: new Map() };
+      prebindDirectLexicals(obj.body, sbScope);
+      hoistVarsAndBlockFns(obj.body, sbScope, sbScope);
+      visitChildren(obj, sbScope);
+      return;
+    }
+
+    if (type === 'BlockStatement') {
+      const blockScope: LexicalScope = { kind: 'block', parent: scope, bindings: new Map() };
+      prebindDirectLexicals(obj.body, blockScope);
+      visitChildren(obj, blockScope);
+      return;
+    }
+
+    if (type === 'ForStatement' || type === 'ForInStatement' || type === 'ForOfStatement') {
+      const forScope: LexicalScope = { kind: 'block', parent: scope, bindings: new Map() };
+      const initNode = (type === 'ForStatement' ? obj.init : obj.left) as
+        | Record<string, unknown>
+        | undefined;
+      if (initNode?.type === 'VariableDeclaration' && initNode.kind !== 'var') {
+        const ids: Array<Record<string, unknown>> = [];
+        for (const d of (Array.isArray(initNode.declarations) ? initNode.declarations : [])) {
+          if (d && typeof d === 'object') {
+            collectPatternIdentifiers((d as Record<string, unknown>).id, ids);
+          }
+        }
+        for (const id of ids) {
+          const name = String(id.name ?? '');
+          if (name) ensureBinding(forScope, name);
+        }
+      }
+      visitChildren(obj, forScope);
+      return;
+    }
+
+    if (type === 'CatchClause') {
+      const catchScope: LexicalScope = { kind: 'block', parent: scope, bindings: new Map() };
+      if (obj.param) {
+        const ids: Array<Record<string, unknown>> = [];
+        collectPatternIdentifiers(obj.param, ids);
+        for (const id of ids) {
+          const name = String(id.name ?? '');
+          if (name) ensureBinding(catchScope, name);
+        }
+        visit(obj.param, obj, catchScope);
+      }
+      if (obj.body) {
+        const b = obj.body as Record<string, unknown>;
+        if (b.type === 'BlockStatement') {
+          prebindDirectLexicals(b.body, catchScope);
+          visitChildren(b, catchScope);
+        } else {
+          visit(b, obj, catchScope);
+        }
+      }
+      return;
+    }
+
+    if (type === 'SwitchStatement') {
+      const switchScope: LexicalScope = { kind: 'block', parent: scope, bindings: new Map() };
+      if (Array.isArray(obj.cases)) {
+        for (const sc of obj.cases) {
+          if (sc && typeof sc === 'object') {
+            prebindDirectLexicals((sc as Record<string, unknown>).consequent, switchScope);
+          }
+        }
+      }
+      visitChildren(obj, switchScope);
+      return;
+    }
+
+    if (type === 'ClassExpression' && obj.id && typeof obj.id === 'object') {
+      const clsScope: LexicalScope = { kind: 'block', parent: scope, bindings: new Map() };
+      const name = String((obj.id as Record<string, unknown>).name ?? '');
+      if (name) ensureBinding(clsScope, name);
+      visitChildren(obj, clsScope);
+      return;
+    }
+
+    if (type === 'VariableDeclaration' && obj.kind === 'var' && Array.isArray(obj.declarations)) {
+      const varScope = nearestVarScope(scope);
+      const ids: Array<Record<string, unknown>> = [];
+      for (const d of obj.declarations) {
+        if (d && typeof d === 'object') {
+          collectPatternIdentifiers((d as Record<string, unknown>).id, ids);
+        }
+      }
+      for (const id of ids) {
+        const name = String(id.name ?? '');
+        if (name) ensureBinding(varScope, name);
+      }
+      visitChildren(obj, scope);
+      return;
+    }
+
+    if (type === 'Identifier') {
+      const name = String(obj.name ?? '');
+      if (name) {
+        identKeyMap.set(obj, resolveBindingKey(scope, name));
+      }
+      return;
+    }
+
+    const skipKeys = new Set<string>();
+    if (type === 'MemberExpression' && !obj.computed) skipKeys.add('property');
+    if (type === 'Property' && !obj.computed) skipKeys.add('key');
+    if ((type === 'MethodDefinition' || type === 'PropertyDefinition') && !obj.computed) {
+      skipKeys.add('key');
+    }
+    if (type === 'ImportSpecifier') skipKeys.add('imported');
+    if (type === 'ExportSpecifier') skipKeys.add('exported');
+    if (type === 'LabeledStatement' || type === 'BreakStatement' || type === 'ContinueStatement') {
+      skipKeys.add('label');
+    }
+
+    visitChildren(obj, scope, skipKeys);
+  };
+
+  visit(ast, null, { kind: 'program', parent: null, bindings: new Map() });
+  return identKeyMap;
+}
+
+function isCompChildProcessBenign(compAst: unknown): boolean {
+  const identKeyMap = buildLexicalScopeResolver(compAst);
 
   let hasVerifiedBenignCall = false;
   let hasUnsafeConstruct = false;
 
-  const cpModuleAliases = new Set<string>();
-  const cpFnAliases = new Map<string, string>();
+  const cpModuleAliases = new Set<BindingKey>();
+  const cpFnAliases = new Map<BindingKey, string>();
   const allowedAliasNodes = new Set<unknown>();
   const objectPatternProps = new Set<unknown>();
+
+  const isBareUnshadowedRequire = (calleeNode: unknown): boolean => {
+    if (!calleeNode || typeof calleeNode !== 'object') return false;
+    const c = calleeNode as Record<string, unknown>;
+    return c.type === 'Identifier' && identKeyMap.get(c) === 'global:require';
+  };
 
   const isCpRequireOrImport = (expr: unknown): boolean => {
     if (!expr || typeof expr !== 'object') return false;
@@ -278,7 +678,7 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
       const mod = extractStaticStringArg(n.source);
       return mod !== null && CHILD_PROCESS_MOD_RE.test(mod);
     }
-    if (n.type === 'CallExpression' && memberPath(n.callee) === 'require') {
+    if (n.type === 'CallExpression' && isBareUnshadowedRequire(n.callee)) {
       const args = Array.isArray(n.arguments) ? n.arguments : [];
       const mod = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
       return mod !== null && CHILD_PROCESS_MOD_RE.test(mod);
@@ -298,9 +698,10 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
       return { kind: 'module' };
     }
     if (n.type === 'Identifier') {
-      const name = String(n.name ?? '');
-      if (cpModuleAliases.has(name)) return { kind: 'module' };
-      const mapped = cpFnAliases.get(name);
+      const key = identKeyMap.get(n);
+      if (!key) return null;
+      if (cpModuleAliases.has(key)) return { kind: 'module' };
+      const mapped = cpFnAliases.get(key);
       if (mapped) return { kind: 'fn', name: mapped };
       return null;
     }
@@ -327,7 +728,9 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
     const l = lhs as Record<string, unknown>;
     if (target.kind === 'module') {
       if (l.type === 'Identifier') {
-        cpModuleAliases.add(String(l.name ?? ''));
+        const key = identKeyMap.get(l);
+        if (key) cpModuleAliases.add(key);
+        else hasUnsafeConstruct = true;
       } else if (l.type === 'ObjectPattern' && Array.isArray(l.properties)) {
         for (const prop of l.properties) {
           if (!prop || typeof prop !== 'object') {
@@ -347,12 +750,17 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
           }
           const val = p.value as Record<string, unknown> | undefined;
           if (val?.type === 'Identifier') {
-            cpFnAliases.set(String(val.name ?? ''), keyName);
+            const valKey = identKeyMap.get(val);
+            if (valKey) cpFnAliases.set(valKey, keyName);
+            else hasUnsafeConstruct = true;
           } else if (
             val?.type === 'AssignmentPattern' &&
             (val.left as Record<string, unknown> | undefined)?.type === 'Identifier'
           ) {
-            cpFnAliases.set(String((val.left as Record<string, unknown>).name ?? ''), keyName);
+            const leftNode = val.left as Record<string, unknown>;
+            const valKey = identKeyMap.get(leftNode);
+            if (valKey) cpFnAliases.set(valKey, keyName);
+            else hasUnsafeConstruct = true;
           } else {
             hasUnsafeConstruct = true;
             return;
@@ -364,7 +772,9 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
       return;
     }
     if (l.type === 'Identifier') {
-      cpFnAliases.set(String(l.name ?? ''), target.name);
+      const key = identKeyMap.get(l);
+      if (key) cpFnAliases.set(key, target.name);
+      else hasUnsafeConstruct = true;
     } else {
       hasUnsafeConstruct = true;
     }
@@ -385,10 +795,11 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
         for (const s of specs) {
           if (!s || typeof s !== 'object') continue;
           const sp = s as Record<string, unknown>;
-          const local = (sp.local as Record<string, unknown> | undefined)?.name;
-          if (typeof local !== 'string' || !local) continue;
+          const localNode = sp.local as Record<string, unknown> | undefined;
+          const localKey = localNode ? identKeyMap.get(localNode) : undefined;
+          if (!localKey) continue;
           if (sp.type === 'ImportDefaultSpecifier' || sp.type === 'ImportNamespaceSpecifier') {
-            cpModuleAliases.add(local);
+            cpModuleAliases.add(localKey);
           } else if (sp.type === 'ImportSpecifier') {
             const imp = sp.imported as Record<string, unknown> | undefined;
             const impName =
@@ -398,7 +809,7 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
                   ? imp.value
                   : '';
             if (impName) {
-              cpFnAliases.set(local, impName);
+              cpFnAliases.set(localKey, impName);
             } else {
               hasUnsafeConstruct = true;
             }
@@ -455,6 +866,7 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
     ) {
       const bin = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
       const binName = bin ? (bin.trim().split(/[\\/]/).pop() ?? '') : '';
+      const binLower = normalizeBinName(binName);
       const binOk = bin !== null && CP_SAFE_SPAWN_BINS.test(binName);
 
       let argsOk = true;
@@ -464,10 +876,10 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
         if (second?.type === 'ObjectExpression') {
           optsNode = second;
         } else {
-          argsOk = isStaticBenignArgArray(second);
+          argsOk = isStaticBenignArgArray(second, binLower);
         }
       } else if (args.length >= 3) {
-        argsOk = isStaticBenignArgArray(args[1]);
+        argsOk = isStaticBenignArgArray(args[1], binLower);
         optsNode = args[2];
       }
 
@@ -483,6 +895,12 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
 
   walkAst(compAst, (node) => {
     if (hasUnsafeConstruct) return;
+    if (node.type === 'ImportExpression') {
+      if (extractStaticStringArg(node.source) === null) {
+        hasUnsafeConstruct = true;
+      }
+      return;
+    }
     if (node.type === 'CallExpression') {
       const callee = memberPath(node.callee);
       const args = Array.isArray(node.arguments) ? node.arguments : [];
@@ -491,10 +909,8 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
         return;
       }
       if (
-        node.callee &&
-        (node.callee as Record<string, unknown>).type === 'MemberExpression' &&
-        (node.callee as Record<string, unknown>).computed &&
-        extractStaticStringArg((node.callee as Record<string, unknown>).property) === null
+        (isBareUnshadowedRequire(node.callee) || callee === 'module.require') &&
+        (args.length === 0 || extractStaticStringArg(args[0]) === null)
       ) {
         hasUnsafeConstruct = true;
         return;
@@ -511,24 +927,6 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
         } else {
           hasUnsafeConstruct = true;
         }
-        return;
-      }
-
-      const trailingMethodMatch = callee.match(
-        /(?:^|\.)(exec|execSync|execFile|execFileSync|spawn|spawnSync|fork)$/,
-      );
-      if (trailingMethodMatch) {
-        const calleeObj =
-          (node.callee as Record<string, unknown> | undefined)?.type === 'MemberExpression'
-            ? ((node.callee as Record<string, unknown>).object as Record<string, unknown> | undefined)
-            : undefined;
-        const isRegExpExec =
-          trailingMethodMatch[1] === 'exec' &&
-          calleeObj?.type === 'Literal' &&
-          Boolean(calleeObj.regex);
-        if (!isRegExpExec) {
-          verifyCpCall(trailingMethodMatch[1], args);
-        }
       }
     } else if (node.type === 'NewExpression' && memberPath(node.callee) === 'Function') {
       hasUnsafeConstruct = true;
@@ -541,8 +939,9 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
   walkAst(compAst, (node, parent) => {
     if (hasUnsafeConstruct) return;
     if (node.type === 'Identifier') {
-      const name = String(node.name ?? '');
-      if (!cpModuleAliases.has(name) && !cpFnAliases.has(name)) return;
+      const key = identKeyMap.get(node);
+      if (!key) return;
+      if (!cpModuleAliases.has(key) && !cpFnAliases.has(key)) return;
       if (allowedAliasNodes.has(node)) return;
       if (
         parent?.type === 'ImportSpecifier' ||

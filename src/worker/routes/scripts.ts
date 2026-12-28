@@ -245,12 +245,15 @@ scriptsRoutes.get('/:id/download', async (c) => {
 
     const entries: { name: string; data: Uint8Array }[] = [];
     let hasEntryFile = false;
+    let missingAnyFile = false;
     for (const f of bundleFiles) {
       const key = f.r2Key || row.r2_key;
       const obj = await c.env.SCRIPTS_BUCKET.get(key);
       if (obj) {
         if (f.role === 'entry') hasEntryFile = true;
         entries.push({ name: f.name, data: new Uint8Array(await obj.arrayBuffer()) });
+      } else {
+        missingAnyFile = true;
       }
     }
     if (entries.length === 0 || (bundleFiles.some((f) => f.role === 'entry') && !hasEntryFile)) {
@@ -259,10 +262,12 @@ scriptsRoutes.get('/:id/download', async (c) => {
 
     await incrementDownloadCount();
     const zipBytes = createZipArchive(entries);
-    await c.env.SCRIPTS_BUCKET.put(zipCacheKey, zipBytes, {
-      httpMetadata: { contentType: 'application/zip' },
-      customMetadata: { scriptId: id, r2Key: row.r2_key },
-    }).catch(() => {});
+    if (!missingAnyFile) {
+      await c.env.SCRIPTS_BUCKET.put(zipCacheKey, zipBytes, {
+        httpMetadata: { contentType: 'application/zip' },
+        customMetadata: { scriptId: id, r2Key: row.r2_key },
+      }).catch(() => {});
+    }
 
     return new Response(zipBytes, {
       headers: {
@@ -387,37 +392,79 @@ scriptsRoutes.post('/:id/reaudit', async (c) => {
     staticReport,
     companionJsFiles,
   );
-  const nextStatus: ScriptStatus =
-    row.status === 'rejected'
-      ? 'rejected'
-      : aiAudit.verdict === 'safe' || aiAudit.verdict === 'privileged'
-        ? 'published'
-        : 'flagged';
+  const computedStatus: ScriptStatus =
+    aiAudit.verdict === 'safe' || aiAudit.verdict === 'privileged' ? 'published' : 'flagged';
+  const nextTags = aiAudit.tags.length > 0 ? aiAudit.tags : record.tags;
   const now = new Date().toISOString();
 
-  await c.env.DB.prepare(
+  if (adminAuth.ok) {
+    const updateRes = await c.env.DB.prepare(
+      `UPDATE scripts
+       SET status = CASE WHEN status = 'rejected' THEN 'rejected' ELSE ? END,
+           risk_level = ?, static_report_json = ?, ai_audit_json = ?, tags_json = ?, updated_at = ?
+       WHERE id = ?`,
+    )
+      .bind(
+        computedStatus,
+        staticReport.riskLevel,
+        JSON.stringify(staticReport),
+        JSON.stringify(aiAudit),
+        JSON.stringify(nextTags),
+        now,
+        id,
+      )
+      .run();
+    if (Number(updateRes.meta?.changes ?? 0) === 0) {
+      return c.json({ error: '脚本不存在' }, 404);
+    }
+    const persistedRow = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<DbScriptRow>();
+    if (!persistedRow) return c.json({ error: '脚本不存在' }, 404);
+    const persistedRecord = rowToRecord(persistedRow);
+    const updated: ScriptDetail = {
+      ...persistedRecord,
+      source,
+      companionSources: Object.keys(companionSources).length > 0 ? companionSources : undefined,
+    };
+    return c.json({ script: updated });
+  }
+
+  const updateRes = await c.env.DB.prepare(
     `UPDATE scripts
      SET status = ?, risk_level = ?, static_report_json = ?, ai_audit_json = ?, tags_json = ?, updated_at = ?
-     WHERE id = ?`,
+     WHERE id = ? AND status != 'rejected'`,
   )
     .bind(
-      nextStatus,
+      computedStatus,
       staticReport.riskLevel,
       JSON.stringify(staticReport),
       JSON.stringify(aiAudit),
-      JSON.stringify(aiAudit.tags.length > 0 ? aiAudit.tags : record.tags),
+      JSON.stringify(nextTags),
       now,
       id,
     )
     .run();
+  if (Number(updateRes.meta?.changes ?? 0) === 0) {
+    const latestRow = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ status: string }>();
+    if (!latestRow) {
+      return c.json({ error: '脚本不存在' }, 404);
+    }
+    if (latestRow.status === 'rejected') {
+      return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
+    }
+    return c.json({ error: '脚本状态已变更，请刷新后重试' }, 409);
+  }
 
   const updated: ScriptDetail = {
     ...record,
-    status: nextStatus,
+    status: computedStatus,
     riskLevel: staticReport.riskLevel,
     staticReport,
     aiAudit,
-    tags: aiAudit.tags.length > 0 ? aiAudit.tags : record.tags,
+    tags: nextTags,
     updatedAt: now,
     source,
     companionSources: Object.keys(companionSources).length > 0 ? companionSources : undefined,
@@ -576,6 +623,7 @@ scriptsRoutes.post('/', async (c) => {
   const v1Id = crypto.randomUUID();
   const v1Key = `scripts/${id}/versions/${v1Id}/${filename}`;
   const writtenKeys: string[] = [];
+  let dbAttempted = false;
 
   try {
     for (const item of pendingR2Writes) {
@@ -587,14 +635,15 @@ scriptsRoutes.post('/', async (c) => {
     });
     writtenKeys.push(v1Key);
 
-    await c.env.DB.prepare(
-      `INSERT INTO scripts (
-        id, title, description, author, filename, r2_key, byte_size,
-        tags_json, status, risk_level, static_report_json, ai_audit_json, files_json,
-        manage_token_hash, has_script_ui, has_comp_preview, created_at, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
+    dbAttempted = true;
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO scripts (
+          id, title, description, author, filename, r2_key, byte_size,
+          tags_json, status, risk_level, static_report_json, ai_audit_json, files_json,
+          manage_token_hash, has_script_ui, has_comp_preview, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
         id,
         title,
         description,
@@ -613,15 +662,12 @@ scriptsRoutes.post('/', async (c) => {
         staticReport.stats.hasCompOps ? 1 : 0,
         now,
         now,
-      )
-      .run();
-
-    await c.env.DB.prepare(
-      `INSERT INTO script_versions (
-        id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO script_versions (
+          id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
         v1Id,
         id,
         1,
@@ -632,12 +678,50 @@ scriptsRoutes.post('/', async (c) => {
         entryBytes,
         staticReport.riskLevel,
         now,
-      )
-      .run();
+      ),
+    ]);
   } catch (err) {
-    await c.env.DB.prepare('DELETE FROM script_versions WHERE script_id = ?').bind(id).run().catch(() => {});
-    await c.env.DB.prepare('DELETE FROM scripts WHERE id = ?').bind(id).run().catch(() => {});
-    await Promise.all(writtenKeys.map((k) => c.env.SCRIPTS_BUCKET.delete(k).catch(() => {})));
+    if (!dbAttempted) {
+      await Promise.all(writtenKeys.map((k) => c.env.SCRIPTS_BUCKET.delete(k).catch(() => {})));
+    } else {
+      let versionRowClean = false;
+      try {
+        const delVer = await c.env.DB.prepare('DELETE FROM script_versions WHERE script_id = ?')
+          .bind(id)
+          .run();
+        if ((delVer as { success?: unknown } | null | undefined)?.success !== false) {
+          versionRowClean = true;
+        }
+      } catch {
+        versionRowClean = false;
+      }
+
+      let scriptRowAbsent = false;
+      try {
+        const delScript = await c.env.DB.prepare('DELETE FROM scripts WHERE id = ?')
+          .bind(id)
+          .run();
+        if ((delScript as { success?: unknown } | null | undefined)?.success !== false) {
+          scriptRowAbsent = true;
+        }
+      } catch {
+        try {
+          const existing = await c.env.DB.prepare('SELECT id FROM scripts WHERE id = ?')
+            .bind(id)
+            .first<{ id: string }>();
+          scriptRowAbsent = !existing;
+        } catch {
+          scriptRowAbsent = false;
+        }
+      }
+
+      if (scriptRowAbsent) {
+        const keysToDelete = versionRowClean
+          ? writtenKeys
+          : writtenKeys.filter((k) => k !== v1Key);
+        await Promise.all(keysToDelete.map((k) => c.env.SCRIPTS_BUCKET.delete(k).catch(() => {})));
+      }
+    }
     throw err;
   }
 
@@ -969,6 +1053,7 @@ scriptsRoutes.patch('/:id', async (c) => {
       await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey);
       return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
     }
+    await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey);
     return c.json({ error: '检测到并发版本更新，当前已有更新版本生效，请刷新后重试。' }, 409);
   }
 

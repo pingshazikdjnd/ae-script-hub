@@ -1499,7 +1499,7 @@ export function bootAeSandboxEngine(
     activeAllowedImageUrl = (u: unknown) => {
       if (typeof u !== 'string' || !u) return undefined;
       if (/^data:image\/svg/i.test(u) || /^(?:https?:|javascript:|\/\/|\.|\/)/i.test(u.trim())) return undefined;
-      if (/^data:image\/(png|jpeg|webp|gif);base64,/i.test(u.trim()) && !/[<>"']/.test(u)) return u;
+      if (/^data:image\/(png|jpeg|webp|gif|bmp|avif);base64,/i.test(u.trim()) && !/[<>"']/.test(u)) return u;
       if (virtualAssets?.coverDataUrl && u === virtualAssets.coverDataUrl && u.indexOf('blob:') === 0) return u;
       return undefined;
     };
@@ -1968,7 +1968,12 @@ export function bootAeSandboxEngine(
 
       return buildSnapshot(Math.round(performance.now() - start));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      let msg = '脚本运行时错误';
+      try {
+        msg = err instanceof Error && typeof err.message === 'string' ? err.message : String(err);
+      } catch {
+        msg = '脚本运行时错误';
+      }
       pushLog('error', `运行时错误: ${msg}`);
       return buildSnapshot(Math.round(performance.now() - start), msg);
     }
@@ -2004,7 +2009,12 @@ export function bootAeSandboxEngine(
       }
       return buildSnapshot(Math.round(performance.now() - start));
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
+      let msg = '交互回调错误';
+      try {
+        msg = err instanceof Error && typeof err.message === 'string' ? err.message : String(err);
+      } catch {
+        msg = '交互回调错误';
+      }
       pushLog('error', `交互回调错误: ${msg}`);
       return buildSnapshot(Math.round(performance.now() - start), msg);
     }
