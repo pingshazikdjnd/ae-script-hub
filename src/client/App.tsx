@@ -19,7 +19,11 @@ import { UploadModal } from './components/UploadModal.tsx';
 import { CodeEditor, type HighlightedLine, type JumpRequest } from './components/CodeEditor.tsx';
 import { VirtualAssetsBar } from './components/VirtualAssetsBar.tsx';
 import { AdminDashboard } from './components/AdminDashboard.tsx';
-import { AuthorManageModal, saveLocalManageToken } from './components/AuthorManageModal.tsx';
+import {
+  AuthorManageModal,
+  getLocalManageToken,
+  saveLocalManageToken,
+} from './components/AuthorManageModal.tsx';
 import { EmbedCodeModal } from './components/EmbedCodeModal.tsx';
 import { EmbedView } from './components/EmbedView.tsx';
 import { FeedbackPanel } from './components/FeedbackPanel.tsx';
@@ -60,6 +64,7 @@ export const App: React.FC = () => {
   const [snapshot, setSnapshot] = useState<SandboxSnapshot | null>(null);
   const [running, setRunning] = useState(false);
   const [reauditing, setReauditing] = useState(false);
+  const [reauditError, setReauditError] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('code');
   const [searchQuery, setSearchQuery] = useState('');
   const [sidebarFilter, setSidebarFilter] = useState<SidebarFilter>('all');
@@ -101,6 +106,16 @@ export const App: React.FC = () => {
   virtualAssetsRef.current = virtualAssets;
 
   const sandboxRef = useRef<AeSandboxClient | null>(null);
+  const mountedRef = useRef(true);
+  const activeScriptIdRef = useRef<string>(SAMPLE_SCRIPTS[0].id);
+  const reauditSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (embedScriptId) return;
@@ -157,7 +172,10 @@ export const App: React.FC = () => {
 
   const loadScriptById = useCallback(
     async (id: string, syncUrl = true) => {
+      reauditSeqRef.current++;
+      setReauditing(false);
       setSelectedId(id);
+      setReauditError(null);
       if (syncUrl && typeof window !== 'undefined') {
         const targetPath = `/s/${encodeURIComponent(id)}`;
         if (window.location.pathname !== targetPath) {
@@ -167,6 +185,7 @@ export const App: React.FC = () => {
 
       const localSample = SAMPLE_SCRIPTS.find((s) => s.id === id);
       if (localSample) {
+        activeScriptIdRef.current = localSample.id;
         setActiveScript(localSample);
         setEditorSource(localSample.source);
         setActiveCodeFile(localSample.filename);
@@ -179,6 +198,7 @@ export const App: React.FC = () => {
         const res = await fetch(`/api/scripts/${encodeURIComponent(id)}`);
         if (!res.ok) return;
         const data = (await res.json()) as { script: ScriptDetail };
+        activeScriptIdRef.current = data.script.id;
         setActiveScript(data.script);
         setEditorSource(data.script.source);
         setActiveCodeFile(data.script.filename);
@@ -288,18 +308,73 @@ export const App: React.FC = () => {
 
   const handleReaudit = useCallback(async () => {
     if (activeScript.isSample) return;
+    const targetId = activeScript.id;
+    const seq = ++reauditSeqRef.current;
     setReauditing(true);
+    setReauditError(null);
     try {
-      const res = await fetch(`/api/scripts/${encodeURIComponent(activeScript.id)}/reaudit`, {
+      const token = getLocalManageToken(targetId);
+      const headers: Record<string, string> = {};
+      if (token) headers['X-Manage-Token'] = token;
+
+      const res = await fetch(`/api/scripts/${encodeURIComponent(targetId)}/reaudit`, {
         method: 'POST',
+        headers,
       });
+      if (
+        !mountedRef.current ||
+        seq !== reauditSeqRef.current ||
+        activeScriptIdRef.current !== targetId
+      ) {
+        return;
+      }
+
       if (res.ok) {
         const data = (await res.json()) as { script: ScriptDetail };
+        if (
+          !mountedRef.current ||
+          seq !== reauditSeqRef.current ||
+          activeScriptIdRef.current !== targetId
+        ) {
+          return;
+        }
         setActiveScript(data.script);
         void fetchScriptsList();
+      } else {
+        const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+        if (
+          !mountedRef.current ||
+          seq !== reauditSeqRef.current ||
+          activeScriptIdRef.current !== targetId
+        ) {
+          return;
+        }
+        if (res.status === 401 || res.status === 403) {
+          setReauditError(
+            errBody.error
+              ? `${errBody.error}${res.status === 401 ? '（请在「作者管理」中保存口令后再试）' : ''}`
+              : '重新审毒需要管理员权限或本脚本作者管理口令（请在「作者管理」中保存口令后再试）。',
+          );
+        } else if (res.status === 429) {
+          setReauditError(errBody.error || '重新审毒操作过于频繁，请稍后再试。');
+        } else if (res.status === 409) {
+          setReauditError(errBody.error || '审计期间脚本已更新，请刷新后重试。');
+        } else {
+          setReauditError(errBody.error || `重新审毒失败 (${res.status})`);
+        }
+      }
+    } catch {
+      if (
+        mountedRef.current &&
+        seq === reauditSeqRef.current &&
+        activeScriptIdRef.current === targetId
+      ) {
+        setReauditError('重新审毒请求网络异常，请稍后重试。');
       }
     } finally {
-      setReauditing(false);
+      if (mountedRef.current && seq === reauditSeqRef.current) {
+        setReauditing(false);
+      }
     }
   }, [activeScript.id, activeScript.isSample, fetchScriptsList]);
 
@@ -368,12 +443,16 @@ export const App: React.FC = () => {
   }, [activeScript.id]);
 
   const handleUploaded = async (created: ScriptDetail, manageToken?: string) => {
+    reauditSeqRef.current++;
+    setReauditing(false);
     setScripts((prev) => [created, ...prev.filter((x) => x.id !== created.id)]);
     setSelectedId(created.id);
+    activeScriptIdRef.current = created.id;
     setActiveScript(created);
     setEditorSource(created.source);
     setActiveCodeFile(created.filename);
     setIsDirty(false);
+    setReauditError(null);
     setInspectorTab('security');
     if (manageToken) {
       saveLocalManageToken(created.id, manageToken);
@@ -391,6 +470,7 @@ export const App: React.FC = () => {
   };
 
   const handleAuthorUpdated = (updated: ScriptDetail) => {
+    activeScriptIdRef.current = updated.id;
     setActiveScript(updated);
     setEditorSource(updated.source);
     setIsDirty(false);
@@ -777,15 +857,22 @@ export const App: React.FC = () => {
               )}
 
               {inspectorTab === 'security' && (
-                <SecurityReportPanel
-                  staticReport={liveStaticReport}
-                  aiAudit={isDirty ? null : activeScript.aiAudit}
-                  status={activeScript.status}
-                  canReaudit={!activeScript.isSample && !isDirty}
-                  reauditing={reauditing}
-                  onReaudit={() => void handleReaudit()}
-                  onJumpToLine={handleJumpToLine}
-                />
+                <div className="space-y-3">
+                  {reauditError && (
+                    <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                      {reauditError}
+                    </div>
+                  )}
+                  <SecurityReportPanel
+                    staticReport={liveStaticReport}
+                    aiAudit={isDirty ? null : activeScript.aiAudit}
+                    status={activeScript.status}
+                    canReaudit={!activeScript.isSample && !isDirty}
+                    reauditing={reauditing}
+                    onReaudit={() => void handleReaudit()}
+                    onJumpToLine={handleJumpToLine}
+                  />
+                </div>
               )}
 
               {inspectorTab === 'versions' && (
