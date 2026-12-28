@@ -10,6 +10,7 @@ import type {
   ShapeItemIR,
   TextDataIR,
 } from '../../shared/types.ts';
+import { SAFE_MATH, evaluateSafeExpression } from './safe-expr.ts';
 
 export interface ExprContext {
   duration: number;
@@ -25,6 +26,13 @@ export interface RenderCompOptions {
   soloLayerId?: string | null;
   highlightedLayerId?: string | null;
   isPlaying?: boolean;
+}
+
+export function computeAudioSyncedCompTime(audioTime: number, compDuration: number): number {
+  if (!Number.isFinite(audioTime) || audioTime < 0 || !Number.isFinite(compDuration) || compDuration <= 0) {
+    return 0;
+  }
+  return audioTime % compDuration;
 }
 
 export function computeVideoSourceTime(
@@ -107,18 +115,126 @@ export function toCanvasCompositeOp(mode?: BlendingModeIR): GlobalCompositeOpera
   }
 }
 
-const imageElementCache = new Map<string, HTMLImageElement>();
-const videoElementCache = new Map<string, HTMLVideoElement>();
+const IMAGE_CACHE_LIMIT = 12;
+const VIDEO_CACHE_LIMIT = 6;
 
-function getCachedImage(dataUrl: string, onReady: () => void): HTMLImageElement | null {
-  let img = imageElementCache.get(dataUrl);
-  if (!img) {
-    img = new Image();
-    img.onload = onReady;
-    img.src = dataUrl;
-    imageElementCache.set(dataUrl, img);
+interface CachedImageEntry {
+  img: HTMLImageElement;
+  onReady: () => void;
+}
+
+interface CachedVideoEntry {
+  vid: HTMLVideoElement;
+  onReady: () => void;
+  handleReady: () => void;
+}
+
+const imageElementCache = new Map<string, CachedImageEntry>();
+const videoElementCache = new Map<string, CachedVideoEntry>();
+
+function disposeImageEntry(entry: CachedImageEntry): void {
+  entry.img.onload = null;
+  entry.img.onerror = null;
+}
+
+function disposeVideoEntry(entry: CachedVideoEntry): void {
+  try {
+    entry.vid.pause();
+    entry.vid.removeEventListener('loadeddata', entry.handleReady);
+    entry.vid.removeEventListener('seeked', entry.handleReady);
+    entry.vid.removeAttribute('src');
+    entry.vid.load();
+  } catch {
+    // Ignore DOM cleanup errors during teardown
   }
-  return img.complete && img.naturalWidth > 0 ? img : null;
+}
+
+export function pauseCachedVideos(): void {
+  for (const entry of videoElementCache.values()) {
+    try {
+      if (!entry.vid.paused) entry.vid.pause();
+    } catch {
+      // Ignore video pause errors
+    }
+  }
+}
+
+export function releaseMediaCache(): void {
+  for (const entry of videoElementCache.values()) {
+    disposeVideoEntry(entry);
+  }
+  videoElementCache.clear();
+  for (const entry of imageElementCache.values()) {
+    disposeImageEntry(entry);
+  }
+  imageElementCache.clear();
+}
+
+export function isAllowedRenderImageUrl(url: string): boolean {
+  if (typeof url !== 'string' || !url) return false;
+  if (/^data:image\/svg/i.test(url)) return false;
+  return (
+    (/^data:image\/(png|jpeg|webp|gif|bmp|avif);base64,/i.test(url) && !/[<>"']/.test(url)) ||
+    url.startsWith('blob:')
+  );
+}
+
+function hasVideoPathTraversal(url: string): boolean {
+  const pathname = url.split(/[?#]/, 1)[0];
+  if (url.includes('\\') || pathname.includes('\\') || /%2e%2e/i.test(pathname)) {
+    return true;
+  }
+  for (const seg of pathname.split('/')) {
+    if (seg === '.' || seg === '..') return true;
+    try {
+      const dec = decodeURIComponent(seg);
+      if (dec === '.' || dec === '..' || dec.includes('\\') || dec.includes('/')) {
+        return true;
+      }
+    } catch {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function isAllowedRenderVideoUrl(url: string): boolean {
+  if (typeof url !== 'string' || !url) return false;
+  return (
+    url.startsWith('blob:') ||
+    (/^\/api\/(?:vfx|scripts)\//.test(url) && !hasVideoPathTraversal(url))
+  );
+}
+
+function getCachedImage(
+  dataUrl: string,
+  onReady: () => void,
+  activeImageUrls?: ReadonlySet<string>,
+): HTMLImageElement | null {
+  if (!isAllowedRenderImageUrl(dataUrl)) return null;
+  let entry = imageElementCache.get(dataUrl);
+  if (entry) {
+    entry.onReady = onReady;
+    imageElementCache.delete(dataUrl);
+    imageElementCache.set(dataUrl, entry);
+  } else {
+    if (imageElementCache.size >= IMAGE_CACHE_LIMIT) {
+      for (const oldestKey of Array.from(imageElementCache.keys())) {
+        if (imageElementCache.size < IMAGE_CACHE_LIMIT) break;
+        if (activeImageUrls?.has(oldestKey)) continue;
+        const oldEntry = imageElementCache.get(oldestKey);
+        imageElementCache.delete(oldestKey);
+        if (oldEntry) disposeImageEntry(oldEntry);
+      }
+    }
+    const img = new Image();
+    entry = { img, onReady };
+    const captured = entry;
+    img.onload = () => captured.onReady();
+    img.src = dataUrl;
+    imageElementCache.set(dataUrl, entry);
+  }
+  return entry.img.complete && entry.img.naturalWidth > 0 ? entry.img : null;
 }
 
 function getSyncedVideo(
@@ -127,21 +243,45 @@ function getSyncedVideo(
   isPlaying: boolean,
   loop: boolean,
   onReady: () => void,
+  activeVideoUrls?: ReadonlySet<string>,
 ): HTMLVideoElement | null {
-  if (typeof document === 'undefined') return null;
-  let vid = videoElementCache.get(videoUrl);
-  if (!vid) {
-    vid = document.createElement('video');
+  if (typeof document === 'undefined' || !isAllowedRenderVideoUrl(videoUrl)) return null;
+  let entry = videoElementCache.get(videoUrl);
+  if (entry) {
+    entry.onReady = onReady;
+    videoElementCache.delete(videoUrl);
+    videoElementCache.set(videoUrl, entry);
+  } else {
+    if (videoElementCache.size >= VIDEO_CACHE_LIMIT) {
+      for (const cachedKey of Array.from(videoElementCache.keys())) {
+        if (videoElementCache.size < VIDEO_CACHE_LIMIT) break;
+        if (activeVideoUrls?.has(cachedKey)) continue;
+        const oldEntry = videoElementCache.get(cachedKey);
+        videoElementCache.delete(cachedKey);
+        if (oldEntry) disposeVideoEntry(oldEntry);
+      }
+    }
+    const vid = document.createElement('video');
     vid.muted = true;
     vid.playsInline = true;
     vid.preload = 'auto';
     vid.crossOrigin = 'anonymous';
     vid.loop = loop;
-    vid.addEventListener('loadeddata', onReady);
-    vid.addEventListener('seeked', onReady);
+    const createdEntry: CachedVideoEntry = {
+      vid,
+      onReady,
+      handleReady: () => {
+        createdEntry.onReady();
+      },
+    };
+    entry = createdEntry;
+    vid.addEventListener('loadeddata', entry.handleReady);
+    vid.addEventListener('seeked', entry.handleReady);
     vid.src = videoUrl;
-    videoElementCache.set(videoUrl, vid);
+    videoElementCache.set(videoUrl, entry);
   }
+
+  const { vid } = entry;
   vid.loop = loop;
 
   if (vid.readyState >= 1) {
@@ -235,51 +375,6 @@ export function sampleLogSpectrumBand(
   return Math.max(0, Math.min(1, Math.pow(raw, 0.72) * tilt));
 }
 
-const exprFnCache = new Map<string, ((...args: unknown[]) => unknown) | null>();
-
-function compileSafeExpression(expr: string): ((...args: unknown[]) => unknown) | null {
-  if (exprFnCache.has(expr)) return exprFnCache.get(expr) ?? null;
-
-  if (
-    /\b(window|document|globalThis|self|fetch|eval|Function|constructor|prototype|__proto__|XMLHttpRequest|import)\b/.test(
-      expr,
-    )
-  ) {
-    exprFnCache.set(expr, null);
-    return null;
-  }
-
-  const trimmed = expr.trim().replace(/;+\s*$/, '');
-  const argNames = [
-    'time',
-    'value',
-    'thisComp',
-    'thisLayer',
-    'text',
-    'Math',
-    'wiggle',
-    'linear',
-    'clamp',
-    'audioSpectrum',
-  ];
-
-  try {
-    const fn = new Function(...argNames, `return (${trimmed});`) as (...args: unknown[]) => unknown;
-    exprFnCache.set(expr, fn);
-    return fn;
-  } catch {
-    try {
-      const body = expr.replace(/;\s*([^;]+);?\s*$/, '; return ($1);');
-      const fn = new Function(...argNames, body) as (...args: unknown[]) => unknown;
-      exprFnCache.set(expr, fn);
-      return fn;
-    } catch {
-      exprFnCache.set(expr, null);
-      return null;
-    }
-  }
-}
-
 export function evalSafeExpression(
   expr: string,
   time: number,
@@ -287,72 +382,81 @@ export function evalSafeExpression(
   compCtx: ExprContext,
   textKeyframes?: KeyframeIR<TextDataIR>[],
 ): unknown {
-  const fn = compileSafeExpression(expr);
-  if (!fn) return fallbackValue;
+  const wiggle = (freq: number, amp: number) => {
+    const dx = Math.sin(time * freq * Math.PI * 2) * amp;
+    const dy = Math.cos(time * freq * Math.PI * 1.618) * amp;
+    if (Array.isArray(fallbackValue)) {
+      return [(Number(fallbackValue[0]) || 0) + dx, (Number(fallbackValue[1]) || 0) + dy];
+    }
+    return (Number(fallbackValue) || 0) + dx;
+  };
+  const linear = (t: number, tMin: number, tMax: number, v1: number, v2: number) => {
+    const p = Math.max(0, Math.min(1, (t - tMin) / (tMax - tMin || 1)));
+    return v1 + (v2 - v1) * p;
+  };
+  const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
+  const audioSpectrum = (bandIdx: number, totalBands = 32) =>
+    sampleLogSpectrumBand(compCtx.freqBins, compCtx.sampleRate, bandIdx, totalBands);
 
-  try {
-    const wiggle = (freq: number, amp: number) => {
-      const dx = Math.sin(time * freq * Math.PI * 2) * amp;
-      const dy = Math.cos(time * freq * Math.PI * 1.618) * amp;
-      if (Array.isArray(fallbackValue)) {
-        return [(Number(fallbackValue[0]) || 0) + dx, (Number(fallbackValue[1]) || 0) + dy];
+  const sourceRectAtTime = () => ({ width: 0, height: 0, left: 0, top: 0 });
+  const kfs = textKeyframes ?? [];
+  const nearestKey = (t: number) => {
+    if (kfs.length === 0) return { time: 0, index: 1 };
+    let bestIdx = 0;
+    let bestDist = Infinity;
+    for (let i = 0; i < kfs.length; i++) {
+      const d = Math.abs(kfs[i].time - t);
+      if (d < bestDist) {
+        bestDist = d;
+        bestIdx = i;
       }
-      return (Number(fallbackValue) || 0) + dx;
-    };
-    const linear = (t: number, tMin: number, tMax: number, v1: number, v2: number) => {
-      const p = Math.max(0, Math.min(1, (t - tMin) / (tMax - tMin || 1)));
-      return v1 + (v2 - v1) * p;
-    };
-    const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
-    const audioSpectrum = (bandIdx: number, totalBands = 32) =>
-      sampleLogSpectrumBand(compCtx.freqBins, compCtx.sampleRate, bandIdx, totalBands);
+    }
+    return { time: kfs[bestIdx].time, index: bestIdx + 1 };
+  };
+  const key = (index: number) => ({ time: kfs[Math.max(0, index - 1)]?.time ?? 0, index });
 
-    const thisComp = {
-      duration: compCtx.duration,
-      width: compCtx.width,
-      height: compCtx.height,
-      frameDuration: compCtx.frameDuration,
-    };
-    const thisLayer = {
-      sourceRectAtTime: () => ({ width: 0, height: 0, left: 0, top: 0 }),
-    };
-    const kfs = textKeyframes ?? [];
-    const textObj = {
-      sourceText: {
-        numKeys: kfs.length,
-        nearestKey: (t: number) => {
-          if (kfs.length === 0) return { time: 0, index: 1 };
-          let bestIdx = 0;
-          let bestDist = Infinity;
-          for (let i = 0; i < kfs.length; i++) {
-            const d = Math.abs(kfs[i].time - t);
-            if (d < bestDist) {
-              bestDist = d;
-              bestIdx = i;
-            }
-          }
-          return { time: kfs[bestIdx].time, index: bestIdx + 1 };
-        },
-        key: (index: number) => ({ time: kfs[Math.max(0, index - 1)]?.time ?? 0, index }),
+  const thisComp = {
+    duration: compCtx.duration,
+    width: compCtx.width,
+    height: compCtx.height,
+    frameDuration: compCtx.frameDuration,
+  };
+  const thisLayer = { sourceRectAtTime };
+  const textObj = {
+    sourceText: {
+      numKeys: kfs.length,
+      nearestKey,
+      key,
+    },
+  };
+
+  return evaluateSafeExpression(
+    expr,
+    {
+      bindings: {
+        time,
+        value: fallbackValue,
+        thisComp,
+        thisLayer,
+        text: textObj,
+        Math: SAFE_MATH,
+        wiggle,
+        linear,
+        clamp,
+        audioSpectrum,
       },
-    };
-
-    const out = fn(
-      time,
-      fallbackValue,
-      thisComp,
-      thisLayer,
-      textObj,
-      Math,
-      wiggle,
-      linear,
-      clamp,
-      audioSpectrum,
-    );
-    return out ?? fallbackValue;
-  } catch {
-    return fallbackValue;
-  }
+      extraNativeFns: [
+        wiggle,
+        linear,
+        clamp,
+        audioSpectrum,
+        sourceRectAtTime,
+        nearestKey,
+        key,
+      ] as ((...args: never[]) => unknown)[],
+    },
+    fallbackValue,
+  );
 }
 
 export function sampleNumber(
@@ -617,6 +721,8 @@ function drawLayerGeometry(
   compCtx: ExprContext,
   onImageLoaded: () => void,
   isPlaying = true,
+  activeVideoUrls?: ReadonlySet<string>,
+  activeImageUrls?: ReadonlySet<string>,
 ) {
   if (layer.kind === 'solid') {
     const w = layer.width ?? compCtx.width;
@@ -626,7 +732,7 @@ function drawLayerGeometry(
   } else if (layer.kind === 'image' && layer.imageDataUrl) {
     const w = layer.width ?? 720;
     const h = layer.height ?? 720;
-    const img = getCachedImage(layer.imageDataUrl, onImageLoaded);
+    const img = getCachedImage(layer.imageDataUrl, onImageLoaded, activeImageUrls);
     if (img) {
       ctx.drawImage(img, 0, 0, w, h);
     } else {
@@ -649,6 +755,7 @@ function drawLayerGeometry(
         isPlaying,
         layer.videoLoop !== false,
         onImageLoaded,
+        activeVideoUrls,
       );
       if (vid) {
         ctx.drawImage(vid, 0, 0, w, h);
@@ -720,8 +827,41 @@ function drawLayerGeometry(
   }
 }
 
+export function applyParentTransformChain(
+  ctx: CanvasRenderingContext2D,
+  comp: CompIR,
+  layer: LayerIR,
+  time: number,
+  compCtx: ExprContext,
+): void {
+  const chain: LayerIR[] = [];
+  const visited = new Set<string>([layer.id]);
+  let cursor: LayerIR | undefined = layer;
+  while (cursor?.parentId) {
+    if (visited.has(cursor.parentId)) break;
+    visited.add(cursor.parentId);
+    const parent = comp.layers.find((l) => l.id === cursor!.parentId);
+    if (!parent) break;
+    chain.push(parent);
+    cursor = parent;
+  }
+
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const p = chain[i];
+    const pPos = sampleVec2(p.transform.position, time, compCtx, p.textKeyframes);
+    const pAnchor = sampleVec2(p.transform.anchorPoint, time, compCtx, p.textKeyframes);
+    const pScale = sampleVec2(p.transform.scale, time, compCtx, p.textKeyframes);
+    const pRot = sampleNumber(p.transform.rotation, time, compCtx, p.textKeyframes);
+    ctx.translate(pPos[0], pPos[1]);
+    ctx.rotate((pRot * Math.PI) / 180);
+    ctx.scale(pScale[0] / 100, pScale[1] / 100);
+    ctx.translate(-pAnchor[0], -pAnchor[1]);
+  }
+}
+
 function drawTransformedLayer(
   ctx: CanvasRenderingContext2D,
+  comp: CompIR,
   layer: LayerIR,
   time: number,
   compCtx: ExprContext,
@@ -729,6 +869,8 @@ function drawTransformedLayer(
   spectrumSlot?: { index: number; total: number },
   overrideAlpha?: number,
   isPlaying = true,
+  activeVideoUrls?: ReadonlySet<string>,
+  activeImageUrls?: ReadonlySet<string>,
 ) {
   const pos = sampleVec2(layer.transform.position, time, compCtx, layer.textKeyframes);
   const anchor = sampleVec2(layer.transform.anchorPoint, time, compCtx, layer.textKeyframes);
@@ -752,16 +894,27 @@ function drawTransformedLayer(
 
   ctx.save();
   ctx.globalAlpha = opacity;
+  applyParentTransformChain(ctx, comp, layer, time, compCtx);
   ctx.translate(pos[0], pos[1]);
   ctx.rotate((rot * Math.PI) / 180);
   ctx.scale(scale[0] / 100, scale[1] / 100);
   ctx.translate(-anchor[0], -anchor[1]);
-  drawLayerGeometry(ctx, layer, time, compCtx, onImageLoaded, isPlaying);
+  drawLayerGeometry(
+    ctx,
+    layer,
+    time,
+    compCtx,
+    onImageLoaded,
+    isPlaying,
+    activeVideoUrls,
+    activeImageUrls,
+  );
   ctx.restore();
 }
 
 function drawSelectionHighlight(
   ctx: CanvasRenderingContext2D,
+  comp: CompIR,
   layer: LayerIR,
   time: number,
   compCtx: ExprContext,
@@ -776,6 +929,7 @@ function drawSelectionHighlight(
   ctx.globalCompositeOperation = 'source-over';
   ctx.globalAlpha = 1;
   ctx.filter = 'none';
+  applyParentTransformChain(ctx, comp, layer, time, compCtx);
   ctx.translate(pos[0], pos[1]);
   ctx.rotate((rot * Math.PI) / 180);
   ctx.scale(scale[0] / 100, scale[1] / 100);
@@ -825,6 +979,8 @@ function renderLayer(
   spectrumSlot?: { index: number; total: number },
   forceVisible = false,
   isPlaying = true,
+  activeVideoUrls?: ReadonlySet<string>,
+  activeImageUrls?: ReadonlySet<string>,
 ) {
   if ((!forceVisible && !layer.enabled) || layer.kind === 'audio' || time < layer.inPoint || time > layer.outPoint) {
     return;
@@ -849,7 +1005,19 @@ function renderLayer(
       sCtx.clearRect(0, 0, comp.width, comp.height);
       sCtx.save();
       if (filterStr !== 'none') sCtx.filter = filterStr;
-      drawTransformedLayer(sCtx, layer, time, compCtx, onImageLoaded, spectrumSlot, 1, isPlaying);
+      drawTransformedLayer(
+        sCtx,
+        comp,
+        layer,
+        time,
+        compCtx,
+        onImageLoaded,
+        spectrumSlot,
+        1,
+        isPlaying,
+        activeVideoUrls,
+        activeImageUrls,
+      );
       sCtx.restore();
 
       // Apply Fill effect preserving alpha
@@ -867,7 +1035,19 @@ function renderLayer(
         const mCtx = matteCanvas?.getContext('2d');
         if (matteCanvas && mCtx) {
           mCtx.clearRect(0, 0, comp.width, comp.height);
-          drawTransformedLayer(mCtx, matteLayer, time, compCtx, onImageLoaded, undefined, 1, isPlaying);
+          drawTransformedLayer(
+            mCtx,
+            comp,
+            matteLayer,
+            time,
+            compCtx,
+            onImageLoaded,
+            undefined,
+            1,
+            isPlaying,
+            activeVideoUrls,
+            activeImageUrls,
+          );
 
           if (layer.trackMatteType === 'luma' || layer.trackMatteType === 'lumaInverted') {
             try {
@@ -944,7 +1124,19 @@ function renderLayer(
     ctx.shadowOffsetX = dx;
     ctx.shadowOffsetY = dy;
   }
-  drawTransformedLayer(ctx, layer, time, compCtx, onImageLoaded, spectrumSlot, undefined, isPlaying);
+  drawTransformedLayer(
+    ctx,
+    comp,
+    layer,
+    time,
+    compCtx,
+    onImageLoaded,
+    spectrumSlot,
+    undefined,
+    isPlaying,
+    activeVideoUrls,
+    activeImageUrls,
+  );
   ctx.restore();
 }
 
@@ -989,6 +1181,17 @@ export function renderCompFrame(
   const highlightId = options?.highlightedLayerId ?? null;
   const isPlaying = options?.isPlaying ?? true;
 
+  const activeVideoUrls = new Set<string>();
+  const activeImageUrls = new Set<string>();
+  for (const l of comp.layers) {
+    if (l.kind === 'video' && l.videoUrl && isAllowedRenderVideoUrl(l.videoUrl)) {
+      activeVideoUrls.add(l.videoUrl);
+    }
+    if (l.kind === 'image' && l.imageDataUrl && isAllowedRenderImageUrl(l.imageDataUrl)) {
+      activeImageUrls.add(l.imageDataUrl);
+    }
+  }
+
   for (let i = 0; i < comp.layers.length; i++) {
     const layer = comp.layers[i];
     if (soloId && layer.id !== soloId) continue;
@@ -1006,21 +1209,27 @@ export function renderCompFrame(
       spectrumLayerMap.get(layer.id),
       soloId === layer.id,
       isPlaying,
+      activeVideoUrls,
+      activeImageUrls,
     );
   }
 
   if (highlightId) {
     const target = comp.layers.find((l) => l.id === highlightId);
     if (target && currentTime >= target.inPoint && currentTime <= target.outPoint) {
-      drawSelectionHighlight(ctx, target, currentTime, compCtx);
+      drawSelectionHighlight(ctx, comp, target, currentTime, compCtx);
     }
   }
 }
 
 export function formatTimecode(sec: number, fps: number): string {
-  const totalFrames = Math.floor(sec * fps);
-  const f = totalFrames % Math.round(fps);
-  const s = Math.floor(totalFrames / fps) % 60;
-  const m = Math.floor(totalFrames / (fps * 60));
+  const safeSec = Number.isFinite(sec) ? Math.max(0, sec) : 0;
+  const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+  const fpsInt = Math.max(1, Math.round(safeFps || 30));
+  const totalFrames = Math.floor(safeSec * fpsInt + 1e-9);
+  const f = totalFrames % fpsInt;
+  const totalSeconds = Math.floor(totalFrames / fpsInt);
+  const s = totalSeconds % 60;
+  const m = Math.floor(totalSeconds / 60);
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}:${String(f).padStart(2, '0')}`;
 }
