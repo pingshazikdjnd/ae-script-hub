@@ -1019,4 +1019,95 @@ describe('static-scanner (AST + 3-tier bundle classification)', () => {
       ]).classification,
     ).toBe('suspicious');
   });
+
+  it('handles CodeRabbit PR #3 findings (Node config-file flags, unbounded alias fixpoint, linear fallback line tracking, fileHandle/folderHandle remove, Folder.system fallback)', () => {
+    // 1. Node config-file startup flags rejected in entry and companion, while script args preserved
+    expect(
+      scanAeScript(`system.callSystem('no' + 'de --experimental-config-file=./config.json helper.js');`).classification,
+    ).toBe('malicious');
+    expect(
+      scanAeScript(`system.callSystem('node --experimental-default-config-file helper.js');`).classification,
+    ).toBe('malicious');
+    expect(
+      scanScriptBundle('var x = 1;', 'safe.jsx', [
+        {
+          name: 'node_cfg.js',
+          source: `const cp = require('child_process'); cp.execFileSync('node', ['--experimental-config-file=./config.json', 'helper.js']);`,
+        },
+      ]).classification,
+    ).toBe('malicious');
+    expect(
+      scanScriptBundle('var x = 1;', 'safe.jsx', [
+        {
+          name: 'node_default_cfg.js',
+          source: `const cp = require('child_process'); cp.execFileSync('node', ['--experimental_default_config_file', 'helper.js']);`,
+        },
+      ]).classification,
+    ).toBe('malicious');
+    // Ordinary script argument after script filename remains privileged
+    expect(
+      scanAeScript(`system.callSystem('node helper.js --experimental-config-file=./app.json');`).classification,
+    ).toBe('privileged');
+
+    // 2. Deferred alias chains longer than 4 hops still propagate to fixpoint
+    const longChain = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'long_chain.js',
+        source: `
+          let a, b, c, d, e;
+          function wire() {
+            e = d;
+            d = c;
+            c = b;
+            b = a;
+            a = require('child_process');
+          }
+          wire();
+          e.execFileSync('ffmpeg', ['-version']);
+        `,
+      },
+    ]);
+    expect(longChain.classification).toBe('privileged');
+
+    // 3. Fallback regex line tracking stays linear O(N) on dense matches (no quadratic DoS)
+    const densePayload = '@@@\n' + 'system;\n'.repeat(10000);
+    const t0 = performance.now();
+    const denseReport = scanAeScript(densePayload, 'dense.jsx');
+    const elapsedMs = performance.now() - t0;
+    expect(denseReport.parserMode).toBe('regex-fallback');
+    expect(denseReport.classification).toBe('malicious');
+    expect(denseReport.findings[denseReport.findings.length - 1]?.line).toBe(10001);
+    expect(elapsedMs).toBeLessThan(1000);
+
+    // 4. fileHandle.remove() and folderHandle.remove() detected while layer/effect exclusions remain
+    const handleRemove = scanAeScript(`
+      function cleanup(fileHandle, folderHandle) {
+        fileHandle.remove();
+        folderHandle.remove();
+      }
+      cleanup(File.openDialog("Pick a file"), Folder.selectDialog("Pick a folder"));
+    `);
+    expect(handleRemove.classification).toBe('privileged');
+    expect(handleRemove.findings.some((f) => f.title.includes('fileHandle.remove'))).toBe(true);
+    expect(handleRemove.findings.some((f) => f.title.includes('folderHandle.remove'))).toBe(true);
+
+    const benignAeRemove = scanAeScript(`
+      var layer = app.project.activeItem.layer(1);
+      var effect = layer.property("Effects").property(1);
+      layer.remove();
+      effect.remove();
+    `);
+    expect(benignAeRemove.classification).toBe('safe');
+
+    // 5. Fallback mode excludes Folder.system / File.system from critical shell promotion while keeping degraded-scan high finding
+    const e4xFolderSystem = scanAeScript(`var xml = <a/>; var dir = Folder.system; var f = File.system;`);
+    expect(e4xFolderSystem.parserMode).toBe('regex-fallback');
+    expect(e4xFolderSystem.classification).toBe('suspicious');
+    expect(e4xFolderSystem.findings.some((f) => f.severity === 'critical')).toBe(false);
+
+    // Genuine global system access in fallback mode still triggers critical / malicious
+    const e4xGlobalSystem = scanAeScript(`var xml = <a/>; var s = system;`);
+    expect(e4xGlobalSystem.parserMode).toBe('regex-fallback');
+    expect(e4xGlobalSystem.classification).toBe('malicious');
+  });
 });

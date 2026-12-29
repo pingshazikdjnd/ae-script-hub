@@ -27,7 +27,7 @@ const BENIGN_TOOL_START =
   /^\s*["']?(node(?:\.exe)?|ffmpeg(?:\.exe)?|ffprobe(?:\.exe)?|python3?(?:\.exe)?)(?:["']?(?:\s|$))/i;
 const NODE_SHORT_EXEC_FLAG_RE = /^-[epr]/;
 const NODE_LONG_EXEC_FLAG_RE =
-  /^--(?:eval|print|require|import|input-type|loader|experimental-loader|test-reporter|openssl-config|run|test|env-file(?:-if-exists)?|redirect-warnings|inspect(?:-brk|-port|-wait)?)(?:=|$)/i;
+  /^--(?:eval|print|require|import|input-type|loader|experimental-loader|(?:experimental-)?(?:default-)?config-file|experimental-policy|test-reporter|openssl-config|run|test|env-file(?:-if-exists)?|redirect-warnings|inspect(?:-brk|-port|-wait)?)(?:=|$)/i;
 const NODE_SAFE_BOOL_FLAGS = new Set([
   '-v',
   '--version',
@@ -1135,7 +1135,7 @@ function isCompChildProcessBenign(
   };
 
   // Fixed-point binding collection handles ESM imports, CJS requires, destructuring, defaults & alias chains
-  for (let pass = 0; pass < 4 && !hasUnsafeConstruct; pass++) {
+  for (let pass = 0; !hasUnsafeConstruct; pass++) {
     const prevModSize = cpModuleAliases.size;
     const prevFnSize = cpFnAliases.size;
 
@@ -1539,14 +1539,6 @@ function isCompChildProcessBenign(
   return hasVerifiedBenignCall && !hasUnsafeConstruct;
 }
 
-function lineOfOffset(source: string, index: number): number {
-  let line = 1;
-  for (let i = 0; i < index && i < source.length; i++) {
-    if (source.charCodeAt(i) === 10) line++;
-  }
-  return line;
-}
-
 function scanRegexMatches(
   source: string,
   pattern: RegExp,
@@ -1554,15 +1546,22 @@ function scanRegexMatches(
 ): void {
   const flags = pattern.flags.includes('g') ? pattern.flags : `${pattern.flags}g`;
   const re = new RegExp(pattern.source, flags);
+  let lastOffset = 0;
+  let currentLine = 1;
   let m: RegExpExecArray | null;
   while ((m = re.exec(source)) !== null) {
-    onMatch(m, lineOfOffset(source, m.index));
+    const matchIndex = m.index;
+    for (let i = lastOffset; i < matchIndex && i < source.length; i++) {
+      if (source.charCodeAt(i) === 10) currentLine++;
+    }
+    lastOffset = matchIndex;
+    onMatch(m, currentLine);
     if (m[0].length === 0) re.lastIndex++;
   }
 }
 
 const FILE_REMOVE_RECEIVER_RE =
-  /(?:^|[._])(?:file|folder|dir|tmp|temp|job|out|output|log|path)(?:$|[._0-9])|(?:file|folder|dir|tmp|temp|path)[0-9]*$/i;
+  /(?:^|[._])(?:file|folder|dir|tmp|temp|job|out|output|log|path)(?:$|[._0-9])|(?:file|folder|dir|tmp|temp|path)(?:handle)?[0-9]*$/i;
 
 export interface CompanionJsInput {
   name: string;
@@ -2280,8 +2279,9 @@ export function scanScriptBundle(
       );
     });
     scanRegexMatches(cleaned, /\bsystem\s*\[|['"]call['"]\s*\+\s*['"]System['"]|\bsystem\b(?!\s*\.\s*(?:osName|userName|machineName)\b)/i, (m, line) => {
-      const before = cleaned.slice(Math.max(0, m.index - 12), m.index);
+      const before = cleaned.slice(Math.max(0, m.index - 16), m.index);
       if (/\btypeof\s+$/.test(before)) return;
+      if (/\b(?:File|Folder)\s*\.\s*$/.test(before) && /^system$/i.test(m[0])) return;
       hasDangerousShell = true;
       pushFinding(
         entryFilename,
