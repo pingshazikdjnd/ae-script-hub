@@ -415,4 +415,121 @@ describe('static-scanner (AST + 3-tier bundle classification)', () => {
     ]);
     expect(syncWithCbRejected.classification).toBe('malicious');
   });
+
+  it('blocks single-& command chaining, indirect eval/Function, re-exported dangerous modules, require aliases/module.require, and compact python/node inline flags without false positives', () => {
+    // 1. Single & command separator in callSystem and companion exec
+    expect(scanAeScript(`system.callSystem("ffmpeg -version & whoami");`).classification).toBe('malicious');
+    const singleAmpExec = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'amp.js',
+        source: `const cp = require('child_process'); cp.exec('ffmpeg -version & calc.exe');`,
+      },
+    ]);
+    expect(singleAmpExec.classification).toBe('malicious');
+
+    // 2. Indirect eval, globalThis.eval, and non-new Function()() in both entry .jsx and companion JS
+    expect(scanAeScript(`(0, eval)("alert(1)");`).classification).toBe('suspicious');
+    expect(scanAeScript(`var e = eval; e("alert(1)");`).classification).toBe('suspicious');
+    expect(scanAeScript(`$.global.eval("alert(1)");`).classification).toBe('suspicious');
+    expect(scanAeScript(`Function("alert(1)")();`).classification).toBe('suspicious');
+
+    const indirectEvalWithCp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'indirect_eval_cp.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-version']);
+          (0, eval)("require('child_process').execSync('whoami')");
+        `,
+      },
+    ]);
+    expect(indirectEvalWithCp.classification).toBe('malicious');
+
+    const bareFunctionComp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'bare_fn.js',
+        source: `Function("return 1")();`,
+      },
+    ]);
+    expect(bareFunctionComp.classification).toBe('suspicious');
+
+    const globalEvalAliasComp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'global_eval.js',
+        source: `const e = globalThis.eval; e("1+1");`,
+      },
+    ]);
+    expect(globalEvalAliasComp.classification).toBe('suspicious');
+
+    // 3. Re-exporting child_process / node:module / node:https via ExportNamedDeclaration & ExportAllDeclaration
+    const reexportCp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      { name: 'reexport_cp.mjs', source: `export { execSync } from 'node:child_process';` },
+    ]);
+    expect(reexportCp.classification).toBe('malicious');
+
+    const reexportAllCpWithBenign = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'reexport_mixed.mjs',
+        source: `
+          import cp from 'node:child_process';
+          cp.execFileSync('ffmpeg', ['-version']);
+          export * from 'node:child_process';
+        `,
+      },
+    ]);
+    expect(reexportAllCpWithBenign.classification).toBe('malicious');
+
+    const reexportHttps = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      { name: 'reexport_net.mjs', source: `export * from 'node:https';` },
+    ]);
+    expect(reexportHttps.classification).toBe('suspicious');
+
+    // 4. Standalone require alias & module.require(dynamic) caught, while require.main / require.resolve remain safe
+    const requireAliasDynamic = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'req_alias.js',
+        source: `const r = require; const m = ['child', 'process'].join('_'); r(m).execSync('whoami');`,
+      },
+    ]);
+    expect(requireAliasDynamic.classification).toBe('suspicious');
+
+    const moduleRequireDynamic = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'mod_req.js',
+        source: `const m = ['child', 'process'].join('_'); module.require(m).execSync('whoami');`,
+      },
+    ]);
+    expect(moduleRequireDynamic.classification).toBe('suspicious');
+
+    const benignRequireMain = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'cli_entry.js',
+        source: `
+          const fs = require('fs');
+          if (require.main === module) {
+            const p = require.resolve('./cli_entry.js');
+            fs.existsSync(p);
+          }
+        `,
+      },
+    ]);
+    expect(benignRequireMain.classification).toBe('privileged');
+
+    // 5. Compact Python short flags (-uc/-Im) and Node tight flags (-r./evil.js, -e1, --experimental-loader)
+    expect(scanAeScript(`system.callSystem('python3 -uc "import os"');`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem('python3 -Im http.server');`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem('node -r./evil.js a.js');`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem('node -e1');`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem('node --experimental-loader=./evil.mjs a.js');`).classification).toBe('malicious');
+
+    // Benign Python/Node flags remain privileged (no false positives)
+    expect(
+      scanAeScript(`
+        system.callSystem('python3 -u script.py');
+        system.callSystem('python3 -X pycache_prefix=/tmp script.py');
+        system.callSystem('node --version');
+        system.callSystem('node -c script.js');
+      `).classification,
+    ).toBe('privileged');
+  });
 });

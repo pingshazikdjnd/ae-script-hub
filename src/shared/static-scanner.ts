@@ -17,9 +17,9 @@ const RISK_WEIGHT: Record<RiskLevel, number> = {
 const BENIGN_TOOL_START =
   /^\s*["']?(node(?:\.exe)?|ffmpeg(?:\.exe)?|ffprobe(?:\.exe)?|python3?(?:\.exe)?)(?:["']?(?:\s|$))/i;
 const NODE_INLINE_EXEC_FLAGS =
-  /(?:^|\s)(?:-e|-p|-pe|-ep|--eval|--print|-r|--require|--import|--input-type|--loader)(?=["'\s=]|$)/i;
-const PYTHON_INLINE_EXEC_FLAGS = /(?:^|\s)(?:-c|-m)(?=["'\s=]|$)/i;
-const SHELL_CHAINING_OR_NL = /&&|\|\||[;|`<>]|\$\(|\r|\n/;
+  /(?:^|\s)(?:-[epr]|--(?:eval|print|require|import|input-type|loader|experimental-loader)(?=["'\s=]|$))/i;
+const PYTHON_INLINE_EXEC_FLAGS = /(?:^|\s)-[bBdEiIOqPsSuv]*[cm]/;
+const SHELL_CHAINING_OR_NL = /[;&|`<>]|\$\(|\r|\n/;
 const DANGEROUS_SHELL_INDICATORS =
   /\b(powershell|pwsh|encodedcommand|cmd\.exe|certutil|bitsadmin|curl\s+|wget\s+|invoke-webrequest|iwr\s+|bash\s+-c|sh\s+-c|rm\s+-rf|reg\s+add|schtasks|mshta|wscript|cscript)\b|https?:\/\//i;
 
@@ -662,8 +662,10 @@ function buildLexicalScopeResolver(ast: unknown): WeakMap<object, BindingKey> {
   return identKeyMap;
 }
 
-function isCompChildProcessBenign(compAst: unknown): boolean {
-  const identKeyMap = buildLexicalScopeResolver(compAst);
+function isCompChildProcessBenign(
+  compAst: unknown,
+  identKeyMap: WeakMap<object, BindingKey> = buildLexicalScopeResolver(compAst),
+): boolean {
 
   let hasVerifiedBenignCall = false;
   let hasUnsafeConstruct = false;
@@ -839,6 +841,12 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
             }
           }
         }
+      } else if (node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') {
+        const src = node.source as Record<string, unknown> | undefined;
+        const mod = src?.type === 'Literal' && typeof src.value === 'string' ? src.value : '';
+        if (mod && (CHILD_PROCESS_MOD_RE.test(mod) || NODE_MODULE_MOD_RE.test(mod))) {
+          hasUnsafeConstruct = true;
+        }
       } else if (node.type === 'VariableDeclarator' && node.init) {
         const target = resolveCpTarget(node.init);
         if (target) {
@@ -970,6 +978,7 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
       if (
         callee === 'eval' ||
         callee === 'Function' ||
+        /(^|\.)(eval|Function)$/.test(callee) ||
         callee === 'createRequire' ||
         callee === 'getBuiltinModule' ||
         /(^|\.)(createRequire|getBuiltinModule)$/i.test(callee)
@@ -978,7 +987,7 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
         return;
       }
       const isBareReq = isBareUnshadowedRequire(node.callee);
-      if (isBareReq || callee === 'module.require') {
+      if (isBareReq || callee === 'module.require' || callee === 'require.main.require') {
         const mod = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
         if (mod === null || NODE_MODULE_MOD_RE.test(mod)) {
           hasUnsafeConstruct = true;
@@ -1036,7 +1045,12 @@ function isCompChildProcessBenign(compAst: unknown): boolean {
         }
         return;
       }
-      if (key === 'global:createRequire' || key === 'global:getBuiltinModule') {
+      if (
+        key === 'global:createRequire' ||
+        key === 'global:getBuiltinModule' ||
+        key === 'global:eval' ||
+        key === 'global:Function'
+      ) {
         hasUnsafeConstruct = true;
         return;
       }
@@ -1138,6 +1152,7 @@ export function scanScriptBundle(
       allowReturnOutsideFunction: true,
     });
 
+    const entryIdentKeyMap = buildLexicalScopeResolver(ast);
     const systemAliases = new Set<string>(['system']);
     const callSystemAliases = new Set<string>();
     walkAst(ast, (n) => {
@@ -1225,14 +1240,24 @@ export function scanScriptBundle(
             '检测到通过动态属性名调用敏感全局对象方法，可能用于隐藏恶意调用。',
             line,
           );
-        } else if (calleePath === 'eval') {
+        } else if (calleePath === 'eval' || /(^|\.)eval$/.test(calleePath)) {
           pushFinding(
             entryFilename,
             entryLines,
             'dynamic_eval',
             'high',
-            '动态代码执行 (eval)',
+            `动态代码执行 (${calleePath})`,
             '动态求值常被用于隐藏恶意载荷或绕过静态代码审查。',
+            line,
+          );
+        } else if (calleePath === 'Function' || /(^|\.)Function$/.test(calleePath)) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `动态函数构造 (${calleePath})`,
+            '运行时动态编译执行字符串代码，可能隐匿恶意逻辑。',
             line,
           );
         } else if (calleePath === '$.evalFile' || /(^|\.)evalFile$/i.test(calleePath)) {
@@ -1369,9 +1394,41 @@ export function scanScriptBundle(
             line,
           );
         }
+        if (
+          !isDirectCallee &&
+          /^(?:globalThis|global|window|self|this|\$\.global)\.(eval|Function)$/.test(mPath)
+        ) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `间接动态代码引用 (${mPath})`,
+            '检测到对全局 eval / Function 的间接引用，可能用于绕过静态安全审计。',
+            line,
+          );
+        }
         if (mPath.startsWith('app.project')) {
           hasCompOps = true;
           permissions.add('ae_dom');
+        }
+      }
+
+      if (node.type === 'Identifier') {
+        const key = entryIdentKeyMap.get(node);
+        const isDirectCallee =
+          (parent?.type === 'CallExpression' || parent?.type === 'NewExpression') &&
+          parent.callee === node;
+        if (!isDirectCallee && (key === 'global:eval' || key === 'global:Function')) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `间接动态代码引用 (${key.slice(7)})`,
+            '检测到 eval / Function 被间接引用（如赋值、逗号表达式或传参），常用于绕过静态审查。',
+            line,
+          );
         }
       }
 
@@ -1419,7 +1476,7 @@ export function scanScriptBundle(
         requirements.add('需在 AE 首选项开启「允许脚本写入文件和访问网络」');
         pushFinding(entryFilename, entryLines, 'filesystem', 'medium', '访问本地文件系统 (File/Folder)', '脚本读写本地磁盘。', line);
       }
-      if (/\beval\s*\(|new\s+Function\s*\(|\$\.evalFile\s*\(/i.test(rawLine)) {
+      if (/\beval\s*\(|(?:new\s+)?\bFunction\s*\(|\$\.evalFile\s*\(/i.test(rawLine)) {
         pushFinding(entryFilename, entryLines, 'dynamic_eval', 'high', '动态代码执行 (eval / Function / evalFile)', '存在动态执行外部或字符串代码的风险。', line);
       }
       if (/app\.executeCommand\s*\(/i.test(rawLine)) {
@@ -1465,7 +1522,8 @@ export function scanScriptBundle(
     }
 
     if (compAst) {
-      const childProcessBenign = isCompChildProcessBenign(compAst);
+      const compIdentKeyMap = buildLexicalScopeResolver(compAst);
+      const childProcessBenign = isCompChildProcessBenign(compAst, compIdentKeyMap);
       const inspectModuleRef = (mod: string, line: number, via: string) => {
         if (/^(node:)?(http|https|http2|net|tls|dgram|dns)$/i.test(mod)) {
           pushFinding(
@@ -1525,7 +1583,7 @@ export function scanScriptBundle(
         }
       };
 
-      walkAst(compAst, (node) => {
+      walkAst(compAst, (node, parent) => {
         const loc = node.loc as { start?: { line?: number } } | undefined;
         const line = loc?.start?.line ?? 1;
 
@@ -1533,6 +1591,10 @@ export function scanScriptBundle(
           const srcNode = node.source as Record<string, unknown> | undefined;
           const mod = srcNode && srcNode.type === 'Literal' && typeof srcNode.value === 'string' ? srcNode.value : '';
           if (mod) inspectModuleRef(mod, line, 'import');
+        } else if (node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') {
+          const srcNode = node.source as Record<string, unknown> | undefined;
+          const mod = srcNode && srcNode.type === 'Literal' && typeof srcNode.value === 'string' ? srcNode.value : '';
+          if (mod) inspectModuleRef(mod, line, 'export ... from');
         } else if (node.type === 'ImportExpression') {
           const mod = extractStaticStringArg(node.source);
           if (mod) {
@@ -1550,6 +1612,8 @@ export function scanScriptBundle(
           }
         } else if (node.type === 'MemberExpression') {
           const prop = staticPropName(node.property, Boolean(node.computed));
+          const mPath = memberPath(node);
+          const isDirectCallee = parent?.type === 'CallExpression' && parent.callee === node;
           if (prop !== null && DANGEROUS_LOADER_PROPS.has(prop)) {
             hasDangerousShell = true;
             pushFinding(
@@ -1559,6 +1623,37 @@ export function scanScriptBundle(
               'critical',
               `配套 JS 访问隐藏模块加载器 (.${prop})`,
               '检测到 module.createRequire / process.mainModule / process.getBuiltinModule 访问，存在绕过模块静态审查风险。',
+              line,
+            );
+          } else if (
+            node.computed &&
+            prop === null &&
+            node.object &&
+            typeof node.object === 'object'
+          ) {
+            const objKey = compIdentKeyMap.get(node.object);
+            if (objKey === 'global:process' || objKey === 'global:module') {
+              pushFinding(
+                comp.name,
+                compLines,
+                'dynamic_eval',
+                'high',
+                `配套 JS 动态计算属性访问 (${objKey.slice(7)}[...])`,
+                '检测到对 process / module 的动态计算属性访问，可能用于隐藏模块加载器调用。',
+                line,
+              );
+            }
+          } else if (
+            !isDirectCallee &&
+            /^(?:globalThis|global|window|self|this)\.(eval|Function)$/.test(mPath)
+          ) {
+            pushFinding(
+              comp.name,
+              compLines,
+              'dynamic_eval',
+              'high',
+              `配套 JS 间接动态代码引用 (${mPath})`,
+              '检测到对全局 eval / Function 的间接引用，存在隐藏恶意逻辑风险。',
               line,
             );
           }
@@ -1580,17 +1675,21 @@ export function scanScriptBundle(
               '检测到动态模块加载调用，可用于隐匿引入高危系统模块。',
               line,
             );
-          } else if (callee === 'require') {
+          } else if (
+            callee === 'require' ||
+            callee === 'module.require' ||
+            callee === 'require.main.require'
+          ) {
             const mod = args.length >= 1 ? extractStaticStringArg(args[0]) : null;
             if (mod) {
-              inspectModuleRef(mod, line, 'require');
+              inspectModuleRef(mod, line, callee);
             } else {
               pushFinding(
                 comp.name,
                 compLines,
                 'dynamic_eval',
                 'high',
-                '配套 JS 动态加载 require(...)',
+                `配套 JS 动态加载 ${callee}(...)`,
                 '检测到非常量动态 require()，可能用于隐藏危险依赖。',
                 line,
               );
@@ -1623,13 +1722,23 @@ export function scanScriptBundle(
               '配套脚本尝试主动访问网络接口。',
               line,
             );
-          } else if (callee === 'eval') {
+          } else if (callee === 'eval' || /(^|\.)eval$/.test(callee)) {
             pushFinding(
               comp.name,
               compLines,
               'dynamic_eval',
               'high',
-              '配套 JS 动态执行 eval',
+              `配套 JS 动态执行 ${callee}`,
+              '存在隐藏恶意逻辑风险。',
+              line,
+            );
+          } else if (callee === 'Function' || /(^|\.)Function$/.test(callee)) {
+            pushFinding(
+              comp.name,
+              compLines,
+              'dynamic_eval',
+              'high',
+              `配套 JS 动态构造函数 ${callee}`,
               '存在隐藏恶意逻辑风险。',
               line,
             );
@@ -1644,6 +1753,41 @@ export function scanScriptBundle(
             '存在隐藏恶意逻辑风险。',
             line,
           );
+        } else if (node.type === 'Identifier') {
+          const key = compIdentKeyMap.get(node);
+          const isDirectCallCallee = parent?.type === 'CallExpression' && parent.callee === node;
+          const isDirectNewCallee = parent?.type === 'NewExpression' && parent.callee === node;
+          if (key === 'global:require' && !isDirectCallCallee) {
+            const parentProp =
+              parent?.type === 'MemberExpression' && !parent.computed && parent.object === node
+                ? staticPropName(parent.property, false)
+                : null;
+            if (parentProp !== 'main' && parentProp !== 'resolve') {
+              pushFinding(
+                comp.name,
+                compLines,
+                'dynamic_eval',
+                'high',
+                '配套 JS 间接引用 require',
+                '检测到 require 被赋值给别名、传参或非常规访问，可能用于绕过模块静态审查。',
+                line,
+              );
+            }
+          } else if (
+            (key === 'global:eval' || key === 'global:Function') &&
+            !isDirectCallCallee &&
+            !isDirectNewCallee
+          ) {
+            pushFinding(
+              comp.name,
+              compLines,
+              'dynamic_eval',
+              'high',
+              `配套 JS 间接动态代码引用 (${key.slice(7)})`,
+              '检测到 eval / Function 被间接引用，存在隐藏恶意逻辑风险。',
+              line,
+            );
+          }
         }
       });
     } else {
@@ -1696,7 +1840,7 @@ export function scanScriptBundle(
         ) {
           pushFinding(comp.name, compLines, 'filesystem', 'low', '配套 JS 读写本地文件 fs', '检测到 fs 模块引入。', line);
         }
-        if (/\beval\s*\(|new\s+Function\s*\(/i.test(rawLine)) {
+        if (/\beval\s*\(|(?:new\s+)?\bFunction\s*\(/i.test(rawLine)) {
           pushFinding(comp.name, compLines, 'dynamic_eval', 'high', '配套 JS 动态执行代码', '检测到 eval/Function 调用。', line);
         }
       });
