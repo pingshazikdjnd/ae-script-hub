@@ -21,4 +21,20 @@ describe('Dynamic OG Meta injector', () => {
     expect(out).toContain('property="og:url" content="https://ae.example.com/s/123"');
     expect(out).toContain('name="twitter:card" content="summary"');
   });
+
+  it('does not interpret $ replacement patterns ($&, $\', $`, $1) in title or description', () => {
+    const baseHtml = `<!doctype html><html><head><title>AE Script Hub</title></head><body><div id="root"></div></body></html>`;
+    const out = injectOgMeta(baseHtml, {
+      title: "Price $& $' $` $1 $$",
+      description: "Desc $' $& $$",
+      author: 'tester',
+      url: 'https://ae.example.com/s/123',
+      tier: 'safe',
+    });
+    expect(out.match(/<head>/g)).toHaveLength(1);
+    expect(out.match(/<\/head>/g)).toHaveLength(1);
+    expect(out.match(/<body/g)).toHaveLength(1);
+    expect(out).toContain(`<title>Price $&amp; $' $\` $1 $$ [纯安全脚本] — AE Script Hub</title>`);
+    expect(out).toContain(`content="Desc $' $&amp; $$"`);
+  });
 });

@@ -3,6 +3,7 @@
   "name": "ae-script-hub",
   "main": "src/worker/index.ts",
   "compatibility_date": "2025-05-01",
+  "keep_vars": true,
   "assets": {
     "binding": "ASSETS",
     "not_found_handling": "single-page-application",

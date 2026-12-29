@@ -4,14 +4,17 @@ import { SAMPLE_SCRIPTS } from '../../shared/sample-scripts.ts';
 import type { ScriptDetail, ScriptStatus, ScriptVersionRecord } from '../../shared/types.ts';
 import { runWorkersAiAudit } from '../ai-auditor.ts';
 import {
+  cleanupPendingVersionSnapshot,
+  deleteBundleZipCache,
   ensureSchema,
+  isUniqueConstraintError,
   rowToRecord,
   versionRowToRecord,
   type Bindings,
   type DbScriptRow,
   type DbScriptVersionRow,
 } from '../db.ts';
-import { sha256Hex } from '../security.ts';
+import { constantTimeEqual, sha256Hex } from '../security.ts';
 
 export const versionsRoutes = new Hono<{ Bindings: Bindings }>();
 
@@ -162,8 +165,11 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
     .bind(id)
     .first<DbScriptRow>();
   if (!row) return c.json({ error: '脚本不存在' }, 404);
-  if (!row.manage_token_hash || (await sha256Hex(token)) !== row.manage_token_hash) {
+  if (!row.manage_token_hash || !(await constantTimeEqual(await sha256Hex(token), row.manage_token_hash))) {
     return c.json({ error: '作者管理口令不正确' }, 403);
+  }
+  if (row.status === 'rejected') {
+    return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
   }
 
   const vRow = await c.env.DB.prepare(
@@ -180,7 +186,11 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
   const record = rowToRecord(row);
   const companionJsFiles: CompanionJsInput[] = [];
   const companionSources: Record<string, string> = {};
+  let companionsBytes = 0;
   for (const f of record.files ?? []) {
+    if (f.role !== 'entry') {
+      companionsBytes += Number(f.byteSize || 0);
+    }
     if (f.role === 'companion_js' && f.r2Key) {
       const obj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
       if (obj) {
@@ -191,64 +201,134 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
     }
   }
 
-  await c.env.SCRIPTS_BUCKET.put(row.r2_key, source, {
-    httpMetadata: { contentType: 'text/plain; charset=utf-8' },
-    customMetadata: { scriptId: id, role: 'entry', filename: row.filename },
-  });
-
+  // 1. Scan & AI audit BEFORE writing immutable version object or updating D1
   const staticReport = scanScriptBundle(source, row.filename, companionJsFiles);
   const aiAudit = await runWorkersAiAudit(c.env.AI, c.env.AI_MODEL, source, staticReport, companionJsFiles);
   const nextStatus: ScriptStatus =
     aiAudit.verdict === 'safe' || aiAudit.verdict === 'privileged' ? 'published' : 'flagged';
-  const nextByteSize = new TextEncoder().encode(source).byteLength;
+  const entryBytes = new TextEncoder().encode(source).byteLength;
+  const nextByteSize = entryBytes + companionsBytes;
+  const nextHasScriptUI = staticReport.stats.hasScriptUI;
+  const nextHasCompPreview = staticReport.stats.hasCompOps;
   const now = new Date().toISOString();
 
-  const maxRow = await c.env.DB.prepare(
-    'SELECT MAX(version_number) as max_v FROM script_versions WHERE script_id = ?',
-  )
-    .bind(id)
-    .first<{ max_v: number | null }>();
-  const nextVerNum = (maxRow?.max_v ?? 1) + 1;
+  // 2. Write immutable R2 object keyed by unique versionId (never overwrite row.r2_key in place)
   const nextVerId = crypto.randomUUID();
-  const nextVerKey = `scripts/${id}/versions/v${nextVerNum}/${row.filename}`;
+  const nextVerKey = `scripts/${id}/versions/${nextVerId}/${row.filename}`;
   await c.env.SCRIPTS_BUCKET.put(nextVerKey, source, {
     httpMetadata: { contentType: 'text/plain; charset=utf-8' },
+    customMetadata: { scriptId: id, role: 'entry', filename: row.filename, versionId: nextVerId },
   });
 
-  await c.env.DB.prepare(
-    `INSERT INTO script_versions (
-      id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      nextVerId,
-      id,
-      nextVerNum,
-      `v${nextVerNum}`,
-      `回滚自 ${vRow.version_label || `v${vRow.version_number}`}`,
-      row.filename,
-      nextVerKey,
-      nextByteSize,
-      staticReport.riskLevel,
-      now,
-    )
-    .run();
+  // 3. Insert script_versions row with retry on unique (script_id, version_number) conflict
+  let assignedVerNum = 0;
+  try {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const maxRow = await c.env.DB.prepare(
+        'SELECT MAX(version_number) as max_v FROM script_versions WHERE script_id = ?',
+      )
+        .bind(id)
+        .first<{ max_v: number | null }>();
+      const nextVerNum = (maxRow?.max_v ?? 0) + 1;
+      try {
+        await c.env.DB.prepare(
+          `INSERT INTO script_versions (
+            id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+          .bind(
+            nextVerId,
+            id,
+            nextVerNum,
+            `v${nextVerNum}`,
+            `回滚自 ${vRow.version_label || `v${vRow.version_number}`}`,
+            row.filename,
+            nextVerKey,
+            entryBytes,
+            staticReport.riskLevel,
+            now,
+          )
+          .run();
+        assignedVerNum = nextVerNum;
+        break;
+      } catch (err) {
+        if (isUniqueConstraintError(err) && attempt < 2) {
+          continue;
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    await c.env.SCRIPTS_BUCKET.delete(nextVerKey).catch(() => {});
+    throw err;
+  }
 
-  await c.env.DB.prepare(
-    `UPDATE scripts
-     SET byte_size = ?, status = ?, risk_level = ?, static_report_json = ?, ai_audit_json = ?, updated_at = ?
-     WHERE id = ?`,
-  )
-    .bind(
-      nextByteSize,
-      nextStatus,
-      staticReport.riskLevel,
-      JSON.stringify(staticReport),
-      JSON.stringify(aiAudit),
-      now,
-      id,
+  let updatedEntry = false;
+  let nextFiles = (record.files ?? []).map((f) => {
+    if (f.role === 'entry') {
+      updatedEntry = true;
+      return { ...f, byteSize: entryBytes, r2Key: nextVerKey };
+    }
+    return f;
+  });
+  if (!updatedEntry) {
+    nextFiles = [
+      {
+        name: row.filename,
+        role: 'entry',
+        mimeType: 'text/plain; charset=utf-8',
+        byteSize: entryBytes,
+        r2Key: nextVerKey,
+      },
+      ...nextFiles,
+    ];
+  }
+
+  let updateResult: D1Result;
+  try {
+    updateResult = await c.env.DB.prepare(
+      `UPDATE scripts
+       SET r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
+           static_report_json = ?, ai_audit_json = ?, files_json = ?,
+           has_script_ui = ?, has_comp_preview = ?, updated_at = ?
+       WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
     )
-    .run();
+      .bind(
+        nextVerKey,
+        nextByteSize,
+        nextStatus,
+        staticReport.riskLevel,
+        JSON.stringify(staticReport),
+        JSON.stringify(aiAudit),
+        JSON.stringify(nextFiles),
+        nextHasScriptUI ? 1 : 0,
+        nextHasCompPreview ? 1 : 0,
+        now,
+        id,
+        id,
+        assignedVerNum,
+      )
+      .run();
+  } catch (err) {
+    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
+    throw err;
+  }
+
+  if (Number(updateResult.meta?.changes ?? 0) === 0) {
+    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
+    const latestRow = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ status: string }>();
+    if (!latestRow) {
+      return c.json({ error: '脚本不存在' }, 404);
+    }
+    if (latestRow.status === 'rejected') {
+      return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
+    }
+    return c.json({ error: '检测到并发版本更新，当前已有更新版本生效，请刷新后重试。' }, 409);
+  }
+
+  await deleteBundleZipCache(c.env.SCRIPTS_BUCKET, id, row.r2_key);
 
   const updated: ScriptDetail = {
     ...record,
@@ -257,6 +337,9 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
     riskLevel: staticReport.riskLevel,
     staticReport,
     aiAudit,
+    files: nextFiles,
+    hasScriptUI: nextHasScriptUI,
+    hasCompPreview: nextHasCompPreview,
     updatedAt: now,
     source,
     companionSources: Object.keys(companionSources).length > 0 ? companionSources : undefined,

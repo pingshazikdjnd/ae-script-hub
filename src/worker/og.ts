@@ -44,9 +44,9 @@ export function injectOgMeta(html: string, meta: OgMetaInput): string {
     `<meta name="twitter:description" content="${safeDesc}" />`,
   ].join('\n    ');
 
-  let out = html.replace(/<title>[\s\S]*?<\/title>/i, `<title>${safeTitle}</title>`);
+  let out = html.replace(/<title>[\s\S]*?<\/title>/i, () => `<title>${safeTitle}</title>`);
   if (out.includes('</head>')) {
-    out = out.replace('</head>', `    ${ogBlock}\n  </head>`);
+    out = out.replace('</head>', () => `    ${ogBlock}\n  </head>`);
   }
   return out;
 }

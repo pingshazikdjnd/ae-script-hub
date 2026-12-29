@@ -11,8 +11,12 @@ import type {
 import { runWorkersAiAudit } from '../ai-auditor.ts';
 import {
   base64ToUint8Array,
+  cleanupPendingVersionSnapshot,
+  deleteBundleZipCache,
   deleteScriptAndFiles,
   ensureSchema,
+  getBundleZipCacheKey,
+  isUniqueConstraintError,
   rowToRecord,
   sanitizeFilename,
   UPLOAD_RATE_LIMIT,
@@ -21,13 +25,24 @@ import {
   type DbScriptRow,
 } from '../db.ts';
 import {
+  checkAdminAuth,
   checkRateLimit,
+  constantTimeEqual,
   generateManageToken,
   getClientIp,
+  InvalidContentLengthError,
+  PayloadTooLargeError,
+  readJsonWithLimit,
   sha256Hex,
+  validateContentLengthHeader,
   verifyTurnstileToken,
 } from '../security.ts';
 import { createZipArchive } from '../zip.ts';
+
+const SCRIPT_MAX_SOURCE_BYTES = 1024 * 1024;
+const SCRIPTS_MAX_BODY_BYTES = 18 * 1024 * 1024;
+const utf8Encoder = new TextEncoder();
+const utf8ByteLength = (str: string) => utf8Encoder.encode(str).byteLength;
 
 const companionUploadSchema = z.object({
   name: z.string().trim().min(1).max(120),
@@ -41,7 +56,13 @@ const uploadSchema = z.object({
   description: z.string().trim().max(500).optional().default(''),
   author: z.string().trim().max(60).optional().default('Anonymous'),
   filename: z.string().trim().min(1).max(120).optional().default('script.jsx'),
-  source: z.string().min(1, '脚本内容不能为空').max(1024 * 1024, '主脚本不能超过 1MB'),
+  source: z
+    .string()
+    .min(1, '脚本内容不能为空')
+    .refine(
+      (val) => val.length <= SCRIPT_MAX_SOURCE_BYTES && utf8ByteLength(val) <= SCRIPT_MAX_SOURCE_BYTES,
+      '主脚本不能超过 1MB',
+    ),
   companions: z.array(companionUploadSchema).max(10, '附属文件最多 10 个').optional().default([]),
   turnstileToken: z.string().max(2048).optional(),
 });
@@ -49,10 +70,56 @@ const uploadSchema = z.object({
 const authorUpdateSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
   description: z.string().trim().max(500).optional(),
-  source: z.string().min(1).max(1024 * 1024).optional(),
+  source: z
+    .string()
+    .min(1)
+    .refine(
+      (val) => val.length <= SCRIPT_MAX_SOURCE_BYTES && utf8ByteLength(val) <= SCRIPT_MAX_SOURCE_BYTES,
+      '主脚本不能超过 1MB',
+    )
+    .optional(),
   versionLabel: z.string().trim().max(32).optional(),
   changelog: z.string().trim().max(400).optional(),
 });
+const SAFE_INLINE_ASSET_MIMES = new Set([
+  'text/plain',
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+  'video/mp4',
+  'video/webm',
+  'video/quicktime',
+  'video/ogg',
+  'audio/mpeg',
+  'audio/mp3',
+  'audio/wav',
+  'audio/ogg',
+  'audio/mp4',
+  'audio/aac',
+  'audio/flac',
+  'audio/webm',
+]);
+const DANGEROUS_INLINE_EXT_RE = /\.(html?|xhtml|svg|xml|js|mjs|cjs|jsx)$/i;
+
+function resolveSafeAssetServeMeta(
+  mimeType: string | undefined,
+  filename: string,
+): { inline: boolean; contentType: string } {
+  const baseMime = (mimeType || '').split(';')[0].trim().toLowerCase();
+  const normalizedMime = baseMime === 'image/jpg' ? 'image/jpeg' : baseMime;
+  if (!DANGEROUS_INLINE_EXT_RE.test(filename) && SAFE_INLINE_ASSET_MIMES.has(normalizedMime)) {
+    return {
+      inline: true,
+      contentType: normalizedMime === 'text/plain' ? 'text/plain; charset=utf-8' : normalizedMime,
+    };
+  }
+  return {
+    inline: false,
+    contentType: 'application/octet-stream',
+  };
+}
 
 export const scriptsRoutes = new Hono<{ Bindings: Bindings }>();
 
@@ -163,33 +230,65 @@ scriptsRoutes.get('/:id/download', async (c) => {
   if (!row || row.status === 'rejected') return c.json({ error: '脚本不存在或已被下架' }, 404);
 
   const record = rowToRecord(row);
-  const incDl = c.env.DB.prepare('UPDATE scripts SET downloads_count = downloads_count + 1 WHERE id = ?')
-    .bind(id)
-    .run()
-    .catch(() => {});
-  try {
-    c.executionCtx.waitUntil(incDl);
-  } catch {
-    await incDl;
-  }
-
   const bundleFiles = record.files ?? [];
+  const incrementDownloadCount = async () => {
+    const incDl = c.env.DB.prepare('UPDATE scripts SET downloads_count = downloads_count + 1 WHERE id = ?')
+      .bind(id)
+      .run()
+      .catch(() => {});
+    try {
+      c.executionCtx.waitUntil(incDl);
+    } catch {
+      await incDl;
+    }
+  };
 
   if (bundleFiles.length > 1) {
+    const zipName = `${sanitizeFilename(row.title)}_bundle.zip`;
+    const zipDisposition = `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}`;
+    const zipCacheKey = getBundleZipCacheKey(id, row.r2_key);
+
+    const cachedZip = await c.env.SCRIPTS_BUCKET.get(zipCacheKey);
+    if (cachedZip) {
+      await incrementDownloadCount();
+      return new Response(cachedZip.body, {
+        headers: {
+          'Content-Type': 'application/zip',
+          'Content-Disposition': zipDisposition,
+        },
+      });
+    }
+
     const entries: { name: string; data: Uint8Array }[] = [];
+    let hasEntryFile = false;
+    let missingAnyFile = false;
     for (const f of bundleFiles) {
       const key = f.r2Key || row.r2_key;
       const obj = await c.env.SCRIPTS_BUCKET.get(key);
       if (obj) {
+        if (f.role === 'entry') hasEntryFile = true;
         entries.push({ name: f.name, data: new Uint8Array(await obj.arrayBuffer()) });
+      } else {
+        missingAnyFile = true;
       }
     }
+    if (entries.length === 0 || (bundleFiles.some((f) => f.role === 'entry') && !hasEntryFile)) {
+      return c.json({ error: 'R2 脚本文件丢失' }, 404);
+    }
+
+    await incrementDownloadCount();
     const zipBytes = createZipArchive(entries);
-    const zipName = `${sanitizeFilename(row.title)}_bundle.zip`;
+    if (!missingAnyFile) {
+      await c.env.SCRIPTS_BUCKET.put(zipCacheKey, zipBytes, {
+        httpMetadata: { contentType: 'application/zip' },
+        customMetadata: { scriptId: id, r2Key: row.r2_key },
+      }).catch(() => {});
+    }
+
     return new Response(zipBytes, {
       headers: {
         'Content-Type': 'application/zip',
-        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(zipName)}`,
+        'Content-Disposition': zipDisposition,
       },
     });
   }
@@ -197,6 +296,7 @@ scriptsRoutes.get('/:id/download', async (c) => {
   const obj = await c.env.SCRIPTS_BUCKET.get(row.r2_key);
   if (!obj) return c.json({ error: 'R2 脚本文件丢失' }, 404);
 
+  await incrementDownloadCount();
   return new Response(obj.body, {
     headers: {
       'Content-Type': 'text/plain; charset=utf-8',
@@ -207,7 +307,12 @@ scriptsRoutes.get('/:id/download', async (c) => {
 
 scriptsRoutes.get('/:id/files/:filename', async (c) => {
   const id = c.req.param('id');
-  const requestedName = decodeURIComponent(c.req.param('filename'));
+  let requestedName: string;
+  try {
+    requestedName = decodeURIComponent(c.req.param('filename'));
+  } catch {
+    return c.json({ error: '文件名编码不合法' }, 400);
+  }
 
   await ensureSchema(c.env.DB);
   const row = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
@@ -224,32 +329,58 @@ scriptsRoutes.get('/:id/files/:filename', async (c) => {
   const obj = await c.env.SCRIPTS_BUCKET.get(target.r2Key);
   if (!obj) return c.json({ error: 'R2 附件对象丢失' }, 404);
 
-  return new Response(obj.body, {
-    headers: {
-      'Content-Type': target.mimeType || 'application/octet-stream',
-      'Cache-Control': 'public, max-age=3600',
-    },
-  });
+  const safeMeta = resolveSafeAssetServeMeta(target.mimeType, target.name);
+  const headers: Record<string, string> = {
+    'Content-Type': safeMeta.contentType,
+    'X-Content-Type-Options': 'nosniff',
+    'Content-Security-Policy': "default-src 'none'; sandbox",
+    'Cache-Control': 'public, max-age=3600',
+  };
+  if (!safeMeta.inline) {
+    headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(target.name)}`;
+  }
+
+  return new Response(obj.body, { headers });
 });
 
 scriptsRoutes.post('/:id/reaudit', async (c) => {
   const id = c.req.param('id');
   await ensureSchema(c.env.DB);
 
+  const adminAuth = await checkAdminAuth(c.req.raw, c.env);
+  const manageToken = c.req.header('x-manage-token')?.trim();
+  if (!adminAuth.ok && !manageToken) {
+    return c.json({ error: '未授权：需要管理员权限或作者管理口令 (X-Manage-Token)' }, 401);
+  }
+
   const ip = getClientIp(c.req.raw);
-  const rl = await checkRateLimit(c.env.DB, ip, 'reaudit', 12, 600);
-  if (!rl.allowed) {
-    return c.json(
-      { error: `重审操作过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
-      429,
-      { 'Retry-After': String(rl.retryAfterSec) },
-    );
+  if (!adminAuth.ok) {
+    const rl = await checkRateLimit(c.env.DB, ip, 'reaudit', 12, 600);
+    if (!rl.allowed) {
+      return c.json(
+        { error: `重审操作过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
+        429,
+        { 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
   }
 
   const row = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
     .bind(id)
     .first<DbScriptRow>();
   if (!row) return c.json({ error: '脚本不存在' }, 404);
+
+  if (!adminAuth.ok) {
+    if (!row.manage_token_hash) {
+      return c.json({ error: '该旧版脚本未生成作者口令，请通过 /admin 后台管理。' }, 403);
+    }
+    if (!(await constantTimeEqual(await sha256Hex(manageToken!), row.manage_token_hash))) {
+      return c.json({ error: '作者管理口令不正确' }, 403);
+    }
+    if (row.status === 'rejected') {
+      return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
+    }
+  }
 
   const record = rowToRecord(row);
   const entryObj = await c.env.SCRIPTS_BUCKET.get(row.r2_key);
@@ -277,33 +408,93 @@ scriptsRoutes.post('/:id/reaudit', async (c) => {
     staticReport,
     companionJsFiles,
   );
-  const nextStatus: ScriptStatus =
+  const computedStatus: ScriptStatus =
     aiAudit.verdict === 'safe' || aiAudit.verdict === 'privileged' ? 'published' : 'flagged';
+  const nextTags = aiAudit.tags.length > 0 ? aiAudit.tags : record.tags;
   const now = new Date().toISOString();
 
-  await c.env.DB.prepare(
+  if (adminAuth.ok) {
+    const updateRes = await c.env.DB.prepare(
+      `UPDATE scripts
+       SET status = CASE WHEN status = 'rejected' THEN 'rejected' ELSE ? END,
+           risk_level = ?, static_report_json = ?, ai_audit_json = ?, tags_json = ?, updated_at = ?
+       WHERE id = ? AND r2_key = ?`,
+    )
+      .bind(
+        computedStatus,
+        staticReport.riskLevel,
+        JSON.stringify(staticReport),
+        JSON.stringify(aiAudit),
+        JSON.stringify(nextTags),
+        now,
+        id,
+        row.r2_key,
+      )
+      .run();
+    if (Number(updateRes.meta?.changes ?? 0) === 0) {
+      const latestRow = await c.env.DB.prepare('SELECT id, r2_key FROM scripts WHERE id = ?')
+        .bind(id)
+        .first<{ id: string; r2_key: string }>();
+      if (!latestRow) {
+        return c.json({ error: '脚本不存在' }, 404);
+      }
+      return c.json({ error: '审计期间脚本已更新，请刷新后重试' }, 409);
+    }
+    const persistedRow = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<DbScriptRow>();
+    if (!persistedRow) return c.json({ error: '脚本不存在' }, 404);
+    if (persistedRow.r2_key !== row.r2_key) {
+      return c.json({ error: '审计期间脚本已更新，请刷新后重试' }, 409);
+    }
+    const persistedRecord = rowToRecord(persistedRow);
+    const updated: ScriptDetail = {
+      ...persistedRecord,
+      source,
+      companionSources: Object.keys(companionSources).length > 0 ? companionSources : undefined,
+    };
+    return c.json({ script: updated });
+  }
+
+  const updateRes = await c.env.DB.prepare(
     `UPDATE scripts
      SET status = ?, risk_level = ?, static_report_json = ?, ai_audit_json = ?, tags_json = ?, updated_at = ?
-     WHERE id = ?`,
+     WHERE id = ? AND status != 'rejected' AND r2_key = ?`,
   )
     .bind(
-      nextStatus,
+      computedStatus,
       staticReport.riskLevel,
       JSON.stringify(staticReport),
       JSON.stringify(aiAudit),
-      JSON.stringify(aiAudit.tags.length > 0 ? aiAudit.tags : record.tags),
+      JSON.stringify(nextTags),
       now,
       id,
+      row.r2_key,
     )
     .run();
+  if (Number(updateRes.meta?.changes ?? 0) === 0) {
+    const latestRow = await c.env.DB.prepare('SELECT status, r2_key FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ status: string; r2_key: string }>();
+    if (!latestRow) {
+      return c.json({ error: '脚本不存在' }, 404);
+    }
+    if (latestRow.status === 'rejected') {
+      return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
+    }
+    if (latestRow.r2_key !== row.r2_key) {
+      return c.json({ error: '审计期间脚本已更新，请刷新后重试' }, 409);
+    }
+    return c.json({ error: '脚本状态已变更，请刷新后重试' }, 409);
+  }
 
   const updated: ScriptDetail = {
     ...record,
-    status: nextStatus,
+    status: computedStatus,
     riskLevel: staticReport.riskLevel,
     staticReport,
     aiAudit,
-    tags: aiAudit.tags.length > 0 ? aiAudit.tags : record.tags,
+    tags: nextTags,
     updatedAt: now,
     source,
     companionSources: Object.keys(companionSources).length > 0 ? companionSources : undefined,
@@ -314,6 +505,18 @@ scriptsRoutes.post('/:id/reaudit', async (c) => {
 scriptsRoutes.post('/', async (c) => {
   if (c.env.PUBLIC_UPLOAD_ENABLED === 'false') {
     return c.json({ error: '当前已暂停公开投稿' }, 403);
+  }
+
+  try {
+    validateContentLengthHeader(c.req.raw, SCRIPTS_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: '请求体过大，脚本包上传上限为 18MB' }, 413);
+    }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
   }
 
   await ensureSchema(c.env.DB);
@@ -328,7 +531,18 @@ scriptsRoutes.post('/', async (c) => {
     );
   }
 
-  const rawBody = await c.req.json().catch(() => null);
+  let rawBody: unknown;
+  try {
+    rawBody = await readJsonWithLimit(c.req.raw, SCRIPTS_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: '请求体过大，脚本包上传上限为 18MB' }, 413);
+    }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
+  }
   const parsed = uploadSchema.safeParse(rawBody);
   if (!parsed.success) {
     return c.json({ error: parsed.error.issues[0]?.message || '请求参数不合法' }, 400);
@@ -362,11 +576,20 @@ scriptsRoutes.post('/', async (c) => {
   const companionJsFiles: CompanionJsInput[] = [];
   const companionSources: Record<string, string> = {};
   let totalBundleBytes = entryBytes;
-
-  await c.env.SCRIPTS_BUCKET.put(entryR2Key, source, {
-    httpMetadata: { contentType: 'text/plain; charset=utf-8' },
-    customMetadata: { scriptId: id, role: 'entry', filename },
-  });
+  const pendingR2Writes: Array<{
+    key: string;
+    body: string | Uint8Array;
+    options: R2PutOptions;
+  }> = [
+    {
+      key: entryR2Key,
+      body: source,
+      options: {
+        httpMetadata: { contentType: 'text/plain; charset=utf-8' },
+        customMetadata: { scriptId: id, role: 'entry', filename },
+      },
+    },
+  ];
 
   const usedNames = new Set<string>([filename]);
   for (const comp of companions) {
@@ -376,22 +599,38 @@ scriptsRoutes.post('/', async (c) => {
 
     const isJs = /\.(js|mjs|cjs|jsx)$/i.test(safeName);
     const compKey = `scripts/${id}/bundle/${safeName}`;
-    const bytes = comp.encoding === 'base64' ? base64ToUint8Array(comp.content) : encoder.encode(comp.content);
+    let bytes: Uint8Array;
+    try {
+      bytes = comp.encoding === 'base64' ? base64ToUint8Array(comp.content) : encoder.encode(comp.content);
+    } catch {
+      return c.json({ error: `附属文件 ${safeName} Base64 编码不合法` }, 400);
+    }
 
     totalBundleBytes += bytes.byteLength;
     if (totalBundleBytes > 12 * 1024 * 1024) {
       return c.json({ error: '脚本包总大小不能超过 12MB' }, 400);
     }
 
-    await c.env.SCRIPTS_BUCKET.put(compKey, bytes, {
-      httpMetadata: { contentType: comp.mimeType || 'application/octet-stream' },
-      customMetadata: { scriptId: id, role: isJs ? 'companion_js' : 'asset', filename: safeName },
+    const assetMeta = resolveSafeAssetServeMeta(comp.mimeType, safeName);
+    const safeMime = isJs
+      ? 'text/javascript; charset=utf-8'
+      : assetMeta.inline
+        ? assetMeta.contentType
+        : 'application/octet-stream';
+
+    pendingR2Writes.push({
+      key: compKey,
+      body: bytes,
+      options: {
+        httpMetadata: { contentType: safeMime },
+        customMetadata: { scriptId: id, role: isJs ? 'companion_js' : 'asset', filename: safeName },
+      },
     });
 
     bundleFiles.push({
       name: safeName,
       role: isJs ? 'companion_js' : 'asset',
-      mimeType: comp.mimeType || (isJs ? 'text/javascript; charset=utf-8' : 'application/octet-stream'),
+      mimeType: safeMime,
       byteSize: bytes.byteLength,
       r2Key: compKey,
     });
@@ -411,86 +650,145 @@ scriptsRoutes.post('/', async (c) => {
   if (staticReport.classification === 'privileged') initialTags.push('高权限工具');
   if (initialTags.length === 0) initialTags.push('AE脚本');
 
-  await c.env.DB.prepare(
-    `INSERT INTO scripts (
-      id, title, description, author, filename, r2_key, byte_size,
-      tags_json, status, risk_level, static_report_json, ai_audit_json, files_json,
-      manage_token_hash, has_script_ui, has_comp_preview, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      id,
-      title,
-      description,
-      author || 'Anonymous',
-      filename,
-      entryR2Key,
-      totalBundleBytes,
-      JSON.stringify(initialTags),
-      'auditing',
-      staticReport.riskLevel,
-      JSON.stringify(staticReport),
-      null,
-      JSON.stringify(bundleFiles),
-      manageTokenHash,
-      staticReport.stats.hasScriptUI ? 1 : 0,
-      staticReport.stats.hasCompOps ? 1 : 0,
-      now,
-      now,
-    )
-    .run();
+  const v1Id = crypto.randomUUID();
+  const v1Key = `scripts/${id}/versions/${v1Id}/${filename}`;
+  const writtenKeys: string[] = [];
+  let dbAttempted = false;
 
-  // Persist immutable v1 snapshot for version history & diff
-  const v1Key = `scripts/${id}/versions/v1/${filename}`;
-  await c.env.SCRIPTS_BUCKET.put(v1Key, source, {
-    httpMetadata: { contentType: 'text/plain; charset=utf-8' },
-  });
-  await c.env.DB.prepare(
-    `INSERT INTO script_versions (
-      id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  )
-    .bind(
-      crypto.randomUUID(),
-      id,
-      1,
-      'v1.0',
-      '首次发布',
-      filename,
-      v1Key,
-      entryBytes,
-      staticReport.riskLevel,
-      now,
-    )
-    .run();
+  try {
+    for (const item of pendingR2Writes) {
+      await c.env.SCRIPTS_BUCKET.put(item.key, item.body, item.options);
+      writtenKeys.push(item.key);
+    }
+    await c.env.SCRIPTS_BUCKET.put(v1Key, source, {
+      httpMetadata: { contentType: 'text/plain; charset=utf-8' },
+    });
+    writtenKeys.push(v1Key);
+
+    dbAttempted = true;
+    await c.env.DB.batch([
+      c.env.DB.prepare(
+        `INSERT INTO scripts (
+          id, title, description, author, filename, r2_key, byte_size,
+          tags_json, status, risk_level, static_report_json, ai_audit_json, files_json,
+          manage_token_hash, has_script_ui, has_comp_preview, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        id,
+        title,
+        description,
+        author || 'Anonymous',
+        filename,
+        entryR2Key,
+        totalBundleBytes,
+        JSON.stringify(initialTags),
+        'auditing',
+        staticReport.riskLevel,
+        JSON.stringify(staticReport),
+        null,
+        JSON.stringify(bundleFiles),
+        manageTokenHash,
+        staticReport.stats.hasScriptUI ? 1 : 0,
+        staticReport.stats.hasCompOps ? 1 : 0,
+        now,
+        now,
+      ),
+      c.env.DB.prepare(
+        `INSERT INTO script_versions (
+          id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).bind(
+        v1Id,
+        id,
+        1,
+        'v1.0',
+        '首次发布',
+        filename,
+        v1Key,
+        entryBytes,
+        staticReport.riskLevel,
+        now,
+      ),
+    ]);
+  } catch (err) {
+    if (!dbAttempted) {
+      await Promise.all(writtenKeys.map((k) => c.env.SCRIPTS_BUCKET.delete(k).catch(() => {})));
+    } else {
+      let versionRowClean = false;
+      try {
+        const delVer = await c.env.DB.prepare('DELETE FROM script_versions WHERE script_id = ?')
+          .bind(id)
+          .run();
+        if ((delVer as { success?: unknown } | null | undefined)?.success !== false) {
+          versionRowClean = true;
+        }
+      } catch {
+        versionRowClean = false;
+      }
+
+      let scriptRowAbsent = false;
+      try {
+        const delScript = await c.env.DB.prepare('DELETE FROM scripts WHERE id = ?')
+          .bind(id)
+          .run();
+        if ((delScript as { success?: unknown } | null | undefined)?.success !== false) {
+          scriptRowAbsent = true;
+        }
+      } catch {
+        try {
+          const existing = await c.env.DB.prepare('SELECT id FROM scripts WHERE id = ?')
+            .bind(id)
+            .first<{ id: string }>();
+          scriptRowAbsent = !existing;
+        } catch {
+          scriptRowAbsent = false;
+        }
+      }
+
+      if (scriptRowAbsent) {
+        const keysToDelete = versionRowClean
+          ? writtenKeys
+          : writtenKeys.filter((k) => k !== v1Key);
+        await Promise.all(keysToDelete.map((k) => c.env.SCRIPTS_BUCKET.delete(k).catch(() => {})));
+      }
+    }
+    throw err;
+  }
 
   const auditTask = (async () => {
-    const aiAudit = await runWorkersAiAudit(
-      c.env.AI,
-      c.env.AI_MODEL,
-      source,
-      staticReport,
-      companionJsFiles,
-    );
-    const nextStatus: ScriptStatus =
-      aiAudit.verdict === 'safe' || aiAudit.verdict === 'privileged' ? 'published' : 'flagged';
-    const mergedTags = aiAudit.tags.length > 0 ? aiAudit.tags : initialTags;
-    const finalDescription = description || aiAudit.summary;
+    try {
+      const aiAudit = await runWorkersAiAudit(
+        c.env.AI,
+        c.env.AI_MODEL,
+        source,
+        staticReport,
+        companionJsFiles,
+      );
+      const nextStatus: ScriptStatus =
+        aiAudit.verdict === 'safe' || aiAudit.verdict === 'privileged' ? 'published' : 'flagged';
+      const mergedTags = aiAudit.tags.length > 0 ? aiAudit.tags : initialTags;
+      const finalDescription = description || aiAudit.summary;
 
-    await c.env.DB.prepare(
-      `UPDATE scripts
-       SET status = ?, ai_audit_json = ?, tags_json = ?, description = ?, updated_at = ?
-       WHERE id = ?`,
-    )
-      .bind(
-        nextStatus,
-        JSON.stringify(aiAudit),
-        JSON.stringify(mergedTags),
-        finalDescription,
-        new Date().toISOString(),
-        id,
+      await c.env.DB.prepare(
+        `UPDATE scripts
+         SET status = ?, ai_audit_json = ?, tags_json = ?,
+             description = CASE WHEN description = '' THEN ? ELSE description END,
+             updated_at = ?
+         WHERE id = ? AND status = 'auditing' AND r2_key = ?`,
       )
-      .run();
+        .bind(
+          nextStatus,
+          JSON.stringify(aiAudit),
+          JSON.stringify(mergedTags),
+          finalDescription,
+          new Date().toISOString(),
+          id,
+          entryR2Key,
+        )
+        .run();
+    } catch (err) {
+      console.error(`[auditTask] failed for script ${id}:`, err);
+    }
   })();
 
   try {
@@ -539,11 +837,25 @@ scriptsRoutes.patch('/:id', async (c) => {
   if (!row.manage_token_hash) {
     return c.json({ error: '该旧版脚本未生成作者口令，请通过 /admin 后台管理。' }, 403);
   }
-  if ((await sha256Hex(token)) !== row.manage_token_hash) {
+  if (!(await constantTimeEqual(await sha256Hex(token), row.manage_token_hash))) {
     return c.json({ error: '作者管理口令不正确' }, 403);
   }
+  if (row.status === 'rejected') {
+    return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
+  }
 
-  const rawBody = await c.req.json().catch(() => null);
+  let rawBody: unknown;
+  try {
+    rawBody = await readJsonWithLimit(c.req.raw, SCRIPTS_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: '请求体过大，更新内容不能超过 18MB' }, 413);
+    }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
+  }
   const parsed = authorUpdateSchema.safeParse(rawBody);
   if (!parsed.success) {
     return c.json({ error: parsed.error.issues[0]?.message || '更新参数不合法' }, 400);
@@ -559,116 +871,247 @@ scriptsRoutes.patch('/:id', async (c) => {
   let aiAudit = record.aiAudit;
   let nextStatus = row.status;
   let nextByteSize = row.byte_size;
+  let nextR2Key = row.r2_key;
+  let nextFiles = record.files ?? [];
+  let nextHasScriptUI = Boolean(row.has_script_ui);
+  let nextHasCompPreview = Boolean(row.has_comp_preview);
 
   const companionJsFiles: CompanionJsInput[] = [];
   const companionSources: Record<string, string> = {};
-  for (const f of record.files ?? []) {
-    if (f.role === 'companion_js' && f.r2Key) {
-      const obj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
-      if (obj) {
-        const txt = await obj.text();
-        companionJsFiles.push({ name: f.name, source: txt });
-        companionSources[f.name] = txt;
-      }
-    }
-  }
+  let companionsBytes = 0;
+
+  let createdVersionId: string | null = null;
+  let createdVersionKey: string | null = null;
+  let assignedVerNum: number | null = null;
 
   if (parsed.data.source !== undefined) {
-    // Ensure legacy scripts have a preserved v1 snapshot before overwriting r2_key
+    for (const f of record.files ?? []) {
+      if (f.role !== 'entry') {
+        companionsBytes += Number(f.byteSize || 0);
+      }
+      if (f.role === 'companion_js' && f.r2Key) {
+        const obj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
+        if (obj) {
+          const txt = await obj.text();
+          companionJsFiles.push({ name: f.name, source: txt });
+          companionSources[f.name] = txt;
+        }
+      }
+    }
+    // Ensure legacy scripts have a preserved v1 snapshot before switching r2_key
     const existingCountRow = await c.env.DB.prepare(
-      'SELECT COUNT(*) as cnt, MAX(version_number) as max_v FROM script_versions WHERE script_id = ?',
+      'SELECT COUNT(*) as cnt FROM script_versions WHERE script_id = ?',
     )
       .bind(id)
-      .first<{ cnt: number; max_v: number | null }>();
-    let nextVerNum = (existingCountRow?.max_v ?? 0) + 1;
+      .first<{ cnt: number }>();
 
     if (!existingCountRow || Number(existingCountRow.cnt) === 0) {
       const prevObj = await c.env.SCRIPTS_BUCKET.get(row.r2_key);
       if (prevObj) {
         const prevText = await prevObj.text();
-        const v1Key = `scripts/${id}/versions/v1/${row.filename}`;
+        const v1Id = crypto.randomUUID();
+        const v1Key = `scripts/${id}/versions/${v1Id}/${row.filename}`;
         await c.env.SCRIPTS_BUCKET.put(v1Key, prevText, {
           httpMetadata: { contentType: 'text/plain; charset=utf-8' },
         });
-        await c.env.DB.prepare(
-          `INSERT INTO script_versions (
-            id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-          .bind(
-            crypto.randomUUID(),
-            id,
-            1,
-            'v1.0',
-            '初始上传版本',
-            row.filename,
-            v1Key,
-            new TextEncoder().encode(prevText).byteLength,
-            row.risk_level,
-            row.created_at,
+        try {
+          await c.env.DB.prepare(
+            `INSERT INTO script_versions (
+              id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
-          .run();
-        nextVerNum = 2;
+            .bind(
+              v1Id,
+              id,
+              1,
+              'v1.0',
+              '初始上传版本',
+              row.filename,
+              v1Key,
+              new TextEncoder().encode(prevText).byteLength,
+              row.risk_level,
+              row.created_at,
+            )
+            .run();
+        } catch (err) {
+          await c.env.SCRIPTS_BUCKET.delete(v1Key).catch(() => {});
+          if (!isUniqueConstraintError(err)) throw err;
+        }
       }
     }
 
+    // 1. Scan & AI audit BEFORE writing immutable version object or updating D1
     source = parsed.data.source;
-    await c.env.SCRIPTS_BUCKET.put(row.r2_key, source, {
-      httpMetadata: { contentType: 'text/plain; charset=utf-8' },
-      customMetadata: { scriptId: id, role: 'entry', filename: row.filename },
-    });
     staticReport = scanScriptBundle(source, row.filename, companionJsFiles);
     aiAudit = await runWorkersAiAudit(c.env.AI, c.env.AI_MODEL, source, staticReport, companionJsFiles);
     nextStatus = aiAudit.verdict === 'safe' || aiAudit.verdict === 'privileged' ? 'published' : 'flagged';
-    nextByteSize = new TextEncoder().encode(source).byteLength;
+    const entryBytes = new TextEncoder().encode(source).byteLength;
+    nextByteSize = entryBytes + companionsBytes;
+    nextHasScriptUI = staticReport.stats.hasScriptUI;
+    nextHasCompPreview = staticReport.stats.hasCompOps;
 
-    const verKey = `scripts/${id}/versions/v${nextVerNum}/${row.filename}`;
+    // 2. Write immutable R2 object keyed by unique versionId (never overwrite row.r2_key in place)
+    const nextVerId = crypto.randomUUID();
+    const verKey = `scripts/${id}/versions/${nextVerId}/${row.filename}`;
     await c.env.SCRIPTS_BUCKET.put(verKey, source, {
       httpMetadata: { contentType: 'text/plain; charset=utf-8' },
+      customMetadata: { scriptId: id, role: 'entry', filename: row.filename, versionId: nextVerId },
     });
-    const label = parsed.data.versionLabel || `v${nextVerNum}.0`;
-    const changelog = parsed.data.changelog || '作者更新了脚本代码';
-    await c.env.DB.prepare(
-      `INSERT INTO script_versions (
-        id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
-        crypto.randomUUID(),
-        id,
-        nextVerNum,
-        label,
-        changelog,
-        row.filename,
-        verKey,
-        nextByteSize,
-        staticReport.riskLevel,
-        now,
-      )
-      .run();
-  } else {
-    const obj = await c.env.SCRIPTS_BUCKET.get(row.r2_key);
-    source = obj ? await obj.text() : '';
+    createdVersionId = nextVerId;
+    createdVersionKey = verKey;
+
+    // 3. Insert script_versions row with retry on unique (script_id, version_number) conflict
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        const maxRow = await c.env.DB.prepare(
+          'SELECT MAX(version_number) as max_v FROM script_versions WHERE script_id = ?',
+        )
+          .bind(id)
+          .first<{ max_v: number | null }>();
+        const candidateVerNum = (maxRow?.max_v ?? 0) + 1;
+        const label = parsed.data.versionLabel || `v${candidateVerNum}.0`;
+        const changelog = parsed.data.changelog || '作者更新了脚本代码';
+        try {
+          await c.env.DB.prepare(
+            `INSERT INTO script_versions (
+              id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+            .bind(
+              nextVerId,
+              id,
+              candidateVerNum,
+              label,
+              changelog,
+              row.filename,
+              verKey,
+              entryBytes,
+              staticReport.riskLevel,
+              now,
+            )
+            .run();
+          assignedVerNum = candidateVerNum;
+          break;
+        } catch (err) {
+          if (isUniqueConstraintError(err) && attempt < 2) {
+            continue;
+          }
+          throw err;
+        }
+      }
+    } catch (err) {
+      await c.env.SCRIPTS_BUCKET.delete(verKey).catch(() => {});
+      throw err;
+    }
+
+    nextR2Key = verKey;
+    let updatedEntry = false;
+    nextFiles = nextFiles.map((f) => {
+      if (f.role === 'entry') {
+        updatedEntry = true;
+        return { ...f, byteSize: entryBytes, r2Key: verKey };
+      }
+      return f;
+    });
+    if (!updatedEntry) {
+      nextFiles = [
+        {
+          name: row.filename,
+          role: 'entry',
+          mimeType: 'text/plain; charset=utf-8',
+          byteSize: entryBytes,
+          r2Key: verKey,
+        },
+        ...nextFiles,
+      ];
+    }
   }
 
-  await c.env.DB.prepare(
-    `UPDATE scripts
-     SET title = ?, description = ?, byte_size = ?, status = ?, risk_level = ?,
-         static_report_json = ?, ai_audit_json = ?, updated_at = ?
-     WHERE id = ?`,
-  )
-    .bind(
-      nextTitle,
-      nextDesc,
-      nextByteSize,
-      nextStatus,
-      staticReport.riskLevel,
-      JSON.stringify(staticReport),
-      aiAudit ? JSON.stringify(aiAudit) : null,
-      now,
-      id,
-    )
-    .run();
+  let updateResult: D1Result;
+  try {
+    if (assignedVerNum !== null) {
+      updateResult = await c.env.DB.prepare(
+        `UPDATE scripts
+         SET title = ?, description = ?, r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
+             static_report_json = ?, ai_audit_json = ?, files_json = ?,
+             has_script_ui = ?, has_comp_preview = ?, updated_at = ?
+         WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
+      )
+        .bind(
+          nextTitle,
+          nextDesc,
+          nextR2Key,
+          nextByteSize,
+          nextStatus,
+          staticReport.riskLevel,
+          JSON.stringify(staticReport),
+          aiAudit ? JSON.stringify(aiAudit) : null,
+          JSON.stringify(nextFiles),
+          nextHasScriptUI ? 1 : 0,
+          nextHasCompPreview ? 1 : 0,
+          now,
+          id,
+          id,
+          assignedVerNum,
+        )
+        .run();
+    } else {
+      updateResult = await c.env.DB.prepare(
+        `UPDATE scripts
+         SET title = COALESCE(?, title),
+             description = COALESCE(?, description),
+             updated_at = ?
+         WHERE id = ? AND status != 'rejected'`,
+      )
+        .bind(parsed.data.title ?? null, parsed.data.description ?? null, now, id)
+        .run();
+    }
+  } catch (err) {
+    await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey);
+    throw err;
+  }
+
+  if (Number(updateResult.meta?.changes ?? 0) === 0) {
+    await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey);
+    const latestRow = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ status: string }>();
+    if (!latestRow) {
+      return c.json({ error: '脚本不存在' }, 404);
+    }
+    if (latestRow.status === 'rejected') {
+      return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
+    }
+    return c.json({ error: '检测到并发版本更新，当前已有更新版本生效，请刷新后重试。' }, 409);
+  }
+
+  if (parsed.data.source === undefined) {
+    const freshRow = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<DbScriptRow>();
+    if (!freshRow) {
+      return c.json({ error: '脚本不存在' }, 404);
+    }
+    const freshRecord = rowToRecord(freshRow);
+    const freshObj = await c.env.SCRIPTS_BUCKET.get(freshRow.r2_key);
+    const freshSource = freshObj ? await freshObj.text() : '';
+    const freshCompanionSources: Record<string, string> = {};
+    for (const f of freshRecord.files ?? []) {
+      if (f.role === 'companion_js' && f.r2Key) {
+        const compObj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
+        if (compObj) freshCompanionSources[f.name] = await compObj.text();
+      }
+    }
+    const updated: ScriptDetail = {
+      ...freshRecord,
+      source: freshSource,
+      companionSources:
+        Object.keys(freshCompanionSources).length > 0 ? freshCompanionSources : undefined,
+    };
+    return c.json({ script: updated });
+  }
+
+  await deleteBundleZipCache(c.env.SCRIPTS_BUCKET, id, row.r2_key);
 
   const updated: ScriptDetail = {
     ...record,
@@ -679,8 +1122,11 @@ scriptsRoutes.patch('/:id', async (c) => {
     riskLevel: staticReport.riskLevel,
     staticReport,
     aiAudit,
+    files: nextFiles,
+    hasScriptUI: nextHasScriptUI,
+    hasCompPreview: nextHasCompPreview,
     updatedAt: now,
-    source,
+    source: source!,
     companionSources: Object.keys(companionSources).length > 0 ? companionSources : undefined,
   };
   return c.json({ script: updated });
@@ -699,7 +1145,7 @@ scriptsRoutes.delete('/:id', async (c) => {
   if (!row.manage_token_hash) {
     return c.json({ error: '该旧版脚本未生成作者口令，请通过 /admin 后台删除。' }, 403);
   }
-  if ((await sha256Hex(token)) !== row.manage_token_hash) {
+  if (!(await constantTimeEqual(await sha256Hex(token), row.manage_token_hash))) {
     return c.json({ error: '作者管理口令不正确' }, 403);
   }
 
