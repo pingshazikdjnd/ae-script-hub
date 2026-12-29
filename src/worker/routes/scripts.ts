@@ -39,6 +39,11 @@ import {
 } from '../security.ts';
 import { createZipArchive } from '../zip.ts';
 
+const SCRIPT_MAX_SOURCE_BYTES = 1024 * 1024;
+const SCRIPTS_MAX_BODY_BYTES = 18 * 1024 * 1024;
+const utf8Encoder = new TextEncoder();
+const utf8ByteLength = (str: string) => utf8Encoder.encode(str).byteLength;
+
 const companionUploadSchema = z.object({
   name: z.string().trim().min(1).max(120),
   content: z.string().max(10 * 1024 * 1024),
@@ -51,7 +56,10 @@ const uploadSchema = z.object({
   description: z.string().trim().max(500).optional().default(''),
   author: z.string().trim().max(60).optional().default('Anonymous'),
   filename: z.string().trim().min(1).max(120).optional().default('script.jsx'),
-  source: z.string().min(1, '脚本内容不能为空').max(1024 * 1024, '主脚本不能超过 1MB'),
+  source: z
+    .string()
+    .min(1, '脚本内容不能为空')
+    .refine((val) => utf8ByteLength(val) <= SCRIPT_MAX_SOURCE_BYTES, '主脚本不能超过 1MB'),
   companions: z.array(companionUploadSchema).max(10, '附属文件最多 10 个').optional().default([]),
   turnstileToken: z.string().max(2048).optional(),
 });
@@ -59,12 +67,14 @@ const uploadSchema = z.object({
 const authorUpdateSchema = z.object({
   title: z.string().trim().min(1).max(120).optional(),
   description: z.string().trim().max(500).optional(),
-  source: z.string().min(1).max(1024 * 1024).optional(),
+  source: z
+    .string()
+    .min(1)
+    .refine((val) => utf8ByteLength(val) <= SCRIPT_MAX_SOURCE_BYTES, '主脚本不能超过 1MB')
+    .optional(),
   versionLabel: z.string().trim().max(32).optional(),
   changelog: z.string().trim().max(400).optional(),
 });
-
-const SCRIPTS_MAX_BODY_BYTES = 18 * 1024 * 1024;
 const SAFE_INLINE_ASSET_MIMES = new Set([
   'text/plain',
   'image/png',

@@ -11,10 +11,17 @@ import {
 import {
   checkAdminAuth,
   checkRateLimit,
+  constantTimeEqual,
   getClientIp,
+  InvalidContentLengthError,
+  PayloadTooLargeError,
+  readJsonWithLimit,
   sha256Hex,
+  validateContentLengthHeader,
   verifyTurnstileToken,
 } from '../security.ts';
+
+const FEEDBACK_MAX_BODY_BYTES = 16 * 1024;
 
 const createFeedbackSchema = z.object({
   authorName: z.string().trim().max(40).optional().default('匿名用户'),
@@ -37,7 +44,7 @@ async function canModerateFeedback(
 ): Promise<boolean> {
   const manageToken = req.headers.get('x-manage-token')?.trim();
   if (manageToken && scriptRow?.manage_token_hash) {
-    if ((await sha256Hex(manageToken)) === scriptRow.manage_token_hash) {
+    if (await constantTimeEqual(await sha256Hex(manageToken), scriptRow.manage_token_hash)) {
       return true;
     }
   }
@@ -79,6 +86,18 @@ feedbackRoutes.get('/:id/feedback', async (c) => {
 });
 
 feedbackRoutes.post('/:id/feedback', async (c) => {
+  try {
+    validateContentLengthHeader(c.req.raw, FEEDBACK_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: '请求体过大，反馈内容上限为 16KB' }, 413);
+    }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
+  }
+
   const id = c.req.param('id');
   await ensureSchema(c.env.DB);
 
@@ -102,7 +121,18 @@ feedbackRoutes.post('/:id/feedback', async (c) => {
     );
   }
 
-  const rawBody = await c.req.json().catch(() => null);
+  let rawBody: unknown;
+  try {
+    rawBody = await readJsonWithLimit(c.req.raw, FEEDBACK_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: '请求体过大，反馈内容上限为 16KB' }, 413);
+    }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
+  }
   const parsed = createFeedbackSchema.safeParse(rawBody);
   if (!parsed.success) {
     return c.json({ error: parsed.error.issues[0]?.message || '反馈参数不合法' }, 400);
@@ -176,7 +206,18 @@ feedbackRoutes.patch('/:id/feedback/:feedbackId', async (c) => {
     .first<DbScriptFeedbackRow>();
   if (!existing) return c.json({ error: '反馈记录不存在' }, 404);
 
-  const rawBody = await c.req.json().catch(() => null);
+  let rawBody: unknown;
+  try {
+    rawBody = await readJsonWithLimit(c.req.raw, FEEDBACK_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: '请求体过大，反馈内容上限为 16KB' }, 413);
+    }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
+  }
   const parsed = manageFeedbackSchema.safeParse(rawBody);
   if (!parsed.success) {
     return c.json({ error: parsed.error.issues[0]?.message || '参数不合法' }, 400);

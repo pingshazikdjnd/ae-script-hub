@@ -553,8 +553,11 @@ export async function cleanupPendingVersionSnapshot(
 export async function deleteVfxClipAndFiles(env: Bindings, row: DbVfxClipRow): Promise<void> {
   const keys = [row.r2_key];
   if (row.poster_r2_key) keys.push(row.poster_r2_key);
+  const res = await env.DB.prepare('DELETE FROM vfx_clips WHERE id = ?').bind(row.id).run();
+  if ((res as { success?: unknown } | null | undefined)?.success === false) {
+    throw new Error(`Failed to delete vfx clip ${row.id} from D1`);
+  }
   await Promise.all(keys.map((k) => env.SCRIPTS_BUCKET.delete(k).catch(() => {})));
-  await env.DB.prepare('DELETE FROM vfx_clips WHERE id = ?').bind(row.id).run();
 }
 
 export async function deleteScriptAndFiles(env: Bindings, row: DbScriptRow): Promise<void> {
@@ -573,11 +576,20 @@ export async function deleteScriptAndFiles(env: Bindings, row: DbScriptRow): Pro
   } catch {
     // Non-fatal if versions table empty
   }
+
+  const results = await env.DB.batch([
+    env.DB.prepare('DELETE FROM script_versions WHERE script_id = ?').bind(row.id),
+    env.DB.prepare('DELETE FROM script_feedback WHERE script_id = ?').bind(row.id),
+    env.DB.prepare('DELETE FROM scripts WHERE id = ?').bind(row.id),
+  ]);
+  for (const r of results) {
+    if ((r as { success?: unknown } | null | undefined)?.success === false) {
+      throw new Error(`Failed to delete script ${row.id} records from D1`);
+    }
+  }
+
   await deleteBundleZipCache(env.SCRIPTS_BUCKET, row.id, row.r2_key);
   await Promise.all(
     Array.from(keys).map((k) => env.SCRIPTS_BUCKET.delete(k).catch(() => {})),
   );
-  await env.DB.prepare('DELETE FROM script_versions WHERE script_id = ?').bind(row.id).run().catch(() => {});
-  await env.DB.prepare('DELETE FROM script_feedback WHERE script_id = ?').bind(row.id).run().catch(() => {});
-  await env.DB.prepare('DELETE FROM scripts WHERE id = ?').bind(row.id).run();
 }

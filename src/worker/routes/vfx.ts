@@ -16,6 +16,7 @@ import {
 } from '../db.ts';
 import {
   checkRateLimit,
+  constantTimeEqual,
   generateManageToken,
   getClientIp,
   InvalidContentLengthError,
@@ -471,7 +472,7 @@ vfxRoutes.delete('/:id', async (c) => {
     .bind(id)
     .first<DbVfxClipRow>();
   if (!row) return c.json({ error: '特效短片不存在' }, 404);
-  if (!row.manage_token_hash || (await sha256Hex(token)) !== row.manage_token_hash) {
+  if (!row.manage_token_hash || !(await constantTimeEqual(await sha256Hex(token), row.manage_token_hash))) {
     return c.json({ error: '作者管理口令不正确' }, 403);
   }
 

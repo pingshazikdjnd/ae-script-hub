@@ -6,6 +6,8 @@ import { scanScriptBundle } from '../src/shared/static-scanner.ts';
 import { runWorkersAiAudit } from '../src/worker/ai-auditor.ts';
 import {
   cleanupPendingVersionSnapshot,
+  deleteScriptAndFiles,
+  deleteVfxClipAndFiles,
   ensureSchema,
   getBundleZipCacheKey,
   resetSchemaForTest,
@@ -2246,5 +2248,236 @@ describe('backend security & data consistency regression suite', () => {
       ).c,
     ).toBe(beforeDiagVersions + 2); // Only win-diag-p and win-diag-r remain; pending rollback snapshot cleaned!
     expect(Array.from(hReaudit.r2Store.keys()).sort()).toEqual(keysBeforeDiag);
+  });
+
+  it('bounds feedback body sizes (16KB header & chunked stream), deletes D1 before R2, enforces UTF-8 script limits, and uses constant-time token checks', async () => {
+    const h = createTestHarness();
+
+    // Seed a valid script for feedback / UTF-8 PATCH / deletion tests
+    const uploadOkRes = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'Feedback & Limit Test',
+          filename: 'main.jsx',
+          source: 'var ok = 1;',
+          companions: [{ name: 'helper.js', content: 'export const x = 1;' }],
+        }),
+      }),
+      h.env,
+    );
+    expect(uploadOkRes.status).toBe(201);
+    const { script, manageToken } = (await uploadOkRes.json()) as {
+      script: { id: string };
+      manageToken: string;
+    };
+
+    // 1a. Malformed Content-Length on POST /feedback -> 400
+    const badClFeedback = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': 'not-a-number' },
+        body: JSON.stringify({ content: '正常运行' }),
+      }),
+      h.env,
+    );
+    expect(badClFeedback.status).toBe(400);
+
+    // 1b. Oversized Content-Length header on POST /feedback -> 413 before D1/rate-limit
+    const headerTooBigFeedback = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Content-Length': String(20 * 1024) },
+        body: JSON.stringify({ content: '小请求体但声明超大头' }),
+      }),
+      h.env,
+    );
+    expect(headerTooBigFeedback.status).toBe(413);
+
+    // 1c. Chunked stream > 16KB without Content-Length on POST /feedback -> 413
+    const streamPayload = new TextEncoder().encode(JSON.stringify({ content: 'a'.repeat(17 * 1024) }));
+    const chunkedFeedbackReq = new Request(`https://ae.example.com/api/scripts/${script.id}/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: new ReadableStream<Uint8Array>({
+        start(controller) {
+          const mid = Math.floor(streamPayload.byteLength / 2);
+          controller.enqueue(streamPayload.subarray(0, mid));
+          controller.enqueue(streamPayload.subarray(mid));
+          controller.close();
+        },
+      }),
+      duplex: 'half',
+    } as RequestInit);
+    const streamTooBigFeedback = await app.fetch(chunkedFeedbackReq, h.env);
+    expect(streamTooBigFeedback.status).toBe(413);
+
+    // 2. UTF-8 byte limits on POST /api/scripts and PATCH /api/scripts/:id (400k CJK chars = ~1.2MB UTF-8)
+    const cjkSourceOver1Mb = `//${'汉'.repeat(400000)}`;
+    const cjkUploadRes = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: 'CJK Oversized Upload',
+          filename: 'cjk.jsx',
+          source: cjkSourceOver1Mb,
+        }),
+      }),
+      h.env,
+    );
+    expect(cjkUploadRes.status).toBe(400);
+
+    const cjkPatchRes = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Manage-Token': manageToken },
+        body: JSON.stringify({ source: cjkSourceOver1Mb }),
+      }),
+      h.env,
+    );
+    expect(cjkPatchRes.status).toBe(400);
+
+    // 3a. Feedback creation + PATCH manage token enforcement
+    const createFbRes = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ verdict: 'works', content: 'AE 2025 实测正常' }),
+      }),
+      h.env,
+    );
+    expect(createFbRes.status).toBe(201);
+    const { item: fbItem } = (await createFbRes.json()) as { item: { id: string } };
+
+    const wrongFbPatch = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/feedback/${fbItem.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Manage-Token': 'aesh_wrong_token' },
+        body: JSON.stringify({ isPinned: true, authorReply: '不应该成功' }),
+      }),
+      h.env,
+    );
+    expect(wrongFbPatch.status).toBe(403);
+
+    const rightFbPatch = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/feedback/${fbItem.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Manage-Token': manageToken },
+        body: JSON.stringify({ isPinned: true, authorReply: '感谢反馈' }),
+      }),
+      h.env,
+    );
+    expect(rightFbPatch.status).toBe(200);
+    const patchedFb = (await rightFbPatch.json()) as { item: { isPinned: boolean; authorReply: string } };
+    expect(patchedFb.item.isPinned).toBe(true);
+    expect(patchedFb.item.authorReply).toBe('感谢反馈');
+
+    // 3b. VFX upload + DELETE manage token enforcement (wrong vs right token)
+    const vfxForm = new FormData();
+    vfxForm.append('title', 'VFX Token Delete Test');
+    vfxForm.append('tags', '粒子,光效');
+    vfxForm.append('durationSec', '3');
+    vfxForm.append('video', new File([makeMp4Bytes(64)], 'fx.mp4', { type: 'video/mp4' }));
+    vfxForm.append('poster', new File([makePngBytes()], 'poster.png', { type: 'image/png' }));
+    const vfxUploadRes = await app.fetch(
+      new Request('https://ae.example.com/api/vfx', { method: 'POST', body: vfxForm }),
+      h.env,
+    );
+    expect(vfxUploadRes.status).toBe(201);
+    const vfxCreated = (await vfxUploadRes.json()) as {
+      clip: { id: string };
+      manageToken: string;
+    };
+
+    const wrongVfxDel = await app.fetch(
+      new Request(`https://ae.example.com/api/vfx/${vfxCreated.clip.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Manage-Token': 'aesh_wrong_vfx' },
+      }),
+      h.env,
+    );
+    expect(wrongVfxDel.status).toBe(403);
+
+    // 4a. deleteVfxClipAndFiles preserves R2 objects when D1 DELETE throws, then deletes both on success
+    const vfxRow = h.rawDb
+      .prepare('SELECT * FROM vfx_clips WHERE id = ?')
+      .get(vfxCreated.clip.id) as unknown as DbVfxClipRow;
+    expect(h.r2Store.has(vfxRow.r2_key)).toBe(true);
+    expect(h.r2Store.has(vfxRow.poster_r2_key!)).toBe(true);
+
+    h.setSqlHook((sql) => {
+      if (sql.startsWith('DELETE FROM vfx_clips')) {
+        throw new Error('simulated D1 delete failure on vfx_clips');
+      }
+    });
+    await expect(deleteVfxClipAndFiles(h.env, vfxRow)).rejects.toThrow('simulated D1 delete failure');
+    h.setSqlHook(null);
+    expect(h.r2Store.has(vfxRow.r2_key)).toBe(true);
+    expect(h.r2Store.has(vfxRow.poster_r2_key!)).toBe(true);
+
+    // Now delete with valid token through route
+    const rightVfxDel = await app.fetch(
+      new Request(`https://ae.example.com/api/vfx/${vfxCreated.clip.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Manage-Token': vfxCreated.manageToken },
+      }),
+      h.env,
+    );
+    expect(rightVfxDel.status).toBe(200);
+    expect(h.r2Store.has(vfxRow.r2_key)).toBe(false);
+    expect(h.r2Store.has(vfxRow.poster_r2_key!)).toBe(false);
+    expect(h.rawDb.prepare('SELECT * FROM vfx_clips WHERE id = ?').get(vfxRow.id)).toBeUndefined();
+
+    // 4b. deleteScriptAndFiles preserves R2 objects & zip cache when D1 batch fails, then deletes D1 + R2 completely on success
+    const scriptRow = h.rawDb
+      .prepare('SELECT * FROM scripts WHERE id = ?')
+      .get(script.id) as unknown as DbScriptRow;
+    const zipCacheKey = getBundleZipCacheKey(scriptRow.id, scriptRow.r2_key);
+    await h.env.SCRIPTS_BUCKET.put(zipCacheKey, new Uint8Array([1, 2, 3]));
+    const scriptR2Keys = Array.from(h.r2Store.keys()).filter((k) => k.startsWith(`scripts/${scriptRow.id}/`));
+    expect(scriptR2Keys.length).toBeGreaterThanOrEqual(4); // entry, companion, version, zip cache
+
+    const failScriptEnv: Bindings = {
+      ...h.env,
+      DB: {
+        ...h.env.DB,
+        async batch(stmts: D1PreparedStatement[]) {
+          h.rawDb.exec('BEGIN');
+          try {
+            const out = [];
+            for (const s of stmts) out.push(await s.run());
+            h.rawDb.exec('COMMIT');
+            return out;
+          } catch (err) {
+            h.rawDb.exec('ROLLBACK');
+            throw err;
+          }
+        },
+      } as unknown as D1Database,
+    };
+    h.setSqlHook((sql) => {
+      if (sql.startsWith('DELETE FROM scripts')) {
+        throw new Error('simulated D1 delete failure on scripts');
+      }
+    });
+    await expect(deleteScriptAndFiles(failScriptEnv, scriptRow)).rejects.toThrow('simulated D1 delete failure');
+    h.setSqlHook(null);
+    for (const k of scriptR2Keys) {
+      expect(h.r2Store.has(k)).toBe(true);
+    }
+
+    await deleteScriptAndFiles(h.env, scriptRow);
+    for (const k of scriptR2Keys) {
+      expect(h.r2Store.has(k)).toBe(false);
+    }
+    expect(h.rawDb.prepare('SELECT * FROM scripts WHERE id = ?').get(scriptRow.id)).toBeUndefined();
+    expect(
+      (h.rawDb.prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?').get(scriptRow.id) as { c: number }).c,
+    ).toBe(0);
+    expect(
+      (h.rawDb.prepare('SELECT COUNT(*) as c FROM script_feedback WHERE script_id = ?').get(scriptRow.id) as { c: number }).c,
+    ).toBe(0);
   });
 });

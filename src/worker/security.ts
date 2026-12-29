@@ -89,6 +89,7 @@ export async function verifyTurnstileToken(
     return { ok: false, error: '请先完成 Cloudflare Turnstile 人机验证后再提交。' };
   }
 
+  let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     const form = new URLSearchParams();
     form.set('secret', secretKey.trim());
@@ -97,10 +98,23 @@ export async function verifyTurnstileToken(
       form.set('remoteip', ip);
     }
 
+    let signal: AbortSignal | undefined;
+    if (typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') {
+      signal = AbortSignal.timeout(5000);
+    } else if (typeof AbortController !== 'undefined') {
+      const controller = new AbortController();
+      signal = controller.signal;
+      timer = setTimeout(() => controller.abort(), 5000);
+    }
+
     const res = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
       method: 'POST',
       body: form,
+      ...(signal ? { signal } : {}),
     });
+    if (!res.ok) {
+      return { ok: false, error: '人机验证服务响应异常，请稍后重试。' };
+    }
     const data = (await res.json()) as { success?: boolean; 'error-codes'?: string[] };
     if (data.success) return { ok: true };
     return {
@@ -109,6 +123,8 @@ export async function verifyTurnstileToken(
     };
   } catch {
     return { ok: false, error: '无法连接 Cloudflare Turnstile 校验服务，请稍后重试。' };
+  } finally {
+    if (timer !== null) clearTimeout(timer);
   }
 }
 

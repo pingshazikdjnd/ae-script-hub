@@ -8,6 +8,7 @@ import {
   generateManageToken,
   sha256Hex,
   verifyCloudflareAccessJwt,
+  verifyTurnstileToken,
 } from '../src/worker/security.ts';
 
 const require = createRequire(import.meta.url);
@@ -402,5 +403,45 @@ describe('worker security primitives', () => {
     );
     expect(results.filter((r) => r.allowed)).toHaveLength(5);
     expect(results.filter((r) => !r.allowed)).toHaveLength(5);
+  });
+
+  it('handles Turnstile non-OK HTTP status and timeout aborts safely', async () => {
+    // 1. Upstream HTTP 503 returns clean failure without attempting JSON parse
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        expect(init?.signal).toBeDefined();
+        return new Response('Service Unavailable', { status: 503 });
+      }),
+    );
+    const res503 = await verifyTurnstileToken('secret-key', 'tok-123', '203.0.113.1');
+    expect(res503.ok).toBe(false);
+    expect(res503.error).toContain('响应异常');
+
+    // 2. Fallback AbortController + 5000ms timer aborts slow upstream requests cleanly
+    vi.useFakeTimers();
+    const origAbortSignal = globalThis.AbortSignal;
+    try {
+      vi.stubGlobal('AbortSignal', undefined as unknown as typeof AbortSignal);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
+          return new Promise<Response>((_resolve, reject) => {
+            expect(init?.signal).toBeDefined();
+            init?.signal?.addEventListener('abort', () => {
+              reject(new DOMException('The operation was aborted', 'AbortError'));
+            });
+          });
+        }),
+      );
+      const pending = verifyTurnstileToken('secret-key', 'tok-timeout', '203.0.113.2');
+      await vi.advanceTimersByTimeAsync(5000);
+      const timeoutRes = await pending;
+      expect(timeoutRes.ok).toBe(false);
+      expect(timeoutRes.error).toContain('无法连接 Cloudflare Turnstile');
+    } finally {
+      vi.stubGlobal('AbortSignal', origAbortSignal);
+      vi.useRealTimers();
+    }
   });
 });
