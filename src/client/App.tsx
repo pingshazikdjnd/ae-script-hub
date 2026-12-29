@@ -285,20 +285,32 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     if (activeScript.status !== 'auditing' || activeScript.isSample) return;
+    let disposed = false;
+    const targetId = activeScript.id;
+    const controller = new AbortController();
+
     const timer = setInterval(async () => {
       try {
-        const res = await fetch(`/api/scripts/${encodeURIComponent(activeScript.id)}`);
-        if (!res.ok) return;
+        const res = await fetch(`/api/scripts/${encodeURIComponent(targetId)}`, {
+          signal: controller.signal,
+        });
+        if (!res.ok || disposed || activeScriptIdRef.current !== targetId) return;
         const data = (await res.json()) as { script: ScriptDetail };
+        if (disposed || activeScriptIdRef.current !== targetId) return;
         if (data.script.status !== 'auditing') {
+          activeScriptIdRef.current = data.script.id;
           setActiveScript(data.script);
           void fetchScriptsList();
         }
       } catch {
-        // Retry next tick
+        // Retry next tick unless cancelled
       }
     }, 1500);
-    return () => clearInterval(timer);
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      controller.abort();
+    };
   }, [activeScript.id, activeScript.status, activeScript.isSample, fetchScriptsList]);
 
   const handleUiEvent = useCallback(async (event: UIEventPayload) => {
@@ -314,8 +326,15 @@ export const App: React.FC = () => {
     setReauditError(null);
     try {
       const token = getLocalManageToken(targetId);
+      let adminKey = '';
+      try {
+        adminKey = sessionStorage.getItem('aesh_admin_key')?.trim() || '';
+      } catch {
+        adminKey = '';
+      }
       const headers: Record<string, string> = {};
       if (token) headers['X-Manage-Token'] = token;
+      if (adminKey) headers['X-Admin-Key'] = adminKey;
 
       const res = await fetch(`/api/scripts/${encodeURIComponent(targetId)}/reaudit`, {
         method: 'POST',

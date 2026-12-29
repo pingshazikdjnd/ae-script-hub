@@ -315,18 +315,16 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
   }
 
   if (Number(updateResult.meta?.changes ?? 0) === 0) {
+    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
     const latestRow = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
       .bind(id)
       .first<{ status: string }>();
     if (!latestRow) {
-      await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
       return c.json({ error: '脚本不存在' }, 404);
     }
     if (latestRow.status === 'rejected') {
-      await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
       return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
     }
-    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
     return c.json({ error: '检测到并发版本更新，当前已有更新版本生效，请刷新后重试。' }, 409);
   }
 

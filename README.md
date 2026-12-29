@@ -61,7 +61,9 @@ pnpm run build
 4. **绑定 GitHub 自动部署（Workers Builds）**：
    - 在 Cloudflare Dashboard → *Workers & Pages* → *Create* → *Connect to Git* 选择本仓库。
    - 构建命令（Build command）：`pnpm run build`
-   - 部署命令（Deploy command）：`pnpm run db:migrate:remote && pnpm exec wrangler deploy`（若未在 CI 授权 D1 迁移，请在合并/部署新版本前手动执行一次 `pnpm run db:migrate:remote`）。
+   - 部署命令（Deploy command）二选一：
+     - **方案 A（CI 已授权 D1 迁移权限）**：`pnpm run db:migrate:remote && pnpm exec wrangler deploy`
+     - **方案 B（手动执行迁移）**：合并/发布新版本前在本地手动执行一次 `pnpm run db:migrate:remote`，CI 部署命令仅配置 `pnpm exec wrangler deploy`。
    - 以后每次 `git push` 到 `main` 分支都会自动构建并部署到全球边缘节点。
 
 ## 公网安全配置（推荐上线前完成）

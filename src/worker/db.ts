@@ -394,7 +394,9 @@ export function rowToRecord(row: DbScriptRow): ScriptRecord {
   const rawAi = row.ai_audit_json ? safeJsonParse<AiAuditResult | null>(row.ai_audit_json, null) : null;
   const aiAudit = rawAi && typeof rawAi === 'object' ? rawAi : null;
   const rawTags = safeJsonParse<unknown>(row.tags_json, []);
-  const tags = Array.isArray(rawTags) ? rawTags.map(String) : [];
+  const tags = Array.isArray(rawTags)
+    ? rawTags.filter((t): t is string => typeof t === 'string')
+    : [];
   const rawFiles = safeJsonParse<unknown>(row.files_json, []);
   const files = Array.isArray(rawFiles) ? (rawFiles as BundleFileMeta[]) : [];
 
@@ -434,14 +436,26 @@ export function rowToRecord(row: DbScriptRow): ScriptRecord {
 
 export function sanitizeFilename(name: string, enforceJsx = false): string {
   const base = (name || '').split(/[\\/]/).pop() || '';
-  const cleaned = base
+  const raw = base
     .replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_')
-    .replace(/^\.+/, '')
-    .slice(0, 80);
-  if (!cleaned || cleaned === '.' || cleaned === '..') {
+    .replace(/^\.+/, '');
+  if (!raw || raw === '.' || raw === '..') {
     return enforceJsx ? 'script.jsx' : 'asset.bin';
   }
-  if (enforceJsx && !/\.(jsx|jsxbin|js)$/i.test(cleaned)) return `${cleaned}.jsx`;
+  let cleaned = raw;
+  if (raw.length > 80) {
+    const dotIdx = raw.lastIndexOf('.');
+    const ext = dotIdx > 0 ? raw.slice(dotIdx) : '';
+    if (/^\.[a-zA-Z0-9]{1,10}$/.test(ext)) {
+      const stemMax = 80 - ext.length;
+      cleaned = `${raw.slice(0, stemMax)}${ext}`;
+    } else {
+      cleaned = raw.slice(0, 80);
+    }
+  }
+  if (enforceJsx && !/\.(jsx|jsxbin|js)$/i.test(cleaned)) {
+    cleaned = `${cleaned.slice(0, 76)}.jsx`;
+  }
   return cleaned;
 }
 
@@ -487,12 +501,10 @@ export function feedbackRowToRecord(row: DbScriptFeedbackRow): ScriptFeedbackRec
 }
 
 export function vfxRowToRecord(row: DbVfxClipRow): VfxClipRecord {
-  let tags: string[] = [];
-  try {
-    tags = JSON.parse(row.tags_json || '[]') as string[];
-  } catch {
-    tags = [];
-  }
+  const rawTags = safeJsonParse<unknown>(row.tags_json, []);
+  const tags = Array.isArray(rawTags)
+    ? rawTags.filter((t): t is string => typeof t === 'string')
+    : [];
   return {
     id: row.id,
     title: row.title,
@@ -505,7 +517,7 @@ export function vfxRowToRecord(row: DbVfxClipRow): VfxClipRecord {
     width: Number(row.width ?? 1920),
     height: Number(row.height ?? 1080),
     blendHint: row.blend_hint || 'screen_add',
-    tags: Array.isArray(tags) ? tags : [],
+    tags,
     hasPoster: Boolean(row.poster_r2_key),
     status: row.status || 'published',
     downloadsCount: Number(row.downloads_count ?? 0),

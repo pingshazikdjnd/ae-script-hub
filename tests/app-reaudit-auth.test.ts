@@ -213,6 +213,7 @@ async function flushMicrotasks(): Promise<void> {
 
 describe('App reaudit X-Manage-Token & auth error handling contract', () => {
   afterEach(() => {
+    vi.useRealTimers();
     unmountApp();
     vi.unstubAllGlobals();
   });
@@ -371,5 +372,115 @@ describe('App reaudit X-Manage-Token & auth error handling contract', () => {
     tree = renderApp();
     expect(findVNode(tree, (n) => n.type === SecurityReportPanel)?.props.reauditing).toBe(false);
     expect(findVNode(tree, (n) => n.type === ScriptSidebar)?.props.selectedId).toBe('remote-1');
+  });
+
+  it('sends saved aesh_admin_key from sessionStorage and prevents stale auditing polling from corrupting activeScriptIdRef', async () => {
+    vi.useFakeTimers();
+    const auditingA = {
+      ...SAMPLE_SCRIPTS[0],
+      id: 'audit-a',
+      title: 'Auditing A',
+      filename: 'audit-a.jsx',
+      source: 'var a = 1;',
+      status: 'auditing' as const,
+      isSample: false,
+      files: [],
+    };
+    const publishedB = {
+      ...SAMPLE_SCRIPTS[1],
+      id: 'script-b',
+      title: 'Script B',
+      filename: 'script-b.jsx',
+      source: 'var b = 2;',
+      status: 'published' as const,
+      isSample: false,
+      files: [],
+    };
+
+    let fetchACount = 0;
+    let resolvePendingPollA!: (res: Response) => void;
+    const pendingPollA = new Promise<Response>((resolve) => {
+      resolvePendingPollA = resolve;
+    });
+    const sentReauditHeaders: Array<Record<string, string>> = [];
+
+    vi.stubGlobal('window', {
+      location: { pathname: '/s/audit-a', origin: 'https://ae.example.com' },
+      history: { pushState: vi.fn() },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal('localStorage', {
+      getItem: () => null,
+      setItem: vi.fn(),
+    });
+    vi.stubGlobal('sessionStorage', {
+      getItem: (k: string) => (k === 'aesh_admin_key' ? 'saved-admin-secret' : null),
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = typeof input === 'string' ? input : String(input);
+        if (url === '/api/scripts/audit-a') {
+          fetchACount++;
+          if (fetchACount === 1) {
+            return new Response(JSON.stringify({ script: auditingA }), { status: 200 });
+          }
+          return pendingPollA;
+        }
+        if (url === '/api/scripts/script-b') {
+          return new Response(JSON.stringify({ script: publishedB }), { status: 200 });
+        }
+        if (url === '/api/scripts/script-b/reaudit') {
+          sentReauditHeaders.push((init?.headers as Record<string, string>) ?? {});
+          return new Response(
+            JSON.stringify({ script: { ...publishedB, title: 'Script B Reaudited' } }),
+            { status: 200 },
+          );
+        }
+        if (url === '/api/scripts') {
+          return new Response(JSON.stringify({ scripts: [auditingA, publishedB] }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }),
+    );
+
+    let tree = renderApp();
+    await flushMicrotasks();
+    tree = renderApp(); // Mount auditing polling interval for audit-a
+
+    // Advance 1500ms so poll #1 for audit-a starts and remains pending
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(fetchACount).toBe(2);
+
+    // Switch to script-b while audit-a's poll is still in flight
+    (findVNode(tree, (n) => n.type === ScriptSidebar)!.props.onSelect as (id: string) => void)(
+      'script-b',
+    );
+    await flushMicrotasks();
+    tree = renderApp();
+
+    // Now resolve the stale poll from audit-a (simulating response arriving despite cleanup)
+    resolvePendingPollA(
+      new Response(JSON.stringify({ script: { ...auditingA, status: 'published' } }), { status: 200 }),
+    );
+    await flushMicrotasks();
+    tree = renderApp();
+
+    // Switch to security tab and verify script-b remains active AND reaudit sends X-Admin-Key cleanly
+    const secTabBtn = findVNode(
+      tree,
+      (n) => n.type === 'button' && JSON.stringify(n.props.children).includes('安全与 Workers AI 审毒'),
+    );
+    (secTabBtn!.props.onClick as () => void)();
+    tree = renderApp();
+    (findVNode(tree, (n) => n.type === SecurityReportPanel)!.props.onReaudit as () => void)();
+    await flushMicrotasks();
+    tree = renderApp();
+
+    expect(sentReauditHeaders).toHaveLength(1);
+    expect(sentReauditHeaders[0]['X-Admin-Key']).toBe('saved-admin-secret');
+    expect(findVNode(tree, (n) => n.type === ScriptSidebar)?.props.selectedId).toBe('script-b');
+    expect(findVNode(tree, (n) => n.type === SecurityReportPanel)?.props.reauditing).toBe(false);
   });
 });

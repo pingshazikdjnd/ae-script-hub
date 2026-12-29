@@ -230,7 +230,7 @@ vfxRoutes.post('/', async (c) => {
       ? new Uint8Array(await videoEntry.slice(0, 16).arrayBuffer())
       : new Uint8Array(await videoEntry.arrayBuffer()).subarray(0, 16);
   const detectedContainer = detectVideoContainer(headSlice);
-  const expectsWebm = /\.webm$/i.test(safeName);
+  const expectsWebm = /\.webm$/i.test(safeName) || /\.webm$/i.test(videoEntry.name.trim());
   if (!detectedContainer || (expectsWebm ? detectedContainer !== 'webm' : detectedContainer !== 'mp4_mov')) {
     return c.json({ error: '视频文件头魔数校验失败，请上传有效的 MP4 / MOV / WebM 视频文件' }, 400);
   }
@@ -385,7 +385,8 @@ vfxRoutes.get('/:id/poster', async (c) => {
   }
   const obj = await c.env.SCRIPTS_BUCKET.get(row.poster_r2_key);
   if (!obj) return c.notFound();
-  const storedMime = (obj.httpMetadata?.contentType || '').split(';')[0].trim().toLowerCase();
+  const rawStoredMime = (obj.httpMetadata?.contentType || '').split(';')[0].trim().toLowerCase();
+  const storedMime = rawStoredMime === 'image/jpg' ? 'image/jpeg' : rawStoredMime;
   if (storedMime && !ALLOWED_POSTER_MIMES.has(storedMime)) {
     return new Response(null, {
       status: 415,

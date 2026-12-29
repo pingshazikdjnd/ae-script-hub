@@ -11,8 +11,10 @@ import {
   resetSchemaForTest,
   rowToRecord,
   sanitizeFilename,
+  vfxRowToRecord,
   type Bindings,
   type DbScriptRow,
+  type DbVfxClipRow,
 } from '../src/worker/db.ts';
 import app from '../src/worker/index.ts';
 
@@ -2052,5 +2054,197 @@ describe('backend security & data consistency regression suite', () => {
       expect(postRow.status).toBe('published');
       expect(postRow.ai_audit_json).not.toContain('Stale Flagged Audit Should Not Persist');
     }
+
+    // 7. Round-3 CodeRabbit fixes regression checks:
+    // (a) rowToRecord & vfxRowToRecord filter non-string tags cleanly without throwing on {"toString":null}
+    const malformedTagScript = rowToRecord({
+      id: 'tag-bad-1',
+      title: 'TagBad',
+      description: '',
+      author: 'A',
+      filename: 'tagbad.jsx',
+      r2_key: 'scripts/tag-bad-1/tagbad.jsx',
+      byte_size: 10,
+      tags_json: JSON.stringify([{ toString: null }, 123, 'ValidTag']),
+      status: 'published',
+      risk_level: 'low',
+      static_report_json: '{}',
+      ai_audit_json: null,
+      files_json: '[]',
+      has_script_ui: 0,
+      has_comp_preview: 0,
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+    });
+    expect(malformedTagScript.tags).toEqual(['ValidTag']);
+
+    const malformedTagVfx = vfxRowToRecord({
+      id: 'vfx-tag-bad-1',
+      title: 'VfxTagBad',
+      description: '',
+      author: 'A',
+      filename: 'fx.mp4',
+      mime_type: 'video/mp4',
+      r2_key: 'vfx/vfx-tag-bad-1/fx.mp4',
+      poster_r2_key: null,
+      byte_size: 10,
+      duration_sec: 2,
+      width: 640,
+      height: 360,
+      blend_hint: 'screen_add',
+      tags_json: JSON.stringify([{ toString: null }, null, 'Glow']),
+      status: 'published',
+      downloads_count: 0,
+      likes_count: 0,
+      created_at: '2026-01-01T00:00:00.000Z',
+      updated_at: '2026-01-01T00:00:00.000Z',
+    } as DbVfxClipRow);
+    expect(malformedTagVfx.tags).toEqual(['Glow']);
+
+    // (b) sanitizeFilename preserves short extensions >80 chars & VFX WebM upload with 85-char name + legacy image/jpg poster
+    const longWebmName = `${'x'.repeat(80)}.webm`;
+    const sanitizedLong = sanitizeFilename(longWebmName, false);
+    expect(sanitizedLong.length).toBeLessThanOrEqual(80);
+    expect(sanitizedLong.endsWith('.webm')).toBe(true);
+
+    const webmHead = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const longWebmForm = new FormData();
+    longWebmForm.set('title', 'Long WebM Name');
+    longWebmForm.set('author', 'Tester');
+    longWebmForm.set('tags', 'Glow');
+    longWebmForm.set('durationSec', '3');
+    longWebmForm.set('width', '640');
+    longWebmForm.set('height', '360');
+    longWebmForm.set('video', new File([webmHead], longWebmName, { type: 'video/webm' }));
+    const longWebmRes = await app.fetch(
+      new Request('https://ae.example.com/api/vfx', { method: 'POST', body: longWebmForm }),
+      hReaudit.env,
+    );
+    expect(longWebmRes.status).toBe(201);
+    const { clip: longWebmClip } = (await longWebmRes.json()) as {
+      clip: { id: string; filename: string; mimeType: string };
+    };
+    expect(longWebmClip.filename.endsWith('.webm')).toBe(true);
+    expect(longWebmClip.mimeType).toBe('video/webm');
+
+    // Legacy stored image/jpg poster normalizes to image/jpeg (never 415)
+    await hReaudit.env.SCRIPTS_BUCKET.put('vfx/legacy-jpg/poster.jpg', new Uint8Array([0xff, 0xd8, 0xff, 0xe0]), {
+      httpMetadata: { contentType: 'image/jpg' },
+    });
+    hReaudit.rawDb
+      .prepare(
+        `INSERT INTO vfx_clips (id, title, filename, r2_key, poster_r2_key, status, created_at, updated_at)
+         VALUES ('legacy-jpg', 'Legacy JPG', 'a.mp4', 'vfx/legacy-jpg/a.mp4', 'vfx/legacy-jpg/poster.jpg', 'published', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')`,
+      )
+      .run();
+    const legacyPosterRes = await app.fetch(
+      new Request('https://ae.example.com/api/vfx/legacy-jpg/poster'),
+      hReaudit.env,
+    );
+    expect(legacyPosterRes.status).toBe(200);
+    expect(legacyPosterRes.headers.get('content-type')).toBe('image/jpeg');
+    expect(legacyPosterRes.headers.get('x-content-type-options')).toBe('nosniff');
+
+    // (c) /api/audit/preview enforces UTF-8 byte limits (rejects 400k CJK chars > 1MB even though < 1M UTF-16 length)
+    const cjkSourceOver1Mb = `//${'汉'.repeat(400000)}`; // 1,200,002 UTF-8 bytes
+    const cjkPreviewRes = await app.fetch(
+      new Request('https://ae.example.com/api/audit/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: cjkSourceOver1Mb }),
+      }),
+      hReaudit.env,
+    );
+    expect(cjkPreviewRes.status).toBe(400);
+
+    // Companion > 1MB UTF-8 bytes is also rejected cleanly
+    const cjkCompPreviewRes = await app.fetch(
+      new Request('https://ae.example.com/api/audit/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'var a = 1;',
+          companions: [{ name: 'cjk.js', source: `//${'汉'.repeat(350000)}` }],
+        }),
+      }),
+      hReaudit.env,
+    );
+    expect(cjkCompPreviewRes.status).toBe(400);
+
+    // (d) 0-row UPDATE cleans up pending version snapshot even if diagnostic status query throws
+    const beforeDiagVersions = (
+      hReaudit.rawDb.prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?').get(seeded.id) as {
+        c: number;
+      }
+    ).c;
+    const keysBeforeDiag = Array.from(hReaudit.r2Store.keys()).sort();
+
+    let triggeredDiagFailPatch = false;
+    hReaudit.setSqlHook((sql) => {
+      if (!triggeredDiagFailPatch && sql.includes('UPDATE scripts') && sql.includes('MAX(version_number)')) {
+        triggeredDiagFailPatch = true;
+        hReaudit.rawDb
+          .prepare(
+            `INSERT INTO script_versions (id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at)
+             VALUES ('win-diag-p', ?, 500, 'v500', '', 'vguard.jsx', 'win-diag-p-k', 5, 'low', '2026-01-10T00:00:00Z')`,
+          )
+          .run(seeded.id);
+      } else if (triggeredDiagFailPatch && sql === 'SELECT status FROM scripts WHERE id = ?') {
+        throw new Error('simulated diagnostic select failure');
+      }
+    });
+    const diagFailPatchRes = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${seeded.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Manage-Token': seedToken },
+        body: JSON.stringify({ source: 'var diagPatch = 1;' }),
+      }),
+      hReaudit.env,
+    );
+    hReaudit.setSqlHook(null);
+    expect(diagFailPatchRes.status).toBe(500);
+    expect(
+      (
+        hReaudit.rawDb
+          .prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?')
+          .get(seeded.id) as { c: number }
+      ).c,
+    ).toBe(beforeDiagVersions + 1); // Only win-diag-p remains; pending PATCH snapshot cleaned!
+    expect(Array.from(hReaudit.r2Store.keys()).sort()).toEqual(keysBeforeDiag);
+
+    const v1SeedRow = hReaudit.rawDb
+      .prepare('SELECT id FROM script_versions WHERE script_id = ? AND version_number = 1')
+      .get(seeded.id) as { id: string };
+    let triggeredDiagFailRb = false;
+    hReaudit.setSqlHook((sql) => {
+      if (!triggeredDiagFailRb && sql.includes('UPDATE scripts') && sql.includes('MAX(version_number)')) {
+        triggeredDiagFailRb = true;
+        hReaudit.rawDb
+          .prepare(
+            `INSERT INTO script_versions (id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at)
+             VALUES ('win-diag-r', ?, 502, 'v502', '', 'vguard.jsx', 'win-diag-r-k', 5, 'low', '2026-01-11T00:00:00Z')`,
+          )
+          .run(seeded.id);
+      } else if (triggeredDiagFailRb && sql === 'SELECT status FROM scripts WHERE id = ?') {
+        throw new Error('simulated diagnostic select failure on rollback');
+      }
+    });
+    const diagFailRbRes = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${seeded.id}/versions/${v1SeedRow.id}/rollback`, {
+        method: 'POST',
+        headers: { 'X-Manage-Token': seedToken },
+      }),
+      hReaudit.env,
+    );
+    hReaudit.setSqlHook(null);
+    expect(diagFailRbRes.status).toBe(500);
+    expect(
+      (
+        hReaudit.rawDb
+          .prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?')
+          .get(seeded.id) as { c: number }
+      ).c,
+    ).toBe(beforeDiagVersions + 2); // Only win-diag-p and win-diag-r remain; pending rollback snapshot cleaned!
+    expect(Array.from(hReaudit.r2Store.keys()).sort()).toEqual(keysBeforeDiag);
   });
 });

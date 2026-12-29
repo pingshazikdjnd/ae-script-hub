@@ -25,16 +25,26 @@ import {
   validateContentLengthHeader,
 } from './security.ts';
 
+const AUDIT_PREVIEW_MAX_FILE_BYTES = 1024 * 1024;
 const AUDIT_PREVIEW_MAX_BODY_BYTES = 2 * 1024 * 1024;
+const textEncoder = new TextEncoder();
+const utf8ByteLength = (str: string) => textEncoder.encode(str).byteLength;
 
 const auditPreviewSchema = z.object({
-  source: z.string().max(1024 * 1024, '主脚本不能超过 1MB'),
+  source: z
+    .string()
+    .refine((val) => utf8ByteLength(val) <= AUDIT_PREVIEW_MAX_FILE_BYTES, '主脚本不能超过 1MB'),
   filename: z.string().trim().min(1).max(120).optional().default('script.jsx'),
   companions: z
     .array(
       z.object({
         name: z.string().trim().min(1).max(120),
-        source: z.string().max(1024 * 1024),
+        source: z
+          .string()
+          .refine(
+            (val) => utf8ByteLength(val) <= AUDIT_PREVIEW_MAX_FILE_BYTES,
+            '单个附属文件不能超过 1MB',
+          ),
       }),
     )
     .max(10, '附属文件最多 10 个')
@@ -117,10 +127,10 @@ app.post('/api/audit/preview', async (c) => {
     return c.json({ error: parsed.error.issues[0]?.message || '预检参数不合法' }, 400);
   }
 
-  const totalChars =
-    parsed.data.source.length +
-    parsed.data.companions.reduce((sum, item) => sum + item.source.length, 0);
-  if (totalChars > AUDIT_PREVIEW_MAX_BODY_BYTES) {
+  const totalBytes =
+    utf8ByteLength(parsed.data.source) +
+    parsed.data.companions.reduce((sum, item) => sum + utf8ByteLength(item.source), 0);
+  if (totalBytes > AUDIT_PREVIEW_MAX_BODY_BYTES) {
     return c.json({ error: '代码总长度超出 2MB 上限' }, 413);
   }
 
