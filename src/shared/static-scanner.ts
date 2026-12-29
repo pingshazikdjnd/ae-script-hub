@@ -1562,7 +1562,7 @@ function scanRegexMatches(
 }
 
 const FILE_REMOVE_RECEIVER_RE =
-  /(?:^|[._])(?:file|folder|dir|tmp|temp|job|out|output|log|path)(?:$|[._0-9])|(?:File|Folder|Dir|Tmp|Temp|Path)$/;
+  /(?:^|[._])(?:file|folder|dir|tmp|temp|job|out|output|log|path)(?:$|[._0-9])|(?:file|folder|dir|tmp|temp|path)[0-9]*$/i;
 
 export interface CompanionJsInput {
   name: string;
@@ -1660,19 +1660,46 @@ export function scanScriptBundle(
     ]);
     const callSystemAliases = new Set<string>();
     const fileVarBindings = new Set<BindingKey>();
+    const isFileOrFolderHandleExpr = (expr: unknown): boolean => {
+      if (!expr || typeof expr !== 'object') return false;
+      const obj = expr as Record<string, unknown>;
+      if (obj.type === 'Identifier') {
+        const k = entryIdentKeyMap.get(obj);
+        return Boolean(k && fileVarBindings.has(k));
+      }
+      if (obj.type === 'NewExpression' || obj.type === 'CallExpression') {
+        const ctor = memberPath(obj.callee);
+        if (ctor === 'File' || ctor === 'Folder' || /(^|\.)(File|Folder)$/.test(ctor)) {
+          return true;
+        }
+        if (
+          obj.type === 'CallExpression' &&
+          (/(^|\.)(?:File|Folder)\.(?:openDialog|saveDialog|selectDialog|getFiles)$/i.test(ctor) ||
+            /(^|\.)(?:openDlg|saveDlg|selectDlg)$/i.test(ctor))
+        ) {
+          return true;
+        }
+        return false;
+      }
+      if (obj.type === 'MemberExpression') {
+        const p = memberPath(obj);
+        return (
+          /(^|\.)(?:File|Folder)\.(?:temp|desktop|myDocuments|startup|current|userData|appData|commonFiles|system|trash|fs)$/i.test(
+            p,
+          ) || /(^|\.)project\.file$/i.test(p)
+        );
+      }
+      return false;
+    };
     walkAst(ast, (n) => {
       if (n.type === 'VariableDeclarator' && n.id && (n.id as Record<string, unknown>).type === 'Identifier' && n.init) {
         const name = String((n.id as Record<string, unknown>).name ?? '');
         const target = memberPath(n.init);
         if (systemAliases.has(target) || ENTRY_SYSTEM_MEMBER_RE.test(target)) systemAliases.add(name);
         if (/(^|\.)callSystem$/i.test(target) || callSystemAliases.has(target)) callSystemAliases.add(name);
-        const initObj = n.init as Record<string, unknown>;
-        if (initObj.type === 'NewExpression' || initObj.type === 'CallExpression') {
-          const ctor = memberPath(initObj.callee);
-          if (ctor === 'File' || ctor === 'Folder' || /(^|\.)(File|Folder)$/.test(ctor)) {
-            const k = entryIdentKeyMap.get(n.id);
-            if (k) fileVarBindings.add(k);
-          }
+        if (isFileOrFolderHandleExpr(n.init)) {
+          const k = entryIdentKeyMap.get(n.id);
+          if (k) fileVarBindings.add(k);
         }
       } else if (
         n.type === 'AssignmentExpression' &&
@@ -1684,13 +1711,9 @@ export function scanScriptBundle(
         const target = memberPath(n.right);
         if (systemAliases.has(target) || ENTRY_SYSTEM_MEMBER_RE.test(target)) systemAliases.add(name);
         if (/(^|\.)callSystem$/i.test(target) || callSystemAliases.has(target)) callSystemAliases.add(name);
-        const rightObj = n.right as Record<string, unknown>;
-        if (rightObj.type === 'NewExpression' || rightObj.type === 'CallExpression') {
-          const ctor = memberPath(rightObj.callee);
-          if (ctor === 'File' || ctor === 'Folder' || /(^|\.)(File|Folder)$/.test(ctor)) {
-            const k = entryIdentKeyMap.get(n.left);
-            if (k) fileVarBindings.add(k);
-          }
+        if (isFileOrFolderHandleExpr(n.right)) {
+          const k = entryIdentKeyMap.get(n.left);
+          if (k) fileVarBindings.add(k);
         }
       }
     });
@@ -1877,7 +1900,11 @@ export function scanScriptBundle(
           const receiver = calleePath.replace(/\.remove$/i, '');
           const recvObj = calleeNode?.type === 'MemberExpression' ? calleeNode.object : undefined;
           const recvKey = recvObj && typeof recvObj === 'object' ? entryIdentKeyMap.get(recvObj) : undefined;
-          if ((recvKey && fileVarBindings.has(recvKey)) || FILE_REMOVE_RECEIVER_RE.test(receiver)) {
+          if (
+            (recvKey && fileVarBindings.has(recvKey)) ||
+            isFileOrFolderHandleExpr(recvObj) ||
+            FILE_REMOVE_RECEIVER_RE.test(receiver)
+          ) {
             requirements.add('需在 AE 首选项开启「允许脚本写入文件和访问网络」');
             pushFinding(
               entryFilename,

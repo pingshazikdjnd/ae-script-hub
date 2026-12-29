@@ -759,6 +759,33 @@ describe('static-scanner (AST + 3-tier bundle classification)', () => {
     `);
     expect(benignRemove.classification).toBe('safe');
 
+    // Lowercase file handle suffixes and File.openDialog() handles must still trigger filesystem remove detection
+    const dialogLowercaseRemove = scanAeScript(`
+      var myfile = File.openDialog("Pick a file");
+      if (myfile) { myfile.remove(); }
+    `);
+    expect(dialogLowercaseRemove.classification).toBe('privileged');
+    expect(dialogLowercaseRemove.findings.some((f) => f.category === 'filesystem' && f.title.includes('myfile.remove'))).toBe(true);
+
+    const dialogArbitraryNameRemove = scanAeScript(`
+      var target = File.openDialog("Pick a file");
+      if (target) { target.remove(); }
+    `);
+    expect(dialogArbitraryNameRemove.classification).toBe('privileged');
+    expect(dialogArbitraryNameRemove.findings.some((f) => f.category === 'filesystem' && f.title.includes('target.remove'))).toBe(true);
+
+    const paramLowercaseFileRemove = scanAeScript(`
+      function cleanup(myfile) { myfile.remove(); }
+    `);
+    expect(paramLowercaseFileRemove.classification).toBe('privileged');
+    expect(paramLowercaseFileRemove.findings.some((f) => f.category === 'filesystem' && f.title.includes('myfile.remove'))).toBe(true);
+
+    const chainedDialogRemove = scanAeScript(`
+      File.openDialog("Pick a file").remove();
+    `);
+    expect(chainedDialogRemove.classification).toBe('privileged');
+    expect(chainedDialogRemove.findings.some((f) => f.category === 'filesystem')).toBe(true);
+
     const benignCacheFetch = scanScriptBundle('var x = 1;', 'safe.jsx', [
       {
         name: 'cache_helper.js',
