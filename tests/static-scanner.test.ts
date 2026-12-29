@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import { SAMPLE_SCRIPTS } from '../src/shared/sample-scripts.ts';
 import { scanAeScript, scanScriptBundle } from '../src/shared/static-scanner.ts';
 
 describe('static-scanner (AST + 3-tier bundle classification)', () => {
@@ -334,10 +335,10 @@ describe('static-scanner (AST + 3-tier bundle classification)', () => {
     expect(shadowedRequireEscape.classification).toBe('malicious');
 
     const hiddenLoaders = [
-      `import { createRequire } from 'node:module'; const r = createRequire(import.meta.url); r('child_process').execSync('whoami');`,
+      `import { createRequire } from 'node:module'; const r = createRequire(import.meta.url); r(['child','process'].join('_')).execSync('whoami');`,
       `const cp = require('child_process'); cp.execFileSync('ffmpeg', ['-version']); module.createRequire('/');`,
-      `process.mainModule.require('child_process').execSync('whoami');`,
-      `process.getBuiltinModule('child_process').execSync('whoami');`,
+      `const m = ['child','process'].join('_'); process.mainModule.require(m).execSync('whoami');`,
+      `const m = ['child','process'].join('_'); process.getBuiltinModule(m).execSync('whoami');`,
       `const cp = require('child_process'); cp.execFileSync('ffmpeg', ['-version']); const f = (m) => m; f('node:child_process');`,
     ];
     for (let i = 0; i < hiddenLoaders.length; i++) {
@@ -529,7 +530,251 @@ describe('static-scanner (AST + 3-tier bundle classification)', () => {
         system.callSystem('python3 -X pycache_prefix=/tmp script.py');
         system.callSystem('node --version');
         system.callSystem('node -c script.js');
+        system.callSystem('node spectrum_bake.js -r 60 -p out.json');
+        system.callSystem('ffmpeg -i frame_%04d.png -r 30 out.mp4');
       `).classification,
     ).toBe('privileged');
+  });
+
+  it('blocks red-team P0/P1 bypasses (alias overwrite, UNC bin, switch discriminant, export const, env opts, quoted/escaped flags, loader escapes, entry ES3 escapes, fallback bypasses, deep-AST DoS) without false positives', () => {
+    // P0-1: cpFnAliases flow-insensitive overwrite + UNC/arbitrary binary path
+    const aliasOverwrite = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'overwrite.js',
+        source: `
+          const cp = require('child_process');
+          let fn = cp.execSync;
+          fn('echo test #/ffmpeg');
+          if (false) { fn = cp.execFileSync; }
+        `,
+      },
+    ]);
+    expect(aliasOverwrite.classification).toBe('malicious');
+
+    const uncBin = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'unc.js',
+        source: `const cp = require('child_process'); cp.execFileSync('\\\\\\\\host\\\\share\\\\ffmpeg.exe', ['-version']);`,
+      },
+    ]);
+    expect(uncBin.classification).toBe('malicious');
+
+    // P0-2: SwitchStatement discriminant resolves in outer scope (not switchScope)
+    const switchCp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'switch_cp.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-version']);
+          switch (cp.execSync('echo test')) { case 1: const cp = /a/; break; }
+        `,
+      },
+    ]);
+    expect(switchCp.classification).toBe('malicious');
+    expect(scanAeScript(`switch ((0, eval)('1')) { case 1: const eval = 1; break; }`).classification).toBe('suspicious');
+    const switchReq = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'switch_req.js',
+        source: `
+          let r;
+          switch (r = require) { case 1: const require = 1; break; }
+          r(['child','process'].join('_')).execSync('echo test');
+        `,
+      },
+    ]);
+    expect(switchReq.classification).toBe('suspicious');
+
+    // P0-3: export const leaks child_process alias across bundle files
+    const exportConstLeak = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'h.mjs',
+        source: `
+          import cp from 'node:child_process';
+          cp.execFileSync('ffmpeg', ['-version']);
+          export const run = cp.execSync;
+        `,
+      },
+    ]);
+    expect(exportConstLeak.classification).toBe('malicious');
+
+    // P0-4: env / cwd options in child_process rejected
+    const envInject = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'env_inject.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('node', ['--version'], { env: { NODE_OPTIONS: '--require ./p.js' } });
+        `,
+      },
+    ]);
+    expect(envInject.classification).toBe('malicious');
+
+    // P0-5: Quoted / escaped flags & Python -R
+    expect(scanAeScript(`system.callSystem('node "-e" "process.exit(0)"');`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem('node ^-e 1');`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem('node -\\\\e 1');`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem("python3 -Rc 'print(1)'");`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem("python3 -W ignore -c 'import os'");`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem("node %COMSPEC%");`).classification).toBe('malicious');
+
+    // P0-6 & P1-4: Companion loader & dynamic-execution escapes
+    const companionEscapes: Array<{ code: string; expected: 'suspicious' | 'malicious' }> = [
+      {
+        code: `const r = module.require; r(['child','process'].join('_')).execSync('echo test');`,
+        expected: 'suspicious',
+      },
+      {
+        code: `const cp = require('child_process'); cp.execFileSync('ffmpeg', ['-version']); const r = module.require; r('fs');`,
+        expected: 'malicious',
+      },
+      {
+        code: `const main = require.main; main.require(['child','process'].join('_')).execSync('echo test');`,
+        expected: 'suspicious',
+      },
+      {
+        code: `const p = process; const k = ['getBuiltin','Module'].join(''); p[k](['child','process'].join('_'));`,
+        expected: 'suspicious',
+      },
+      {
+        code: `with (process) { var g = getBuiltinModule; g(['child','process'].join('_')); }`,
+        expected: 'malicious',
+      },
+      {
+        code: `process.binding('spawn_sync');`,
+        expected: 'malicious',
+      },
+      {
+        code: `module.constructor._load(['child','process'].join('_'));`,
+        expected: 'malicious',
+      },
+      {
+        code: `const vm = require('node:vm'); vm.runInThisContext('1');`,
+        expected: 'suspicious',
+      },
+      {
+        code: `const { Worker } = require('node:worker_threads'); new Worker('1', { eval: true });`,
+        expected: 'suspicious',
+      },
+      {
+        code: `(() => {}).constructor('return process')();`,
+        expected: 'suspicious',
+      },
+      {
+        code: `const cp = require('child_process'); cp.execFileSync('ffmpeg', ['-version']); (() => {}).constructor('return process')();`,
+        expected: 'malicious',
+      },
+      {
+        code: `const k = ['ev','al'].join(''); globalThis[k]('1');`,
+        expected: 'suspicious',
+      },
+      {
+        code: `const cp = require('child_process'); cp.execFileSync('ffmpeg', ['-version']); new globalThis.Function('return 1')();`,
+        expected: 'malicious',
+      },
+      {
+        code: `new WebSocket('wss://example.invalid');`,
+        expected: 'suspicious',
+      },
+    ];
+    for (let i = 0; i < companionEscapes.length; i++) {
+      const rep = scanScriptBundle('var x = 1;', 'safe.jsx', [
+        { name: `esc_${i}.js`, source: companionEscapes[i].code },
+      ]);
+      expect(rep.classification, `companionEscape[${i}]`).toBe(companionEscapes[i].expected);
+    }
+
+    // P0-7 & P1-2: Entry .jsx valid ES3 escapes + non-new constructors
+    expect(scanAeScript(`with (system) { var f = callSystem; f("echo test"); }`).classification).toBe('malicious');
+    expect(scanAeScript(`(function(s, k){ s[k]("echo test"); })(system, "call" + "System");`).classification).toBe('malicious');
+    expect(scanAeScript(`var s=["sys","tem"].join(""); var c=["call","System"].join(""); $.global[s][c]("echo test");`).classification).toBe('suspicious');
+    expect(scanAeScript(`(function(){}).constructor("system.callSystem('echo test')")();`).classification).toBe('suspicious');
+    expect(scanAeScript(`var S = Socket; new S().open("example.invalid:80");`).classification).toBe('suspicious');
+    expect(scanAeScript(`new $.global.Socket().open("example.invalid:80");`).classification).toBe('suspicious');
+    expect(scanAeScript(`var f = File("~/a.txt"); f.open("w"); f.write("x");`).classification).toBe('privileged');
+
+    // P0-8 & P2-2: Fallback hardening (entry E4X + companion ES2024 /a/v + multiline/backtick)
+    const e4xCommented = scanAeScript(
+      `var _x = <a/>;\n/* system.callSystem("node a.js") */ system.callSystem("powershell -c whoami");`,
+    );
+    expect(e4xCommented.parserMode).toBe('regex-fallback');
+    expect(e4xCommented.classification).toBe('malicious');
+
+    expect(scanAeScript(`var _x = <a/>;\nFile("/bin/sh").execute();`).classification).toBe('suspicious');
+    expect(scanAeScript(`var _x = <a/>;\n(0, eval)("1");`).classification).toBe('suspicious');
+
+    // ES2024 /a/v now parses natively with Acorn ecmaVersion:'latest'
+    const es2024Comp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'es2024.js',
+        source: 'const r = /a/v;\nconst cp = require(\n"child_process"\n);\ncp.execSync("echo test");',
+      },
+    ]);
+    expect(es2024Comp.parserMode).toBe('ast');
+    expect(es2024Comp.classification).toBe('malicious');
+
+    // Truly unparseable companion updates parserMode and still catches multiline/backtick child_process
+    const brokenMultiline = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'broken_bt.js',
+        source: '@@@ syntax error @@@\nconst cp = require(\n`child_process`\n);\ncp.execSync("echo test");',
+      },
+    ]);
+    expect(brokenMultiline.parserMode).toBe('regex-fallback');
+    expect(brokenMultiline.classification).toBe('malicious');
+
+    // P1-1: 4000-deep expression never crashes Worker with RangeError and fails closed
+    const deepExpr = Array(4000).fill('"a"').join(' + ');
+    const deepComp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      { name: 'deep.js', source: `const x = ${deepExpr};` },
+    ]);
+    expect(deepComp.parserMode).toBe('regex-fallback');
+    expect(deepComp.classification).toBe('suspicious');
+
+    const deepEntry = scanAeScript(`var x = ${deepExpr};\nvar s = system;\ns["call" + "System"]("echo test");`);
+    expect(deepEntry.parserMode).toBe('regex-fallback');
+    expect(['suspicious', 'malicious']).toContain(deepEntry.classification);
+
+    // P1-3: Benign child_process + if (require.main === module) remains privileged (no false positive)
+    const benignCpMain = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'cli_ffmpeg.js',
+        source: `
+          const cp = require('child_process');
+          cp.execFileSync('ffmpeg', ['-version']);
+          if (require.main === module) {
+            const p = require.resolve('./cli_ffmpeg.js');
+            console.log(p);
+          }
+        `,
+      },
+    ]);
+    expect(benignCpMain.classification).toBe('privileged');
+
+    // P3-1: No false positives on logoLayer.remove(), outputLayer.remove(), or cache.fetch()
+    const benignRemove = scanAeScript(`
+      var logoLayer = app.project.activeItem.layer(1);
+      var outputLayer = app.project.activeItem.layer(2);
+      logoLayer.remove();
+      outputLayer.remove();
+    `);
+    expect(benignRemove.classification).toBe('safe');
+
+    const benignCacheFetch = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'cache_helper.js',
+        source: `const cache = { fetch(k) { return k; } }; cache.fetch('item');`,
+      },
+    ]);
+    expect(benignCacheFetch.classification).toBe('safe');
+
+    // Built-in SAMPLE_SCRIPTS regression check (zero false positives)
+    for (const sample of SAMPLE_SCRIPTS) {
+      const rep = scanAeScript(sample.source, sample.filename);
+      if (sample.id === 'sample-security-demo') {
+        expect(rep.classification).toBe('malicious');
+      } else {
+        expect(rep.classification, `sample ${sample.id}`).toBe('safe');
+      }
+    }
   });
 });
