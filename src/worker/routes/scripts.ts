@@ -59,7 +59,10 @@ const uploadSchema = z.object({
   source: z
     .string()
     .min(1, '脚本内容不能为空')
-    .refine((val) => utf8ByteLength(val) <= SCRIPT_MAX_SOURCE_BYTES, '主脚本不能超过 1MB'),
+    .refine(
+      (val) => val.length <= SCRIPT_MAX_SOURCE_BYTES && utf8ByteLength(val) <= SCRIPT_MAX_SOURCE_BYTES,
+      '主脚本不能超过 1MB',
+    ),
   companions: z.array(companionUploadSchema).max(10, '附属文件最多 10 个').optional().default([]),
   turnstileToken: z.string().max(2048).optional(),
 });
@@ -70,7 +73,10 @@ const authorUpdateSchema = z.object({
   source: z
     .string()
     .min(1)
-    .refine((val) => utf8ByteLength(val) <= SCRIPT_MAX_SOURCE_BYTES, '主脚本不能超过 1MB')
+    .refine(
+      (val) => val.length <= SCRIPT_MAX_SOURCE_BYTES && utf8ByteLength(val) <= SCRIPT_MAX_SOURCE_BYTES,
+      '主脚本不能超过 1MB',
+    )
     .optional(),
   versionLabel: z.string().trim().max(32).optional(),
   changelog: z.string().trim().max(400).optional(),

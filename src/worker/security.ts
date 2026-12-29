@@ -113,6 +113,7 @@ export async function verifyTurnstileToken(
       ...(signal ? { signal } : {}),
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       return { ok: false, error: '人机验证服务响应异常，请稍后重试。' };
     }
     const data = (await res.json()) as { success?: boolean; 'error-codes'?: string[] };
@@ -209,6 +210,7 @@ async function fetchCloudflareAccessJwks(
       ...(signal ? { signal } : {}),
     });
     if (!res.ok) {
+      await res.body?.cancel().catch(() => {});
       throw new Error(`JWKS fetch failed (${res.status})`);
     }
     data = (await res.json()) as { keys?: unknown };
