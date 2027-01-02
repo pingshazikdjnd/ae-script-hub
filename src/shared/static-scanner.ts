@@ -267,7 +267,7 @@ function memberPath(node: unknown, depth = 0): string {
 }
 
 interface WalkAstContext {
-  inFunction: boolean;
+  inNonArrowFunction: boolean;
   inClassOrMethod: boolean;
 }
 
@@ -286,40 +286,57 @@ function walkAst(
     parent: Record<string, unknown> | null;
     grandparent: Record<string, unknown> | null;
     depth: number;
-    inFunction: boolean;
+    inNonArrowFunction: boolean;
     inClassOrMethod: boolean;
-  }> = [{ node: root, parent: null, grandparent: null, depth: 0, inFunction: false, inClassOrMethod: false }];
+  }> = [
+    {
+      node: root,
+      parent: null,
+      grandparent: null,
+      depth: 0,
+      inNonArrowFunction: false,
+      inClassOrMethod: false,
+    },
+  ];
 
   while (stack.length > 0) {
     const frame = stack.pop()!;
     if (frame.depth > MAX_AST_DEPTH) {
       throw new AstDepthExceededError();
     }
-    const { node, parent, grandparent, depth, inFunction, inClassOrMethod } = frame;
+    const { node, parent, grandparent, depth, inNonArrowFunction, inClassOrMethod } = frame;
     if (!node || typeof node !== 'object') continue;
     if (Array.isArray(node)) {
       for (let i = node.length - 1; i >= 0; i--) {
         const item = node[i];
         if (item && typeof item === 'object') {
-          stack.push({ node: item, parent, grandparent, depth, inFunction, inClassOrMethod });
+          stack.push({ node: item, parent, grandparent, depth, inNonArrowFunction, inClassOrMethod });
         }
       }
       continue;
     }
     const obj = node as Record<string, unknown>;
     if (typeof obj.type === 'string') {
-      visitor(obj, parent, grandparent, { inFunction, inClassOrMethod });
+      visitor(obj, parent, grandparent, { inNonArrowFunction, inClassOrMethod });
     }
-    const nextInFunction =
-      inFunction ||
-      obj.type === 'FunctionDeclaration' ||
-      obj.type === 'FunctionExpression' ||
-      obj.type === 'ArrowFunctionExpression';
-    const nextInClassOrMethod =
-      inClassOrMethod ||
+    const isNonArrowFn =
+      obj.type === 'FunctionDeclaration' || obj.type === 'FunctionExpression';
+    const isMethodFnBody =
+      obj.type === 'FunctionExpression' &&
+      ((parent?.type === 'MethodDefinition' && parent.value === obj) ||
+        (parent?.type === 'Property' && parent.method === true && parent.value === obj));
+    const nextInNonArrowFunction = inNonArrowFunction || isNonArrowFn;
+    let nextInClassOrMethod = inClassOrMethod;
+    if (
       obj.type === 'ClassBody' ||
       obj.type === 'MethodDefinition' ||
-      (obj.type === 'Property' && obj.method === true);
+      (obj.type === 'Property' && obj.method === true)
+    ) {
+      nextInClassOrMethod = true;
+    } else if (isNonArrowFn && !isMethodFnBody) {
+      // Nested plain functions create their own dynamic `this` binding, so do NOT inherit class/method context
+      nextInClassOrMethod = false;
+    }
     const keys = Object.keys(obj);
     for (let i = keys.length - 1; i >= 0; i--) {
       const key = keys[i];
@@ -331,7 +348,7 @@ function walkAst(
           parent: obj,
           grandparent: parent,
           depth: depth + 1,
-          inFunction: nextInFunction,
+          inNonArrowFunction: nextInNonArrowFunction,
           inClassOrMethod: nextInClassOrMethod,
         });
       }
@@ -2190,7 +2207,7 @@ export function scanScriptBundle(
             );
           } else if (
             ['$', '$.global', 'globalThis', 'global', 'window', 'self'].includes(objPath) ||
-            (objNode?.type === 'ThisExpression' && !ctx.inFunction)
+            (objNode?.type === 'ThisExpression' && !ctx.inNonArrowFunction)
           ) {
             pushFinding(
               entryFilename,

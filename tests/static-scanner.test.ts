@@ -1157,6 +1157,10 @@ describe('static-scanner (AST + 3-tier bundle classification)', () => {
     expect(
       scanAeScript(`var s = ['sys','tem'].join(''); var c = ['call','System'].join(''); this[s][c]('calc');`).classification,
     ).toBe('suspicious');
+    // Top-level arrow function preserves lexical global `this`
+    expect(
+      scanAeScript(`(() => { var s = ['sys','tem'].join(''); var c = ['call','System'].join(''); this[s][c]('calc'); })();`).classification,
+    ).toBe('suspicious');
     // Normal $.os / $.writeln still safe
     expect(scanAeScript(`var isWin = $.os.indexOf("Windows") !== -1; $.writeln(isWin);`).classification).toBe('safe');
 
@@ -1181,6 +1185,24 @@ describe('static-scanner (AST + 3-tier bundle classification)', () => {
       },
     ]);
     expect(classBufWithFfmpeg.classification).toBe('privileged');
+
+    // Nested plain function inside a class method resets dynamic `this` and MUST still be flagged
+    const nestedFnInClass = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'nested_this.js',
+        source: `class C { m() { function evil(k) { return this[k]; } return evil('process'); } }`,
+      },
+    ]);
+    expect(nestedFnInClass.classification).toBe('suspicious');
+
+    // Arrow function inside a class method inherits lexical class instance `this` -> safe
+    const arrowInClass = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'arrow_this.js',
+        source: `class C { m() { const get = (i) => this[i]; return get(0); } }`,
+      },
+    ]);
+    expect(arrowInClass.classification).toBe('safe');
 
     // 6. P2-6: Shadowed local var system = {}; system[k] = 9.8 does not false-positive
     const localSystem = scanAeScript(`

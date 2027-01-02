@@ -299,6 +299,8 @@ export const App: React.FC = () => {
           });
           if (disposed || activeScriptIdRef.current !== targetId) return;
           if (res.status === 404 || res.status === 410) {
+            setReauditError('该脚本已被下架或删除，已停止审核状态轮询。');
+            void fetchScriptsList();
             return;
           }
           if (!res.ok) {

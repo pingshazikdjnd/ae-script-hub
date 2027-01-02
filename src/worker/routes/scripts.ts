@@ -41,7 +41,7 @@ import { createZipArchive } from '../zip.ts';
 
 const SCRIPT_MAX_SOURCE_BYTES = 1024 * 1024;
 const SCRIPTS_MAX_BODY_BYTES = 18 * 1024 * 1024;
-const SCRIPT_PATCH_MAX_BODY_BYTES = 2 * 1024 * 1024;
+const SCRIPT_PATCH_MAX_BODY_BYTES = 4 * 1024 * 1024;
 const utf8Encoder = new TextEncoder();
 const utf8ByteLength = (str: string) => utf8Encoder.encode(str).byteLength;
 
@@ -830,7 +830,7 @@ scriptsRoutes.patch('/:id', async (c) => {
     validateContentLengthHeader(c.req.raw, SCRIPT_PATCH_MAX_BODY_BYTES);
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
-      return c.json({ error: '请求体过大，更新内容不能超过 2MB' }, 413);
+      return c.json({ error: '请求体过大，更新内容不能超过 4MB' }, 413);
     }
     if (err instanceof InvalidContentLengthError) {
       return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
@@ -872,7 +872,7 @@ scriptsRoutes.patch('/:id', async (c) => {
     rawBody = await readJsonWithLimit(c.req.raw, SCRIPT_PATCH_MAX_BODY_BYTES);
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
-      return c.json({ error: '请求体过大，更新内容不能超过 2MB' }, 413);
+      return c.json({ error: '请求体过大，更新内容不能超过 4MB' }, 413);
     }
     if (err instanceof InvalidContentLengthError) {
       return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
@@ -1051,48 +1051,43 @@ scriptsRoutes.patch('/:id', async (c) => {
   }
 
   let updateResult: D1Result;
-  try {
-    if (assignedVerNum !== null) {
-      updateResult = await c.env.DB.prepare(
-        `UPDATE scripts
-         SET title = COALESCE(?, title), description = COALESCE(?, description),
-             r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
-             static_report_json = ?, ai_audit_json = ?, files_json = ?,
-             has_script_ui = ?, has_comp_preview = ?, updated_at = ?
-         WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
+  if (assignedVerNum !== null) {
+    updateResult = await c.env.DB.prepare(
+      `UPDATE scripts
+       SET title = COALESCE(?, title), description = COALESCE(?, description),
+           r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
+           static_report_json = ?, ai_audit_json = ?, files_json = ?,
+           has_script_ui = ?, has_comp_preview = ?, updated_at = ?
+       WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
+    )
+      .bind(
+        parsed.data.title ?? null,
+        parsed.data.description ?? null,
+        nextR2Key,
+        nextByteSize,
+        nextStatus,
+        staticReport.riskLevel,
+        JSON.stringify(staticReport),
+        aiAudit ? JSON.stringify(aiAudit) : null,
+        JSON.stringify(nextFiles),
+        nextHasScriptUI ? 1 : 0,
+        nextHasCompPreview ? 1 : 0,
+        now,
+        id,
+        id,
+        assignedVerNum,
       )
-        .bind(
-          parsed.data.title ?? null,
-          parsed.data.description ?? null,
-          nextR2Key,
-          nextByteSize,
-          nextStatus,
-          staticReport.riskLevel,
-          JSON.stringify(staticReport),
-          aiAudit ? JSON.stringify(aiAudit) : null,
-          JSON.stringify(nextFiles),
-          nextHasScriptUI ? 1 : 0,
-          nextHasCompPreview ? 1 : 0,
-          now,
-          id,
-          id,
-          assignedVerNum,
-        )
-        .run();
-    } else {
-      updateResult = await c.env.DB.prepare(
-        `UPDATE scripts
-         SET title = COALESCE(?, title),
-             description = COALESCE(?, description),
-             updated_at = ?
-         WHERE id = ? AND status != 'rejected'`,
-      )
-        .bind(parsed.data.title ?? null, parsed.data.description ?? null, now, id)
-        .run();
-    }
-  } catch (err) {
-    await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey, id);
-    throw err;
+      .run();
+  } else {
+    updateResult = await c.env.DB.prepare(
+      `UPDATE scripts
+       SET title = COALESCE(?, title),
+           description = COALESCE(?, description),
+           updated_at = ?
+       WHERE id = ? AND status != 'rejected'`,
+    )
+      .bind(parsed.data.title ?? null, parsed.data.description ?? null, now, id)
+      .run();
   }
 
   if (Number(updateResult.meta?.changes ?? 0) === 0) {

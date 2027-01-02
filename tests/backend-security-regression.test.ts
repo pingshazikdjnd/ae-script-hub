@@ -2504,13 +2504,13 @@ describe('backend security & data consistency regression suite', () => {
       manageToken: string;
     };
 
-    // 1. PATCH > 2MB body rejected with 413
+    // 1. PATCH > 4MB body rejected with 413 (both Content-Length header and streamed chunked body without Content-Length)
     const oversizePatch = await app.fetch(
       new Request(`https://ae.example.com/api/scripts/${script.id}`, {
         method: 'PATCH',
         headers: {
           'Content-Type': 'application/json',
-          'Content-Length': String(2 * 1024 * 1024 + 10),
+          'Content-Length': String(4 * 1024 * 1024 + 10),
           'X-Manage-Token': manageToken,
           'CF-Connecting-IP': '203.0.113.70',
         },
@@ -2519,6 +2519,35 @@ describe('backend security & data consistency regression suite', () => {
       h.env,
     );
     expect(oversizePatch.status).toBe(413);
+
+    const makeOversizePatchStream = (totalBytes: number) => {
+      let sent = 0;
+      return new ReadableStream<Uint8Array>({
+        pull(controller) {
+          if (sent >= totalBytes) {
+            controller.close();
+            return;
+          }
+          const chunkLen = Math.min(256 * 1024, totalBytes - sent);
+          controller.enqueue(new Uint8Array(chunkLen).fill(0x41));
+          sent += chunkLen;
+        },
+      });
+    };
+    const streamedOversizePatch = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Manage-Token': manageToken,
+          'CF-Connecting-IP': '203.0.113.70',
+        },
+        body: makeOversizePatchStream(4 * 1024 * 1024 + 64 * 1024),
+        duplex: 'half',
+      } as RequestInit),
+      h.env,
+    );
+    expect(streamedOversizePatch.status).toBe(413);
 
     // 2. Source-only PATCH preserves concurrent title/description via COALESCE
     h.rawDb.prepare('UPDATE scripts SET title = ?, description = ? WHERE id = ?').run('Concurrent Title', 'AI Summary', script.id);

@@ -294,35 +294,29 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
     ];
   }
 
-  let updateResult: D1Result;
-  try {
-    updateResult = await c.env.DB.prepare(
-      `UPDATE scripts
-       SET r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
-           static_report_json = ?, ai_audit_json = ?, files_json = ?,
-           has_script_ui = ?, has_comp_preview = ?, updated_at = ?
-       WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
+  const updateResult = await c.env.DB.prepare(
+    `UPDATE scripts
+     SET r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
+         static_report_json = ?, ai_audit_json = ?, files_json = ?,
+         has_script_ui = ?, has_comp_preview = ?, updated_at = ?
+     WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
+  )
+    .bind(
+      nextVerKey,
+      nextByteSize,
+      nextStatus,
+      staticReport.riskLevel,
+      JSON.stringify(staticReport),
+      JSON.stringify(aiAudit),
+      JSON.stringify(nextFiles),
+      nextHasScriptUI ? 1 : 0,
+      nextHasCompPreview ? 1 : 0,
+      now,
+      id,
+      id,
+      assignedVerNum,
     )
-      .bind(
-        nextVerKey,
-        nextByteSize,
-        nextStatus,
-        staticReport.riskLevel,
-        JSON.stringify(staticReport),
-        JSON.stringify(aiAudit),
-        JSON.stringify(nextFiles),
-        nextHasScriptUI ? 1 : 0,
-        nextHasCompPreview ? 1 : 0,
-        now,
-        id,
-        id,
-        assignedVerNum,
-      )
-      .run();
-  } catch (err) {
-    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey, id);
-    throw err;
-  }
+    .run();
 
   if (Number(updateResult.meta?.changes ?? 0) === 0) {
     await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey, id);
