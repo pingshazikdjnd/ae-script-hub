@@ -219,6 +219,7 @@ export const App: React.FC = () => {
       const controller = new AbortController();
       loadAbortRef.current = controller;
 
+      const prevActiveId = activeScriptIdRef.current;
       reauditSeqRef.current++;
       setReauditing(false);
       setSelectedId(id);
@@ -229,6 +230,19 @@ export const App: React.FC = () => {
           window.history.pushState(null, '', targetPath);
         }
       }
+
+      const revertFailedSelection = () => {
+        if (seq !== loadSeqRef.current || controller.signal.aborted || !mountedRef.current) {
+          return;
+        }
+        setSelectedId(prevActiveId);
+        if (syncUrl && typeof window !== 'undefined') {
+          const prevPath = `/s/${encodeURIComponent(prevActiveId)}`;
+          if (window.location.pathname !== prevPath) {
+            window.history.replaceState(null, '', prevPath);
+          }
+        }
+      };
 
       const replaceBundled = (
         nextBundled: VirtualAssetsInput,
@@ -268,7 +282,10 @@ export const App: React.FC = () => {
         const res = await fetch(`/api/scripts/${encodeURIComponent(id)}`, {
           signal: controller.signal,
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          revertFailedSelection();
+          return;
+        }
         const data = (await res.json()) as { script: ScriptDetail };
         if (seq !== loadSeqRef.current || controller.signal.aborted || !mountedRef.current) {
           return;
@@ -294,7 +311,7 @@ export const App: React.FC = () => {
         const mergedAssets = mergeVirtualAssets(bundled, userVirtualAssetsRef.current, activeCleared);
         void executeSource(data.script.source, mergedAssets);
       } catch {
-        // Ignore transient fetch errors or aborted loads
+        revertFailedSelection();
       }
     },
     [executeSource],
@@ -361,26 +378,41 @@ export const App: React.FC = () => {
     let disposed = false;
     const targetId = activeScript.id;
     const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const timer = setInterval(async () => {
-      try {
-        const res = await fetch(`/api/scripts/${encodeURIComponent(targetId)}`, {
-          signal: controller.signal,
-        });
-        if (!res.ok || disposed || activeScriptIdRef.current !== targetId) return;
-        const data = (await res.json()) as { script: ScriptDetail };
-        if (disposed || activeScriptIdRef.current !== targetId) return;
-        if (data.script.status !== 'auditing') {
-          setActiveScript(data.script);
-          void fetchScriptsList();
+    const scheduleNext = () => {
+      if (disposed) return;
+      timer = setTimeout(async () => {
+        try {
+          const res = await fetch(`/api/scripts/${encodeURIComponent(targetId)}`, {
+            signal: controller.signal,
+          });
+          if (disposed || activeScriptIdRef.current !== targetId) return;
+          if (res.status === 404 || res.status === 410) {
+            return;
+          }
+          if (!res.ok) {
+            scheduleNext();
+            return;
+          }
+          const data = (await res.json()) as { script: ScriptDetail };
+          if (disposed || activeScriptIdRef.current !== targetId) return;
+          if (data.script.status !== 'auditing') {
+            setActiveScript(data.script);
+            void fetchScriptsList();
+            return;
+          }
+        } catch {
+          if (disposed) return;
         }
-      } catch {
-        // Retry next tick unless cancelled
-      }
-    }, 1500);
+        scheduleNext();
+      }, 1500);
+    };
+
+    scheduleNext();
     return () => {
       disposed = true;
-      clearInterval(timer);
+      if (timer !== null) clearTimeout(timer);
       controller.abort();
     };
   }, [activeScript.id, activeScript.status, activeScript.isSample, fetchScriptsList]);
@@ -403,8 +435,15 @@ export const App: React.FC = () => {
     setReauditError(null);
     try {
       const token = getLocalManageToken(targetId);
+      let adminKey = '';
+      try {
+        adminKey = sessionStorage.getItem('aesh_admin_key')?.trim() || '';
+      } catch {
+        adminKey = '';
+      }
       const headers: Record<string, string> = {};
       if (token) headers['X-Manage-Token'] = token;
+      if (adminKey) headers['X-Admin-Key'] = adminKey;
 
       const res = await fetch(`/api/scripts/${encodeURIComponent(targetId)}/reaudit`, {
         method: 'POST',
@@ -440,11 +479,14 @@ export const App: React.FC = () => {
         }
         if (res.status === 401 || res.status === 403) {
           setReauditError(
-            errBody.error ||
-              '重新审毒需要管理员权限或本脚本作者管理口令（请在「作者管理」中保存口令后再试）。',
+            errBody.error
+              ? `${errBody.error}${res.status === 401 ? '（请在「作者管理」中保存口令后再试）' : ''}`
+              : '重新审毒需要管理员权限或本脚本作者管理口令（请在「作者管理」中保存口令后再试）。',
           );
         } else if (res.status === 429) {
           setReauditError(errBody.error || '重新审毒操作过于频繁，请稍后再试。');
+        } else if (res.status === 409) {
+          setReauditError(errBody.error || '审计期间脚本已更新，请刷新后重试。');
         } else {
           setReauditError(errBody.error || `重新审毒失败 (${res.status})`);
         }
@@ -577,10 +619,15 @@ export const App: React.FC = () => {
   };
 
   const handleAuthorUpdated = (updated: ScriptDetail) => {
+    setScripts((prev) => prev.map((s) => (s.id === updated.id ? { ...s, ...updated } : s)));
+    if (activeScriptIdRef.current !== updated.id) return;
+    reauditSeqRef.current++;
+    setReauditing(false);
+    setReauditError(null);
+    editorSourceRef.current = updated.source;
     setActiveScript(updated);
     setEditorSource(updated.source);
     setIsDirty(false);
-    setScripts((prev) => prev.map((s) => (s.id === updated.id ? { ...s, ...updated } : s)));
     void executeSource(updated.source);
   };
 

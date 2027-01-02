@@ -1,6 +1,8 @@
-import React from 'react';
+import React, { useEffect, useRef } from 'react';
 import { FileText, Film, Image as ImageIcon, Music, RotateCcw, X } from 'lucide-react';
 import type { VirtualAssetsInput } from '../../shared/types.ts';
+
+const MEDIA_META_TIMEOUT_MS = 4000;
 
 export type VirtualAssetsUpdater =
   | VirtualAssetsInput
@@ -33,10 +35,32 @@ function loadAudioMeta(file: File): Promise<{ objectUrl: string; duration: numbe
     const objectUrl = URL.createObjectURL(file);
     const audio = new Audio();
     audio.preload = 'metadata';
-    audio.onloadedmetadata = () => {
-      resolve({ objectUrl, duration: Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 30 });
+    let settled = false;
+
+    const cleanup = () => {
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      try {
+        audio.removeAttribute('src');
+        audio.load();
+      } catch {
+        // Ignore teardown errors
+      }
     };
-    audio.onerror = () => resolve({ objectUrl, duration: 30 });
+
+    const finish = (duration: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      resolve({ objectUrl, duration });
+    };
+
+    const timer = setTimeout(() => finish(30), MEDIA_META_TIMEOUT_MS);
+    audio.onloadedmetadata = () => {
+      finish(Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 30);
+    };
+    audio.onerror = () => finish(30);
     audio.src = objectUrl;
   });
 }
@@ -49,15 +73,36 @@ function loadVideoMeta(
     const video = document.createElement('video');
     video.preload = 'metadata';
     video.muted = true;
-    video.onloadedmetadata = () => {
-      resolve({
-        objectUrl,
-        width: video.videoWidth || 1920,
-        height: video.videoHeight || 1080,
-        duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 6,
-      });
+    let settled = false;
+
+    const cleanup = () => {
+      video.onloadedmetadata = null;
+      video.onerror = null;
+      try {
+        video.removeAttribute('src');
+        video.load();
+      } catch {
+        // Ignore teardown errors
+      }
     };
-    video.onerror = () => resolve({ objectUrl, width: 1920, height: 1080, duration: 6 });
+
+    const finish = (width: number, height: number, duration: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      cleanup();
+      resolve({ objectUrl, width, height, duration });
+    };
+
+    const timer = setTimeout(() => finish(1920, 1080, 6), MEDIA_META_TIMEOUT_MS);
+    video.onloadedmetadata = () => {
+      finish(
+        video.videoWidth || 1920,
+        video.videoHeight || 1080,
+        Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 6,
+      );
+    };
+    video.onerror = () => finish(1920, 1080, 6);
     video.src = objectUrl;
   });
 }
@@ -68,6 +113,19 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
   onChange,
   onReset,
 }) => {
+  const mountedRef = useRef(true);
+  const coverSeqRef = useRef(0);
+  const lrcSeqRef = useRef(0);
+  const audioSeqRef = useRef(0);
+  const videoSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
+
   const hasCustom = Boolean(
     canReset || assets.coverDataUrl || assets.lrcText || assets.audioName || assets.videoUrl,
   );
@@ -76,8 +134,10 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const seq = ++coverSeqRef.current;
     try {
       const meta = await loadImageMeta(file);
+      if (!mountedRef.current || seq !== coverSeqRef.current) return;
       onChange((prev) => ({
         ...prev,
         coverDataUrl: meta.dataUrl,
@@ -94,8 +154,10 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const seq = ++lrcSeqRef.current;
     try {
       const text = await file.text();
+      if (!mountedRef.current || seq !== lrcSeqRef.current) return;
       onChange((prev) => ({
         ...prev,
         lrcText: text,
@@ -110,7 +172,16 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const seq = ++audioSeqRef.current;
     const meta = await loadAudioMeta(file);
+    if (!mountedRef.current || seq !== audioSeqRef.current) {
+      try {
+        URL.revokeObjectURL(meta.objectUrl);
+      } catch {
+        // Ignore revoke failure
+      }
+      return;
+    }
     onChange(
       (prev) => ({
         ...prev,
@@ -125,7 +196,16 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const seq = ++videoSeqRef.current;
     const meta = await loadVideoMeta(file);
+    if (!mountedRef.current || seq !== videoSeqRef.current) {
+      try {
+        URL.revokeObjectURL(meta.objectUrl);
+      } catch {
+        // Ignore revoke failure
+      }
+      return;
+    }
     onChange((prev) => ({
       ...prev,
       videoUrl: meta.objectUrl,
@@ -174,15 +254,16 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
           {assets.coverName && (
             <button
               type="button"
-              onClick={() =>
+              onClick={() => {
+                coverSeqRef.current++;
                 onChange((prev) => ({
                   ...prev,
                   coverDataUrl: undefined,
                   coverName: undefined,
                   coverWidth: undefined,
                   coverHeight: undefined,
-                }))
-              }
+                }));
+              }}
               className="pr-1.5 pl-0.5 py-1 text-violet-300/80 hover:text-white cursor-pointer"
               title="清除封面图"
               aria-label="清除封面图"
@@ -210,13 +291,14 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
           {assets.lrcName && (
             <button
               type="button"
-              onClick={() =>
+              onClick={() => {
+                lrcSeqRef.current++;
                 onChange((prev) => ({
                   ...prev,
                   lrcText: undefined,
                   lrcName: undefined,
-                }))
-              }
+                }));
+              }}
               className="pr-1.5 pl-0.5 py-1 text-sky-300/80 hover:text-white cursor-pointer"
               title="清除歌词"
               aria-label="清除歌词"
@@ -244,7 +326,8 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
           {assets.audioName && (
             <button
               type="button"
-              onClick={() =>
+              onClick={() => {
+                audioSeqRef.current++;
                 onChange(
                   (prev) => ({
                     ...prev,
@@ -252,8 +335,8 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
                     audioDuration: undefined,
                   }),
                   null,
-                )
-              }
+                );
+              }}
               className="pr-1.5 pl-0.5 py-1 text-emerald-300/80 hover:text-white cursor-pointer"
               title="清除试听音频"
               aria-label="清除试听音频"
@@ -286,7 +369,8 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
           {assets.videoName && (
             <button
               type="button"
-              onClick={() =>
+              onClick={() => {
+                videoSeqRef.current++;
                 onChange((prev) => ({
                   ...prev,
                   videoUrl: undefined,
@@ -295,8 +379,8 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
                   videoHeight: undefined,
                   videoDuration: undefined,
                   videos: undefined,
-                }))
-              }
+                }));
+              }}
               className="pr-1.5 pl-0.5 py-1 text-cyan-300/80 hover:text-white cursor-pointer"
               title="清除特效短片"
               aria-label="清除特效短片"
@@ -310,7 +394,13 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
       {hasCustom && (
         <button
           type="button"
-          onClick={onReset}
+          onClick={() => {
+            coverSeqRef.current++;
+            lrcSeqRef.current++;
+            audioSeqRef.current++;
+            videoSeqRef.current++;
+            onReset();
+          }}
           className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[#23232d] hover:bg-[#2e2e3c] text-[#a6a6bc] hover:text-white cursor-pointer"
         >
           <RotateCcw className="w-3 h-3" />

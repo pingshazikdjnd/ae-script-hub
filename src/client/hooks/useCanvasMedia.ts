@@ -4,6 +4,18 @@ import { formatTimecode } from '../renderer/comp-renderer.ts';
 
 const RECORD_MAX_SEC = 5;
 
+interface BoundAudioGraph {
+  ctx: AudioContext;
+  source: MediaElementAudioSourceNode;
+  analyser: AnalyserNode;
+  streamDest: MediaStreamAudioDestinationNode;
+  freqBins: Uint8Array<ArrayBuffer>;
+}
+
+// Retain Web Audio graph per <audio> element so React <StrictMode> double-mount
+// never leaves an element permanently bound to a closed AudioContext.
+const mediaElementAudioGraphs = new WeakMap<HTMLAudioElement, BoundAudioGraph>();
+
 function triggerBlobDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -66,6 +78,18 @@ export function useCanvasMedia({
   const ensureWebAudioGraph = useCallback(() => {
     const el = audioRef.current;
     if (!el || !audioObjectUrl) return;
+    const existing = mediaElementAudioGraphs.get(el);
+    if (existing && existing.ctx.state !== 'closed') {
+      audioCtxRef.current = existing.ctx;
+      analyserRef.current = existing.analyser;
+      audioDestRef.current = existing.streamDest;
+      freqBinsRef.current = existing.freqBins;
+      audioSourceConnectedRef.current = el;
+      if (existing.ctx.state === 'suspended') {
+        void existing.ctx.resume().catch(() => {});
+      }
+      return;
+    }
     if (audioSourceConnectedRef.current === el) {
       if (audioCtxRef.current?.state === 'suspended') {
         void audioCtxRef.current.resume().catch(() => {});
@@ -77,7 +101,7 @@ export function useCanvasMedia({
         window.AudioContext ||
         (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
-      const ctx = audioCtxRef.current ?? new AudioCtx();
+      const ctx = audioCtxRef.current && audioCtxRef.current.state !== 'closed' ? audioCtxRef.current : new AudioCtx();
       audioCtxRef.current = ctx;
 
       const source = ctx.createMediaElementSource(el);
@@ -90,9 +114,11 @@ export function useCanvasMedia({
       analyser.connect(ctx.destination);
       analyser.connect(streamDest);
 
+      const freqBins = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+      mediaElementAudioGraphs.set(el, { ctx, source, analyser, streamDest, freqBins });
       analyserRef.current = analyser;
       audioDestRef.current = streamDest;
-      freqBinsRef.current = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
+      freqBinsRef.current = freqBins;
       audioSourceConnectedRef.current = el;
     } catch {
       // Ignore if browser restricts Web Audio in current context
@@ -132,9 +158,8 @@ export function useCanvasMedia({
         });
         recordStreamRef.current = null;
       }
-      if (audioCtxRef.current) {
-        void audioCtxRef.current.close().catch(() => {});
-        audioCtxRef.current = null;
+      if (audioCtxRef.current && audioCtxRef.current.state !== 'closed') {
+        void audioCtxRef.current.suspend?.().catch(() => {});
       }
     };
   }, []);
@@ -145,6 +170,7 @@ export function useCanvasMedia({
       setLiveFftActive(false);
       return;
     }
+    let cancelled = false;
     el.muted = muted;
     if (isPlaying) {
       ensureWebAudioGraph();
@@ -152,12 +178,19 @@ export function useCanvasMedia({
         el.currentTime = currentTime;
       }
       el.play()
-        .then(() => setLiveFftActive(true))
-        .catch(() => setLiveFftActive(false));
+        .then(() => {
+          if (!cancelled) setLiveFftActive(true);
+        })
+        .catch(() => {
+          if (!cancelled) setLiveFftActive(false);
+        });
     } else {
       el.pause();
       setLiveFftActive(false);
     }
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isPlaying, muted, audioObjectUrl, ensureWebAudioGraph]);
 
@@ -201,7 +234,7 @@ export function useCanvasMedia({
   }, []);
 
   const toggleRecordWebm = useCallback(() => {
-    if (recordingSecLeft !== null) {
+    if (recordingSecLeft !== null || (recorderRef.current && recorderRef.current.state !== 'inactive')) {
       stopRecording();
       return;
     }
@@ -249,7 +282,9 @@ export function useCanvasMedia({
           triggerBlobDownload(blob, `${safe}_preview.webm`);
           showExportNote('已导出 WebM 预览视频', 2500);
         }
-        recorderRef.current = null;
+        if (recorderRef.current === recorder) {
+          recorderRef.current = null;
+        }
       };
 
       onRestartForRecord();

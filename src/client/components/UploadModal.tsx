@@ -33,6 +33,9 @@ interface PendingCompanion {
 
 const MAX_ENTRY_SCRIPT_BYTES = 1024 * 1024;
 const MAX_BUNDLE_TOTAL_BYTES = 12 * 1024 * 1024;
+const MAX_COMPANION_TEXT_BYTES = 10 * 1024 * 1024;
+const MAX_COMPANION_BINARY_BYTES = Math.floor((10 * 1024 * 1024) / 4) * 3;
+const MAX_COMPANIONS_COUNT = 10;
 
 function readFileAsBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
@@ -147,10 +150,20 @@ export const UploadModal: React.FC<UploadModalProps> = ({
           if (!nextTitle) nextTitle = file.name.replace(/\.(jsx|jsxbin|js)$/i, '');
           nextSource = await file.text();
         } else {
-          if (file.size > MAX_BUNDLE_TOTAL_BYTES) {
+          const isText = /\.(js|mjs|cjs|jsx|json|lrc|srt|txt|md|css|html)$/i.test(file.name);
+          const isJs = /\.(js|mjs|cjs|jsx)$/i.test(file.name);
+          const maxSingleCompBytes = isText ? MAX_COMPANION_TEXT_BYTES : MAX_COMPANION_BINARY_BYTES;
+          if (file.size > maxSingleCompBytes) {
             setError(
-              `文件 ${file.name} 体积超过 12 MB 上限（当前 ${(file.size / (1024 * 1024)).toFixed(2)} MB）。`,
+              isText
+                ? `文本附属文件 ${file.name} 体积不能超过 10 MB（当前 ${(file.size / (1024 * 1024)).toFixed(2)} MB）。`
+                : `二进制附属文件 ${file.name} 体积不能超过 7.5 MB（Base64 编码上限 10 MB，当前 ${(file.size / (1024 * 1024)).toFixed(2)} MB）。`,
             );
+            return;
+          }
+          const isNewCompanion = !projectedCompanions.has(file.name);
+          if (isNewCompanion && projectedCompanions.size >= MAX_COMPANIONS_COUNT) {
+            setError(`附属文件最多支持 ${MAX_COMPANIONS_COUNT} 个，请先移除部分文件再添加。`);
             return;
           }
           const prevCompSize = projectedCompanions.get(file.name);
@@ -162,10 +175,12 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             return;
           }
 
-          const isText = /\.(js|mjs|cjs|jsx|json|lrc|srt|txt|md|css|html)$/i.test(file.name);
-          const isJs = /\.(js|mjs|cjs|jsx)$/i.test(file.name);
           if (isText) {
             const text = await file.text();
+            if (encoder.encode(text).byteLength > MAX_COMPANION_TEXT_BYTES) {
+              setError(`文本附属文件 ${file.name} UTF-8 体积不能超过 10 MB。`);
+              return;
+            }
             addedCompanions.push({
               name: file.name,
               content: text,
@@ -177,6 +192,10 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             });
           } else {
             const b64 = await readFileAsBase64(file);
+            if (b64.length > MAX_COMPANION_TEXT_BYTES) {
+              setError(`二进制附属文件 ${file.name} Base64 编码后超过 10 MB 上限。`);
+              return;
+            }
             addedCompanions.push({
               name: file.name,
               content: b64,
@@ -214,6 +233,19 @@ export const UploadModal: React.FC<UploadModalProps> = ({
     e.preventDefault();
     if (!title.trim() || !source.trim()) {
       setError('请填写脚本名称并提供主 .jsx 脚本源码。');
+      return;
+    }
+    const entryBytes = new TextEncoder().encode(source).byteLength;
+    if (entryBytes > MAX_ENTRY_SCRIPT_BYTES) {
+      setError(
+        `主脚本 UTF-8 体积不能超过 1 MB（当前 ${(entryBytes / (1024 * 1024)).toFixed(2)} MB）。`,
+      );
+      return;
+    }
+    const totalBundleBytes =
+      entryBytes + companions.reduce((sum, item) => sum + item.byteSize, 0);
+    if (totalBundleBytes > MAX_BUNDLE_TOTAL_BYTES) {
+      setError('脚本包总大小不能超过 12 MB，请删减大文件后重试。');
       return;
     }
     if (turnstileSiteKey && !turnstileToken) {

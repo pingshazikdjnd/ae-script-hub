@@ -184,6 +184,7 @@ vi.mock('../src/client/components/StudioHeader.tsx', () => ({
 
 import { App } from '../src/client/App.tsx';
 import { AdminDashboard } from '../src/client/components/AdminDashboard.tsx';
+import { AuthorManageModal } from '../src/client/components/AuthorManageModal.tsx';
 import { CodeEditor } from '../src/client/components/CodeEditor.tsx';
 import { ScriptUIRenderer } from '../src/client/components/ScriptUIRenderer.tsx';
 import { SecurityReportPanel } from '../src/client/components/SecurityReportPanel.tsx';
@@ -697,9 +698,17 @@ describe('App /admin round-trip sandbox & route recovery', () => {
     vi.stubGlobal('Image', MockImage);
     vi.stubGlobal('URL', { revokeObjectURL: vi.fn() });
     vi.stubGlobal('localStorage', { getItem: () => '{}', setItem: () => {} });
+    const bundleLoc = { pathname: '/s/bundle-a', origin: 'https://ae.example.com' };
     vi.stubGlobal('window', {
-      location: { pathname: '/s/bundle-a', origin: 'https://ae.example.com' },
-      history: { pushState: vi.fn() },
+      location: bundleLoc,
+      history: {
+        pushState: vi.fn((_s: unknown, _t: string, url?: string | URL | null) => {
+          if (url) bundleLoc.pathname = String(url);
+        }),
+        replaceState: vi.fn((_s: unknown, _t: string, url?: string | URL | null) => {
+          if (url) bundleLoc.pathname = String(url);
+        }),
+      },
       addEventListener: vi.fn(),
       removeEventListener: vi.fn(),
     });
@@ -745,7 +754,7 @@ describe('App /admin round-trip sandbox & route recovery', () => {
     expect((barCleared?.props.assets as VirtualAssetsInput)?.coverDataUrl).toBeUndefined();
     expect(barCleared?.props.canReset).toBe(true);
 
-    // Try loading a 404 script -> Script A stays active AND its cleared cover does NOT reappear
+    // Try loading a 404 script -> Script A stays active, selectedId/URL revert cleanly, AND cleared cover does NOT reappear
     const sidebar = findVNode(tree, (n) => n.type === ScriptSidebar);
     (sidebar!.props.onSelect as (id: string) => void)('missing-404');
     await flushMicrotasks();
@@ -753,6 +762,8 @@ describe('App /admin round-trip sandbox & route recovery', () => {
     expect(
       (findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.script as { id?: string })?.id,
     ).toBe('bundle-a');
+    expect(findVNode(tree, (n) => n.type === ScriptSidebar)?.props.selectedId).toBe('bundle-a');
+    expect(window.location.pathname).toBe('/s/bundle-a');
     const barAfter404 = findVNode(tree, (n) => n.type === VirtualAssetsBar);
     expect((barAfter404?.props.assets as VirtualAssetsInput)?.coverDataUrl).toBeUndefined();
     expect(barAfter404?.props.canReset).toBe(true);
@@ -766,5 +777,160 @@ describe('App /admin round-trip sandbox & route recovery', () => {
     const barAfterB = findVNode(tree, (n) => n.type === VirtualAssetsBar);
     expect((barAfterB?.props.assets as VirtualAssetsInput)?.coverDataUrl).toBe('data:image/png;base64,COVER_B');
     expect(barAfterB?.props.canReset).toBe(false);
+  });
+
+  it('sends X-Admin-Key on reaudit, handles 409, guards handleAuthorUpdated against cross-script/stale reaudit races, and stops auditing poll on 404', async () => {
+    const scriptA = {
+      ...SAMPLE_SCRIPTS[0],
+      id: 'remote-a',
+      title: 'Remote A',
+      filename: 'a.jsx',
+      source: 'var a = 1;',
+      status: 'auditing' as const,
+      isSample: false,
+    };
+    const scriptB = {
+      ...SAMPLE_SCRIPTS[1],
+      id: 'remote-b',
+      title: 'Remote B',
+      filename: 'b.jsx',
+      source: 'var b = 2;',
+      status: 'published' as const,
+      isSample: false,
+    };
+
+    const winLoc = { pathname: '/s/remote-a', origin: 'https://ae.example.com' };
+    vi.stubGlobal('URL', { revokeObjectURL: vi.fn() });
+    vi.stubGlobal('localStorage', { getItem: () => '{}', setItem: () => {} });
+    vi.stubGlobal('window', {
+      location: winLoc,
+      history: {
+        pushState: vi.fn((_s: unknown, _t: string, url?: string | URL | null) => {
+          if (url) winLoc.pathname = String(url);
+        }),
+        replaceState: vi.fn((_s: unknown, _t: string, url?: string | URL | null) => {
+          if (url) winLoc.pathname = String(url);
+        }),
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal('sessionStorage', {
+      getItem: (k: string) => (k === 'aesh_admin_key' ? 'admin-secret-xyz' : null),
+      setItem: () => {},
+      removeItem: () => {},
+    });
+
+    const reauditHeaders: Record<string, string>[] = [];
+    let pollCalls = 0;
+    let resolveInflightReaudit!: (res: Response) => void;
+    let reauditCallCount = 0;
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url === '/api/scripts/remote-a/reaudit') {
+          reauditHeaders.push((init?.headers ?? {}) as Record<string, string>);
+          reauditCallCount++;
+          if (reauditCallCount === 1) {
+            return new Response(JSON.stringify({ error: '版本冲突' }), { status: 409 });
+          }
+          return new Promise<Response>((resolve) => {
+            resolveInflightReaudit = resolve;
+          });
+        }
+        if (url === '/api/scripts/remote-a') {
+          pollCalls++;
+          if (pollCalls === 1) {
+            return new Response(JSON.stringify({ script: scriptA }), { status: 200 });
+          }
+          // Subsequent auditing poll gets 404 -> polling must stop
+          return new Response(JSON.stringify({ error: 'Not found' }), { status: 404 });
+        }
+        if (url === '/api/scripts/remote-b') {
+          return new Response(JSON.stringify({ script: scriptB }), { status: 200 });
+        }
+        return new Response(JSON.stringify({ scripts: [scriptA, scriptB] }), { status: 200 });
+      }),
+    );
+
+    vi.useFakeTimers();
+    try {
+      let tree = renderApp();
+      await flushMicrotasks();
+      tree = renderApp();
+
+      // 1. Auditing poll stops cleanly after receiving 404
+      await vi.advanceTimersByTimeAsync(1600);
+      await flushMicrotasks();
+      const callsAfter404 = pollCalls;
+      expect(callsAfter404).toBe(2);
+      await vi.advanceTimersByTimeAsync(6000);
+      await flushMicrotasks();
+      expect(pollCalls).toBe(callsAfter404);
+
+      // Switch inspector tab to security so reaudit button is rendered
+      const securityTabBtn = findVNode(
+        tree,
+        (n) => n.type === 'button' && JSON.stringify(n.props.children).includes('安全与 Workers AI 审毒'),
+      );
+      expect(securityTabBtn).not.toBeNull();
+      (securityTabBtn!.props.onClick as () => void)();
+      tree = renderApp();
+
+      // 2. First reaudit sends X-Admin-Key and surfaces 409 conflict message
+      const secPanel1 = findVNode(tree, (n) => n.type === SecurityReportPanel);
+      expect(secPanel1).not.toBeNull();
+      (secPanel1!.props.onReaudit as () => void)();
+      await flushMicrotasks();
+      tree = renderApp();
+      expect(reauditHeaders[0]['X-Admin-Key']).toBe('admin-secret-xyz');
+      expect(JSON.stringify(tree)).toContain('版本冲突');
+
+      // 3. Second reaudit in-flight on A, then handleAuthorUpdated saves v2 of A -> stale reaudit must NOT overwrite v2
+      const secPanel2 = findVNode(tree, (n) => n.type === SecurityReportPanel);
+      (secPanel2!.props.onReaudit as () => void)();
+      tree = renderApp();
+
+      const authorModal = findVNode(tree, (n) => n.type === AuthorManageModal);
+      (authorModal!.props.onUpdated as (s: typeof scriptA) => void)({
+        ...scriptA,
+        title: 'Remote A v2',
+        source: 'var a = 222;',
+        status: 'published',
+      });
+      tree = renderApp();
+
+      // Now stale reaudit settles with old title 'Remote A'
+      resolveInflightReaudit(
+        new Response(JSON.stringify({ script: { ...scriptA, title: 'Stale Reaudit A' } }), { status: 200 }),
+      );
+      await flushMicrotasks();
+      tree = renderApp();
+      expect(
+        (findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.script as { title?: string })?.title,
+      ).toBe('Remote A v2');
+
+      // 4. Switch to B, then a delayed onUpdated for A must NOT overwrite active script B
+      (findVNode(tree, (n) => n.type === ScriptSidebar)!.props.onSelect as (id: string) => void)('remote-b');
+      await flushMicrotasks();
+      tree = renderApp();
+      expect(
+        (findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.script as { id?: string })?.id,
+      ).toBe('remote-b');
+
+      const authorModalB = findVNode(tree, (n) => n.type === AuthorManageModal);
+      (authorModalB!.props.onUpdated as (s: typeof scriptA) => void)({
+        ...scriptA,
+        title: 'Late A Rollback',
+        source: 'var a = 999;',
+      });
+      tree = renderApp();
+      expect(
+        (findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.script as { id?: string })?.id,
+      ).toBe('remote-b');
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
