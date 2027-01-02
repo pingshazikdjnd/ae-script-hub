@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Film, Plus, Sparkles, Tag, Upload, X } from 'lucide-react';
 import type { VfxBlendHint, VfxClipRecord } from '../../shared/types.ts';
 import {
@@ -7,6 +7,7 @@ import {
   VFX_BLEND_META,
   VFX_MAX_BYTES,
   VFX_MAX_DURATION_SEC,
+  VFX_MAX_POSTER_BYTES,
   VFX_MAX_TAGS,
   VFX_PRESET_TAGS,
 } from '../../shared/vfx-utils.ts';
@@ -28,6 +29,8 @@ interface ProbedVideo {
   posterBlob: Blob | null;
 }
 
+const VIDEO_PROBE_OVERALL_TIMEOUT_MS = 8000;
+
 async function probeVideoAndCapturePoster(file: File): Promise<ProbedVideo> {
   const previewUrl = URL.createObjectURL(file);
   return new Promise((resolve, reject) => {
@@ -37,18 +40,49 @@ async function probeVideoAndCapturePoster(file: File): Promise<ProbedVideo> {
     video.playsInline = true;
 
     let settled = false;
+    let seekTimeout: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanupVideo = () => {
+      clearTimeout(overallTimeout);
+      if (seekTimeout !== null) {
+        clearTimeout(seekTimeout);
+        seekTimeout = null;
+      }
+      video.onloadedmetadata = null;
+      video.onseeked = null;
+      video.onerror = null;
+      try {
+        video.pause();
+      } catch {
+        // Ignore pause errors on detached/mock elements
+      }
+      video.removeAttribute('src');
+      try {
+        video.load();
+      } catch {
+        // Ignore load errors on detached/mock elements
+      }
+    };
+
     const finish = (posterBlob: Blob | null, dur: number, w: number, h: number) => {
       if (settled) return;
       settled = true;
-      resolve({ file, previewUrl, durationSec: dur, width: w, height: h, posterBlob });
+      cleanupVideo();
+      const safePoster = posterBlob && posterBlob.size <= VFX_MAX_POSTER_BYTES ? posterBlob : null;
+      resolve({ file, previewUrl, durationSec: dur, width: w, height: h, posterBlob: safePoster });
     };
 
     const fail = (msg: string) => {
       if (settled) return;
       settled = true;
+      cleanupVideo();
       URL.revokeObjectURL(previewUrl);
       reject(new Error(msg));
     };
+
+    const overallTimeout = setTimeout(() => {
+      fail('解析视频元数据超时，请确认文件完整且为浏览器支持的 .mp4 / .webm 编码');
+    }, VIDEO_PROBE_OVERALL_TIMEOUT_MS);
 
     video.onerror = () => fail('无法解析该视频，请确认是浏览器支持的 .mp4 / .webm 编码（如 H.264 / VP9）');
 
@@ -58,15 +92,17 @@ async function probeVideoAndCapturePoster(file: File): Promise<ProbedVideo> {
       const h = video.videoHeight || 1080;
       const targetSec = Math.min(Math.max(0.1, dur * 0.35), Math.max(0.1, dur - 0.1), 1.5);
 
-      const timeout = window.setTimeout(() => finish(null, dur, w, h), 2500);
+      seekTimeout = setTimeout(() => finish(null, dur, w, h), 2500);
       video.onseeked = () => {
-        window.clearTimeout(timeout);
+        if (seekTimeout !== null) {
+          clearTimeout(seekTimeout);
+          seekTimeout = null;
+        }
         try {
           const canvas = document.createElement('canvas');
-          const maxW = 640;
-          const scale = Math.min(1, maxW / w);
-          canvas.width = Math.max(160, Math.round(w * scale));
-          canvas.height = Math.max(90, Math.round(h * scale));
+          const scale = Math.min(1, 640 / w, 640 / h);
+          canvas.width = Math.max(1, Math.round(w * scale));
+          canvas.height = Math.max(1, Math.round(h * scale));
           const ctx = canvas.getContext('2d');
           if (ctx) {
             ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
@@ -85,12 +121,19 @@ async function probeVideoAndCapturePoster(file: File): Promise<ProbedVideo> {
       try {
         video.currentTime = targetSec;
       } catch {
-        window.clearTimeout(timeout);
+        if (seekTimeout !== null) {
+          clearTimeout(seekTimeout);
+          seekTimeout = null;
+        }
         finish(null, dur, w, h);
       }
     };
 
-    video.src = previewUrl;
+    try {
+      video.src = previewUrl;
+    } catch {
+      fail('无法加载该视频文件');
+    }
   });
 }
 
@@ -109,14 +152,39 @@ export const VfxUploadModal: React.FC<VfxUploadModalProps> = ({
   const [tags, setTags] = useState<string[]>(['粒子星光']);
   const [customTagInput, setCustomTagInput] = useState('');
   const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileResetNonce, setTurnstileResetNonce] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const probeSeqRef = useRef(0);
+  const previewUrlRef = useRef<string | null>(null);
+  const mountedRef = useRef(true);
+  const openRef = useRef(open);
+  openRef.current = open;
+
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      if (probed?.previewUrl) URL.revokeObjectURL(probed.previewUrl);
+      mountedRef.current = false;
+      probeSeqRef.current++;
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
     };
-  }, [probed]);
+  }, []);
+
+  useEffect(() => {
+    if (!open) {
+      probeSeqRef.current++;
+      setProbing(false);
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
+      setProbed(null);
+    }
+  }, [open]);
 
   if (!open) return null;
 
@@ -124,10 +192,15 @@ export const VfxUploadModal: React.FC<VfxUploadModalProps> = ({
     const file = e.target.files?.[0];
     e.target.value = '';
     if (!file) return;
+    const seq = ++probeSeqRef.current;
     setError(null);
     setProbing(true);
     try {
       const result = await probeVideoAndCapturePoster(file);
+      if (seq !== probeSeqRef.current || !mountedRef.current || !openRef.current) {
+        URL.revokeObjectURL(result.previewUrl);
+        return;
+      }
       const check = validateVfxUploadMeta({
         filename: file.name,
         byteSize: file.size,
@@ -138,15 +211,22 @@ export const VfxUploadModal: React.FC<VfxUploadModalProps> = ({
         setError(check.error || '视频不符合上传限制');
         return;
       }
-      if (probed?.previewUrl) URL.revokeObjectURL(probed.previewUrl);
+      if (previewUrlRef.current && previewUrlRef.current !== result.previewUrl) {
+        URL.revokeObjectURL(previewUrlRef.current);
+      }
+      previewUrlRef.current = result.previewUrl;
       setProbed(result);
       if (!title.trim()) {
         setTitle(file.name.replace(/\.[^.]+$/, ''));
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : '读取视频元数据失败');
+      if (seq === probeSeqRef.current && mountedRef.current) {
+        setError(err instanceof Error ? err.message : '读取视频元数据失败');
+      }
     } finally {
-      setProbing(false);
+      if (seq === probeSeqRef.current && mountedRef.current) {
+        setProbing(false);
+      }
     }
   };
 
@@ -170,6 +250,11 @@ export const VfxUploadModal: React.FC<VfxUploadModalProps> = ({
       setError('请先选择一个特效短片视频文件（≤ 20 秒，≤ 15 MB）。');
       return;
     }
+    const trimmedTitle = title.trim();
+    if (!trimmedTitle) {
+      setError('请填写短片名称。');
+      return;
+    }
     const mergedTags = normalizeVfxTags([...tags, ...normalizeVfxTags(customTagInput)]);
     if (mergedTags.length === 0) {
       setError('请至少选择或手动输入 1 个分类标签，方便大家筛选。');
@@ -188,7 +273,7 @@ export const VfxUploadModal: React.FC<VfxUploadModalProps> = ({
       if (probed.posterBlob) {
         fd.append('poster', new File([probed.posterBlob], 'poster.jpg', { type: 'image/jpeg' }));
       }
-      fd.append('title', title.trim());
+      fd.append('title', trimmedTitle);
       fd.append('author', author.trim() || 'Anonymous');
       fd.append('description', description.trim());
       fd.append('blendHint', blendHint);
@@ -199,7 +284,7 @@ export const VfxUploadModal: React.FC<VfxUploadModalProps> = ({
       if (turnstileToken) fd.append('turnstileToken', turnstileToken);
 
       const res = await fetch('/api/vfx', { method: 'POST', body: fd });
-      const data = (await res.json()) as {
+      const data = (await res.json().catch(() => ({}))) as {
         clip?: VfxClipRecord;
         manageToken?: string;
         error?: string;
@@ -209,19 +294,23 @@ export const VfxUploadModal: React.FC<VfxUploadModalProps> = ({
       }
 
       onUploaded(data.clip, data.manageToken);
-      if (probed.previewUrl) URL.revokeObjectURL(probed.previewUrl);
+      if (previewUrlRef.current) {
+        URL.revokeObjectURL(previewUrlRef.current);
+        previewUrlRef.current = null;
+      }
       setProbed(null);
       setTitle('');
       setAuthor('');
       setDescription('');
       setTags(['粒子星光']);
       setCustomTagInput('');
-      setTurnstileToken('');
       onClose();
     } catch (err) {
       setError(err instanceof Error ? err.message : '上传失败');
     } finally {
       setSubmitting(false);
+      setTurnstileToken('');
+      setTurnstileResetNonce((n) => n + 1);
     }
   };
 
@@ -421,7 +510,13 @@ export const VfxUploadModal: React.FC<VfxUploadModalProps> = ({
             />
           </div>
 
-          {turnstileSiteKey && <TurnstileWidget siteKey={turnstileSiteKey} onToken={setTurnstileToken} />}
+          {turnstileSiteKey && (
+            <TurnstileWidget
+              siteKey={turnstileSiteKey}
+              onToken={setTurnstileToken}
+              resetNonce={turnstileResetNonce}
+            />
+          )}
 
           {error && (
             <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-rose-300">

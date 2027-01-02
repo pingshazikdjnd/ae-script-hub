@@ -68,6 +68,36 @@ const CMD_SHELL_ESCAPE_OR_ENV =
   /\^|%[A-Za-z_][A-Za-z0-9_()-]*(?::[^%\r\n]*)?%|\$[A-Za-z0-9_{@*#?$'"!-]/;
 const DANGEROUS_SHELL_INDICATORS =
   /\b(powershell|pwsh|encodedcommand|cmd\.exe|certutil|bitsadmin|curl\s+|wget\s+|invoke-webrequest|iwr\s+|bash\s+-c|sh\s+-c|rm\s+-rf|reg\s+add|schtasks|mshta|wscript|cscript)\b|https?:\/\//i;
+const REMOTE_UNC_OR_SMB_PREFIX_RE = /^(?:\\\\|\/\/)/;
+const RAW_CMD_UNC_OR_SMB_RE = /(?:^|[\s"'=])(?:\\\\|\/\/)/;
+const URI_SCHEME_RE = /[a-z][a-z0-9+.-]*:\/\//i;
+const FFMPEG_PROTOCOL_PREFIX_RE =
+  /^(?:concat|subfile|crypto|cache|tee|data|file|pipe|fd|async|bluray|dvd|hls|icecast|prompeg|rist|srtp)(?:,[^:]*)?:/i;
+
+function hasUnsafeRemotePathOrProtocol(token: string): boolean {
+  const trimmed = token.trim();
+  if (!trimmed) return false;
+  if (
+    REMOTE_UNC_OR_SMB_PREFIX_RE.test(trimmed) ||
+    URI_SCHEME_RE.test(trimmed) ||
+    FFMPEG_PROTOCOL_PREFIX_RE.test(trimmed)
+  ) {
+    return true;
+  }
+  // Check option value after '=' (e.g. --config=//attacker/share or -i=tcp://...)
+  const eqIdx = trimmed.indexOf('=');
+  if (eqIdx >= 0) {
+    const rhs = trimmed.slice(eqIdx + 1).replace(/^['"]+|['"]+$/g, '');
+    if (
+      REMOTE_UNC_OR_SMB_PREFIX_RE.test(rhs) ||
+      URI_SCHEME_RE.test(rhs) ||
+      FFMPEG_PROTOCOL_PREFIX_RE.test(rhs)
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
 
 function normalizeBinName(rawBin: string): string {
   return (
@@ -91,7 +121,12 @@ function tokenizeShellCommand(cmd: string, allowSingleQuotes = true): string[] |
     if (quote) {
       if (ch === quote) {
         quote = null;
-      } else if (ch === '\\' && quote === '"' && i + 1 < cmd.length) {
+      } else if (
+        ch === '\\' &&
+        quote === '"' &&
+        i + 1 < cmd.length &&
+        (allowSingleQuotes || cmd[i + 1] === '"')
+      ) {
         cur += cmd[++i];
       } else {
         cur += ch;
@@ -106,8 +141,8 @@ function tokenizeShellCommand(cmd: string, allowSingleQuotes = true): string[] |
     }
     if (ch === '\\' && i + 1 < cmd.length) {
       const next = cmd[i + 1];
-      // Preserve Windows drive/path backslashes while unescaping POSIX shell escapes on flags (e.g. -\e)
-      if (cur === '' || cur.startsWith('-')) {
+      // Preserve Windows drive/UNC backslashes while unescaping POSIX shell escapes on flags (e.g. \-e, -\e)
+      if ((cur === '' && next !== '\\') || cur.startsWith('-')) {
         cur += next;
         i++;
         inToken = true;
@@ -169,10 +204,12 @@ function hasDisallowedInterpreterFlags(argTokens: string[], binLower: string): b
   return false;
 }
 
+const LINE_SPLIT_RE = /\r\n|[\r\n\u2028\u2029]/;
+
 function stripDirectivesForAst(source: string): { cleaned: string; directives: string[] } {
   const directives: string[] = [];
   const cleaned = source
-    .split(/\r?\n/)
+    .split(LINE_SPLIT_RE)
     .map((line) => {
       const trimmed = line.trim();
       if (/^#(target|targetengine|script|include|includepath|strict)\b/i.test(trimmed)) {
@@ -223,7 +260,9 @@ function isBenignCommandString(cmd: string): boolean {
   if (
     DANGEROUS_SHELL_INDICATORS.test(cmd) ||
     SHELL_CHAINING_OR_NL.test(cmd) ||
-    CMD_SHELL_ESCAPE_OR_ENV.test(cmd)
+    CMD_SHELL_ESCAPE_OR_ENV.test(cmd) ||
+    RAW_CMD_UNC_OR_SMB_RE.test(cmd) ||
+    URI_SCHEME_RE.test(cmd)
   ) {
     return false;
   }
@@ -231,11 +270,13 @@ function isBenignCommandString(cmd: string): boolean {
   const posixTokens = tokenizeShellCommand(cmd, true);
   if (!posixTokens || posixTokens.length === 0) return false;
   if (normalizeBinName(posixTokens[0]) !== binLower) return false;
+  if (posixTokens.slice(1).some((tok) => hasUnsafeRemotePathOrProtocol(tok))) return false;
   if (hasDisallowedInterpreterFlags(posixTokens.slice(1), binLower)) return false;
 
   const winTokens = tokenizeShellCommand(cmd, false);
   if (!winTokens || winTokens.length === 0) return false;
   if (normalizeBinName(winTokens[0]) !== binLower) return false;
+  if (winTokens.slice(1).some((tok) => hasUnsafeRemotePathOrProtocol(tok))) return false;
   return !hasDisallowedInterpreterFlags(winTokens.slice(1), binLower);
 }
 
@@ -244,6 +285,28 @@ function isBenignCallSystemArgs(args: unknown): boolean {
   const cmd = extractStaticStringArg(args[0]);
   if (cmd === null) return false;
   return isBenignCommandString(cmd);
+}
+
+const MAX_MEMBER_SEGMENT_LEN = 48;
+const MAX_STORED_FINDINGS = 200;
+
+const SEVERITY_PRIORITY: Record<RiskLevel, number> = {
+  critical: 0,
+  high: 1,
+  medium: 2,
+  low: 3,
+};
+
+function sanitizeComputedMemberSegment(raw: string): string {
+  const cleaned = raw
+    .replace(/[<>]/g, '')
+    .replace(/[\r\n\u2028\u2029\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return '[expr]';
+  return cleaned.length > MAX_MEMBER_SEGMENT_LEN
+    ? cleaned.slice(0, MAX_MEMBER_SEGMENT_LEN)
+    : cleaned;
 }
 
 function memberPath(node: unknown, depth = 0): string {
@@ -257,7 +320,7 @@ function memberPath(node: unknown, depth = 0): string {
     let prop = '';
     if (n.computed) {
       const staticProp = extractStaticStringArg(n.property);
-      prop = staticProp !== null ? staticProp : '[expr]';
+      prop = staticProp !== null ? sanitizeComputedMemberSegment(staticProp) : '[expr]';
     } else {
       prop = memberPath(n.property, depth + 1);
     }
@@ -396,6 +459,16 @@ const URL_MODULE_SPEC_RE = /^(?:data|https?):/i;
 const GLOBAL_NESTED_SENSITIVE_RE =
   /^(?:globalThis|global|window|self|this)\.(?:process|module|globalThis|global)$/;
 const ENTRY_SYSTEM_MEMBER_RE = /^(?:\$\.global|this|globalThis|global|window|self)\.system$/;
+const REFLECTION_GET_RE =
+  /^(?:(?:globalThis|global|window|self|this|\$\.global)\.)?(?:Reflect\.(?:get|getOwnPropertyDescriptor)|Object\.getOwnPropertyDescriptor)$/;
+const REFLECTION_INVOKE_RE =
+  /^(?:(?:globalThis|global|window|self|this|\$\.global)\.)?Reflect\.(?:apply|construct)$/;
+const REFLECTION_MEMBER_RE =
+  /^(?:(?:globalThis|global|window|self|this|\$\.global)\.)?(?:Reflect\.(?:get|apply|construct|getOwnPropertyDescriptor)|Object\.getOwnPropertyDescriptor)$/;
+const FILE_FOLDER_STATIC_PROP_RE =
+  /^(?:(?:globalThis|global|window|self|this|\$\.global)\.)?(?:File|Folder)\.(?:temp|desktop|myDocuments|startup|current|userData|appData|commonFiles|system|trash|fs)$/i;
+const FILE_FOLDER_STATIC_METHOD_RE =
+  /^(?:(?:globalThis|global|window|self|this|\$\.global)\.)?(?:File|Folder)\.(?:openDialog|saveDialog|selectDialog|getFiles)$/i;
 
 function isBenignConstructorAccess(
   node: Record<string, unknown>,
@@ -494,7 +567,11 @@ function isStaticBenignArgArray(argNode: unknown, binLower: string): boolean {
     if (!el) return false;
     const val = extractStaticStringArg(el);
     if (val === null) return false;
-    if (DANGEROUS_SHELL_INDICATORS.test(val) || SHELL_CHAINING_OR_NL.test(val)) {
+    if (
+      DANGEROUS_SHELL_INDICATORS.test(val) ||
+      SHELL_CHAINING_OR_NL.test(val) ||
+      hasUnsafeRemotePathOrProtocol(val)
+    ) {
       return false;
     }
     parts.push(val);
@@ -1020,9 +1097,465 @@ function isModuleInRequireMainGuard(
   );
 }
 
+function isIifeFunctionNode(node: unknown): node is Record<string, unknown> {
+  if (!node || typeof node !== 'object') return false;
+  const n = node as Record<string, unknown>;
+  return n.type === 'FunctionExpression' || n.type === 'ArrowFunctionExpression';
+}
+
+function isInstanceofPanelTest(node: unknown): boolean {
+  return Boolean(
+    node &&
+      typeof node === 'object' &&
+      (node as Record<string, unknown>).type === 'BinaryExpression' &&
+      (node as Record<string, unknown>).operator === 'instanceof' &&
+      memberPath((node as Record<string, unknown>).right) === 'Panel',
+  );
+}
+
+function isThisAliasAssignment(
+  node: Record<string, unknown>,
+  parent: Record<string, unknown> | null,
+  grandparent: Record<string, unknown> | null,
+): boolean {
+  if (!parent) return false;
+  if (
+    parent.type === 'VariableDeclarator' &&
+    parent.init === node &&
+    parent.id &&
+    typeof parent.id === 'object' &&
+    (parent.id as Record<string, unknown>).type === 'Identifier'
+  ) {
+    return true;
+  }
+  if (
+    parent.type === 'AssignmentExpression' &&
+    parent.operator === '=' &&
+    parent.right === node &&
+    parent.left &&
+    typeof parent.left === 'object' &&
+    (parent.left as Record<string, unknown>).type === 'Identifier' &&
+    grandparent?.type === 'ExpressionStatement'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isNonValueIdentifierPosition(
+  node: Record<string, unknown>,
+  parent: Record<string, unknown> | null,
+  grandparent: Record<string, unknown> | null,
+): boolean {
+  if (!parent) return false;
+  if (parent.type === 'VariableDeclarator' && parent.id === node) return true;
+  if (parent.type === 'AssignmentExpression' && parent.left === node) return true;
+  if (parent.type === 'AssignmentPattern' && parent.left === node) return true;
+  if (parent.type === 'RestElement' && parent.argument === node) return true;
+  if (parent.type === 'ArrayPattern') return true;
+  if (parent.type === 'MemberExpression' && !parent.computed && parent.property === node) {
+    return true;
+  }
+  if (parent.type === 'Property') {
+    if (parent.key === node && !parent.computed && !parent.shorthand) return true;
+    if (grandparent?.type === 'ObjectPattern' && parent.value === node) return true;
+  }
+  if (
+    (parent.type === 'MethodDefinition' || parent.type === 'PropertyDefinition') &&
+    !parent.computed &&
+    parent.key === node
+  ) {
+    return true;
+  }
+  if (
+    parent.type === 'FunctionDeclaration' ||
+    parent.type === 'FunctionExpression' ||
+    parent.type === 'ArrowFunctionExpression'
+  ) {
+    if (parent.id === node) return true;
+    if (Array.isArray(parent.params) && parent.params.includes(node)) return true;
+  }
+  if (
+    (parent.type === 'ClassDeclaration' || parent.type === 'ClassExpression') &&
+    parent.id === node
+  ) {
+    return true;
+  }
+  if (parent.type === 'CatchClause' && parent.param === node) return true;
+  if (
+    parent.type === 'ImportSpecifier' ||
+    parent.type === 'ImportDefaultSpecifier' ||
+    parent.type === 'ImportNamespaceSpecifier'
+  ) {
+    return true;
+  }
+  if (
+    parent.type === 'LabeledStatement' ||
+    parent.type === 'BreakStatement' ||
+    parent.type === 'ContinueStatement'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isEscapingThisExpression(
+  node: Record<string, unknown>,
+  parent: Record<string, unknown> | null,
+  grandparent: Record<string, unknown> | null,
+  ctx: WalkAstContext,
+  allowScriptUiIife = false,
+): boolean {
+  if (ctx.inClassOrMethod) return false;
+  if (!parent) return false;
+  if (parent.type === 'MemberExpression' && parent.object === node) return false;
+  if (parent.type === 'UnaryExpression' && parent.operator === 'typeof') return false;
+  if (parent.type === 'BinaryExpression') return false;
+  if (ctx.inNonArrowFunction && isThisAliasAssignment(node, parent, grandparent)) return false;
+  if (allowScriptUiIife) {
+    if (
+      parent.type === 'CallExpression' &&
+      isIifeFunctionNode(parent.callee) &&
+      Array.isArray(parent.arguments) &&
+      parent.arguments.includes(node)
+    ) {
+      return false;
+    }
+    if (
+      parent.type === 'ConditionalExpression' &&
+      (parent.consequent === node || parent.alternate === node) &&
+      isInstanceofPanelTest(parent.test)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function isEscapingThisAliasIdentifier(
+  node: Record<string, unknown>,
+  parent: Record<string, unknown> | null,
+  grandparent: Record<string, unknown> | null,
+  allowScriptUiIife = false,
+): boolean {
+  if (!parent) return false;
+  if (isNonValueIdentifierPosition(node, parent, grandparent)) return false;
+  if (parent.type === 'MemberExpression' && parent.object === node) return false;
+  if (
+    parent.type === 'UnaryExpression' &&
+    (parent.operator === 'typeof' || parent.operator === '!')
+  ) {
+    return false;
+  }
+  if (parent.type === 'BinaryExpression') return false;
+  if (parent.type === 'LogicalExpression' && parent.operator === '&&' && parent.left === node) {
+    return false;
+  }
+  if (
+    (parent.type === 'IfStatement' ||
+      parent.type === 'WhileStatement' ||
+      parent.type === 'DoWhileStatement' ||
+      parent.type === 'ForStatement' ||
+      parent.type === 'ConditionalExpression') &&
+    parent.test === node
+  ) {
+    return false;
+  }
+  if (isThisAliasAssignment(node, parent, grandparent)) return false;
+  if (allowScriptUiIife) {
+    if (
+      parent.type === 'CallExpression' &&
+      isIifeFunctionNode(parent.callee) &&
+      Array.isArray(parent.arguments) &&
+      parent.arguments.includes(node)
+    ) {
+      return false;
+    }
+    if (
+      parent.type === 'ConditionalExpression' &&
+      (parent.consequent === node || parent.alternate === node) &&
+      isInstanceofPanelTest(parent.test)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function collectThisAliasBindings(
+  ast: unknown,
+  identKeyMap: WeakMap<object, BindingKey>,
+  allowScriptUiIife = false,
+): Set<BindingKey> {
+  const thisAliasBindings = new Set<BindingKey>();
+  const assignEdges: Array<{ key: BindingKey; rhs: unknown }> = [];
+  const iifeArgEdges: Array<{ paramKey: BindingKey; arg: Record<string, unknown> }> = [];
+
+  walkAst(ast, (n, _p, _gp, ctx) => {
+    if (
+      allowScriptUiIife &&
+      n.type === 'CallExpression' &&
+      !ctx.inClassOrMethod &&
+      isIifeFunctionNode(n.callee) &&
+      Array.isArray(n.arguments) &&
+      Array.isArray(n.callee.params)
+    ) {
+      const params = n.callee.params as unknown[];
+      for (let i = 0; i < n.arguments.length && i < params.length; i++) {
+        const arg = n.arguments[i] as Record<string, unknown> | undefined;
+        const param = params[i] as Record<string, unknown> | undefined;
+        if (arg && param?.type === 'Identifier') {
+          const pk = identKeyMap.get(param);
+          if (pk) {
+            if (arg.type === 'ThisExpression') {
+              thisAliasBindings.add(pk);
+            } else if (arg.type === 'Identifier') {
+              iifeArgEdges.push({ paramKey: pk, arg });
+            }
+          }
+        }
+      }
+    }
+    if (
+      n.type === 'VariableDeclarator' &&
+      n.id &&
+      (n.id as Record<string, unknown>).type === 'Identifier' &&
+      n.init
+    ) {
+      const k = identKeyMap.get(n.id);
+      if (k) {
+        const initObj = n.init as Record<string, unknown>;
+        if (initObj.type === 'ThisExpression' && !ctx.inClassOrMethod) {
+          thisAliasBindings.add(k);
+        } else {
+          assignEdges.push({ key: k, rhs: n.init });
+        }
+      }
+    } else if (
+      n.type === 'AssignmentExpression' &&
+      n.operator === '=' &&
+      n.left &&
+      (n.left as Record<string, unknown>).type === 'Identifier' &&
+      n.right
+    ) {
+      const k = identKeyMap.get(n.left);
+      if (k) {
+        const rightObj = n.right as Record<string, unknown>;
+        if (rightObj.type === 'ThisExpression' && !ctx.inClassOrMethod) {
+          thisAliasBindings.add(k);
+        } else {
+          assignEdges.push({ key: k, rhs: n.right });
+        }
+      }
+    }
+  });
+
+  for (let pass = 0; pass < 8; pass++) {
+    let changed = false;
+    for (const edge of assignEdges) {
+      if (thisAliasBindings.has(edge.key)) continue;
+      const rhsObj = edge.rhs && typeof edge.rhs === 'object' ? (edge.rhs as Record<string, unknown>) : null;
+      if (rhsObj?.type === 'Identifier') {
+        const rk = identKeyMap.get(rhsObj);
+        if (rk && thisAliasBindings.has(rk)) {
+          thisAliasBindings.add(edge.key);
+          changed = true;
+        }
+      }
+    }
+    for (const edge of iifeArgEdges) {
+      if (thisAliasBindings.has(edge.paramKey)) continue;
+      const ak = identKeyMap.get(edge.arg);
+      if (ak && thisAliasBindings.has(ak)) {
+        thisAliasBindings.add(edge.paramKey);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  return thisAliasBindings;
+}
+
+function isFunctionOrProtoExpr(
+  expr: unknown,
+  identKeyMap: WeakMap<object, BindingKey>,
+  fnBindings: ReadonlySet<BindingKey>,
+  depth = 0,
+): boolean {
+  if (depth > 16 || !expr || typeof expr !== 'object') return false;
+  const e = expr as Record<string, unknown>;
+  if (e.type === 'FunctionExpression' || e.type === 'ArrowFunctionExpression') {
+    return true;
+  }
+  if (e.type === 'ChainExpression') {
+    return isFunctionOrProtoExpr(e.expression, identKeyMap, fnBindings, depth + 1);
+  }
+  if (e.type === 'SequenceExpression' && Array.isArray(e.expressions) && e.expressions.length > 0) {
+    return isFunctionOrProtoExpr(
+      e.expressions[e.expressions.length - 1],
+      identKeyMap,
+      fnBindings,
+      depth + 1,
+    );
+  }
+  if (e.type === 'Identifier') {
+    const k = identKeyMap.get(e);
+    return Boolean(k && fnBindings.has(k));
+  }
+  if (e.type === 'CallExpression') {
+    const callee = memberPath(e.callee);
+    if (
+      callee === 'Object.getPrototypeOf' ||
+      callee === 'Reflect.getPrototypeOf' ||
+      /(^|\.)(?:getPrototypeOf|bind)$/.test(callee)
+    ) {
+      return true;
+    }
+  }
+  if (e.type === 'MemberExpression') {
+    const p = staticPropName(e.property, Boolean(e.computed));
+    if (p === 'prototype' || p === '__proto__' || p === 'constructor') {
+      return true;
+    }
+    if (
+      !e.computed &&
+      p !== 'length' &&
+      e.object &&
+      typeof e.object === 'object' &&
+      ((e.object as Record<string, unknown>).type === 'ArrayExpression' ||
+        ((e.object as Record<string, unknown>).type === 'Literal' &&
+          typeof (e.object as Record<string, unknown>).value === 'string'))
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function collectFunctionOrProtoBindings(
+  ast: unknown,
+  identKeyMap: WeakMap<object, BindingKey>,
+): Set<BindingKey> {
+  const fnBindings = new Set<BindingKey>();
+  const assignEdges: Array<{ key: BindingKey; rhs: unknown }> = [];
+
+  walkAst(ast, (n) => {
+    if (n.type === 'FunctionDeclaration' && n.id && typeof n.id === 'object') {
+      const k = identKeyMap.get(n.id);
+      if (k) fnBindings.add(k);
+    } else if (
+      n.type === 'VariableDeclarator' &&
+      n.id &&
+      (n.id as Record<string, unknown>).type === 'Identifier' &&
+      n.init
+    ) {
+      const k = identKeyMap.get(n.id);
+      if (k) assignEdges.push({ key: k, rhs: n.init });
+    } else if (
+      n.type === 'AssignmentExpression' &&
+      n.left &&
+      (n.left as Record<string, unknown>).type === 'Identifier' &&
+      n.right
+    ) {
+      const k = identKeyMap.get(n.left);
+      if (k) assignEdges.push({ key: k, rhs: n.right });
+    }
+  });
+
+  for (let pass = 0; pass < 8; pass++) {
+    let changed = false;
+    for (const edge of assignEdges) {
+      if (!fnBindings.has(edge.key) && isFunctionOrProtoExpr(edge.rhs, identKeyMap, fnBindings)) {
+        fnBindings.add(edge.key);
+        changed = true;
+      }
+    }
+    if (!changed) break;
+  }
+
+  return fnBindings;
+}
+
+const REFLECTION_SENSITIVE_GLOBALS = new Set<BindingKey>([
+  'global:globalThis',
+  'global:global',
+  'global:window',
+  'global:self',
+  'global:process',
+  'global:module',
+  'global:$',
+  'global:system',
+  'global:Function',
+  'global:Reflect',
+]);
+
+function isDangerousReflectionCall(
+  calleePath: string,
+  args: unknown[],
+  identKeyMap: WeakMap<object, BindingKey>,
+  fnBindings: ReadonlySet<BindingKey>,
+  ctx: WalkAstContext,
+  extraSensitiveBindings?: ReadonlySet<BindingKey>,
+): boolean {
+  if (REFLECTION_INVOKE_RE.test(calleePath)) {
+    return true;
+  }
+  if (!REFLECTION_GET_RE.test(calleePath)) {
+    return false;
+  }
+  if (args.length < 2) {
+    return true;
+  }
+  const staticKey = extractStaticStringArg(args[1]);
+  if (staticKey === null) {
+    return true;
+  }
+  if (
+    staticKey === 'constructor' ||
+    staticKey === '__proto__' ||
+    staticKey === 'eval' ||
+    staticKey === 'Function' ||
+    staticKey === 'callSystem' ||
+    staticKey === 'BridgeTalk' ||
+    staticKey === 'scheduleTask' ||
+    DANGEROUS_LOADER_PROPS.has(staticKey)
+  ) {
+    return true;
+  }
+  const target = args[0];
+  if (!target || typeof target !== 'object') return false;
+  if (isFunctionOrProtoExpr(target, identKeyMap, fnBindings)) {
+    return true;
+  }
+  const t = target as Record<string, unknown>;
+  if (t.type === 'ThisExpression' && !ctx.inClassOrMethod) {
+    return true;
+  }
+  if (t.type === 'Identifier') {
+    const k = identKeyMap.get(t);
+    if (k && (REFLECTION_SENSITIVE_GLOBALS.has(k) || extraSensitiveBindings?.has(k))) {
+      return true;
+    }
+  }
+  if (t.type === 'MemberExpression') {
+    const p = memberPath(t);
+    if (
+      GLOBAL_NESTED_SENSITIVE_RE.test(p) ||
+      ENTRY_SYSTEM_MEMBER_RE.test(p) ||
+      p === '$.global'
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function isCompChildProcessBenign(
   compAst: unknown,
   identKeyMap: WeakMap<object, BindingKey> = buildLexicalScopeResolver(compAst),
+  fnBindings: ReadonlySet<BindingKey> = collectFunctionOrProtoBindings(compAst, identKeyMap),
+  compThisAliasBindings: ReadonlySet<BindingKey> = collectThisAliasBindings(compAst, identKeyMap, false),
 ): boolean {
 
   let hasVerifiedBenignCall = false;
@@ -1401,9 +1934,13 @@ function isCompChildProcessBenign(
     hasUnsafeConstruct = true;
   };
 
-  walkAst(compAst, (node, parent, _grandparent, ctx) => {
+  walkAst(compAst, (node, parent, grandparent, ctx) => {
     if (hasUnsafeConstruct) return;
     if (node.type === 'WithStatement') {
+      hasUnsafeConstruct = true;
+      return;
+    }
+    if (node.type === 'ThisExpression' && isEscapingThisExpression(node, parent, grandparent, ctx, false)) {
       hasUnsafeConstruct = true;
       return;
     }
@@ -1414,6 +1951,7 @@ function isCompChildProcessBenign(
         if (p.type !== 'Property') continue;
         const keyName = staticPropName(p.key, Boolean(p.computed));
         if (
+          (Boolean(p.computed) && keyName === null) ||
           keyName === 'constructor' ||
           keyName === '__proto__' ||
           (keyName !== null && DANGEROUS_LOADER_PROPS.has(keyName))
@@ -1443,6 +1981,7 @@ function isCompChildProcessBenign(
       const mPath = memberPath(node);
       const objNode = node.object as Record<string, unknown> | undefined;
       const objKey = objNode ? identKeyMap.get(objNode) : undefined;
+      const isThisAliasObj = Boolean(objKey && compThisAliasBindings.has(objKey));
       const objPath = memberPath(node.object);
       if (prop !== null && DANGEROUS_LOADER_PROPS.has(prop)) {
         hasUnsafeConstruct = true;
@@ -1462,7 +2001,20 @@ function isCompChildProcessBenign(
           return;
         }
       }
-      if (/^(?:globalThis|global|window|self|this)\.(eval|Function)$/.test(mPath)) {
+      if (
+        /^(?:globalThis|global|window|self|this)\.(eval|Function)$/.test(mPath) ||
+        (isThisAliasObj &&
+          (prop === 'eval' ||
+            prop === 'Function' ||
+            prop === 'process' ||
+            prop === 'module' ||
+            prop === 'globalThis' ||
+            prop === 'global' ||
+            prop === 'require' ||
+            prop === 'Reflect' ||
+            prop === 'fetch' ||
+            prop === 'WebSocket'))
+      ) {
         hasUnsafeConstruct = true;
         return;
       }
@@ -1474,19 +2026,31 @@ function isCompChildProcessBenign(
           return;
         }
       }
+      if (
+        !(parent?.type === 'CallExpression' && parent.callee === node) &&
+        REFLECTION_MEMBER_RE.test(mPath)
+      ) {
+        hasUnsafeConstruct = true;
+        return;
+      }
       if (node.computed && prop === null && objNode) {
+        const isLhsAssign = parent?.type === 'AssignmentExpression' && parent.left === node;
         const isUnsafeThisComputed =
-          objNode.type === 'ThisExpression' &&
-          !ctx.inClassOrMethod &&
-          !(parent?.type === 'AssignmentExpression' && parent.left === node);
+          objNode.type === 'ThisExpression' && !ctx.inClassOrMethod && !isLhsAssign;
+        const isUnsafeThisAliasComputed = isThisAliasObj && !isLhsAssign;
+        const isUnsafeFnOrProtoComputed =
+          !isLhsAssign && isFunctionOrProtoExpr(objNode, identKeyMap, fnBindings);
         if (
           isUnsafeThisComputed ||
+          isUnsafeThisAliasComputed ||
+          isUnsafeFnOrProtoComputed ||
           objKey === 'global:process' ||
           objKey === 'global:module' ||
           objKey === 'global:globalThis' ||
           objKey === 'global:global' ||
           objKey === 'global:window' ||
           objKey === 'global:self' ||
+          objKey === 'global:Reflect' ||
           GLOBAL_NESTED_SENSITIVE_RE.test(objPath)
         ) {
           hasUnsafeConstruct = true;
@@ -1505,7 +2069,8 @@ function isCompChildProcessBenign(
         /(^|\.)(eval|Function|constructor)$/.test(callee) ||
         callee === 'createRequire' ||
         callee === 'getBuiltinModule' ||
-        /(^|\.)(createRequire|getBuiltinModule)$/i.test(callee)
+        /(^|\.)(createRequire|getBuiltinModule)$/i.test(callee) ||
+        isDangerousReflectionCall(callee, args, identKeyMap, fnBindings, ctx, compThisAliasBindings)
       ) {
         hasUnsafeConstruct = true;
         return;
@@ -1590,7 +2155,8 @@ function isCompChildProcessBenign(
       if (
         key === 'global:process' ||
         key === 'global:globalThis' ||
-        key === 'global:global'
+        key === 'global:global' ||
+        key === 'global:Reflect'
       ) {
         const isSafeMemberObj = parent?.type === 'MemberExpression' && parent.object === node;
         const isTypeofGuard =
@@ -1614,6 +2180,13 @@ function isCompChildProcessBenign(
         key === 'global:getBuiltinModule' ||
         key === 'global:eval' ||
         key === 'global:Function'
+      ) {
+        hasUnsafeConstruct = true;
+        return;
+      }
+      if (
+        compThisAliasBindings.has(key) &&
+        isEscapingThisAliasIdentifier(node, parent, grandparent, false)
       ) {
         hasUnsafeConstruct = true;
         return;
@@ -1665,7 +2238,15 @@ function scanRegexMatches(
   while ((m = re.exec(source)) !== null) {
     const matchIndex = m.index;
     for (let i = lastOffset; i < matchIndex && i < source.length; i++) {
-      if (source.charCodeAt(i) === 10) currentLine++;
+      const code = source.charCodeAt(i);
+      if (
+        code === 10 ||
+        code === 8232 ||
+        code === 8233 ||
+        (code === 13 && source.charCodeAt(i + 1) !== 10)
+      ) {
+        currentLine++;
+      }
     }
     lastOffset = matchIndex;
     onMatch(m, currentLine);
@@ -1695,7 +2276,7 @@ export function scanScriptBundle(
   let hasDangerousShell = false;
   let parserMode: 'ast' | 'regex-fallback' = 'ast';
 
-  const entryLines = entrySource.split(/\r?\n/);
+  const entryLines = entrySource.split(LINE_SPLIT_RE);
   let totalLines = entryLines.length;
   let totalBytes = new TextEncoder().encode(entrySource).byteLength;
   const { cleaned, directives } = stripDirectivesForAst(entrySource);
@@ -1761,6 +2342,8 @@ export function scanScriptBundle(
     });
 
     const entryIdentKeyMap = buildLexicalScopeResolver(ast);
+    const entryFnBindings = collectFunctionOrProtoBindings(ast, entryIdentKeyMap);
+    const thisAliasBindings = collectThisAliasBindings(ast, entryIdentKeyMap, true);
     const systemAliasBindings = new Set<BindingKey>(['global:system']);
     const isSystemObjectExpr = (expr: unknown): boolean => {
       if (!expr || typeof expr !== 'object') return false;
@@ -1769,12 +2352,22 @@ export function scanScriptBundle(
         const k = entryIdentKeyMap.get(obj);
         return Boolean(k && systemAliasBindings.has(k));
       }
+      if (
+        obj.type === 'MemberExpression' &&
+        staticPropName(obj.property, Boolean(obj.computed)) === 'system' &&
+        obj.object &&
+        typeof obj.object === 'object' &&
+        (obj.object as Record<string, unknown>).type === 'Identifier'
+      ) {
+        const ok = entryIdentKeyMap.get(obj.object);
+        if (ok && thisAliasBindings.has(ok)) return true;
+      }
       return ENTRY_SYSTEM_MEMBER_RE.test(memberPath(obj));
     };
     const callSystemAliases = new Set<string>();
     const fileVarBindings = new Set<BindingKey>();
-    const isFileOrFolderHandleExpr = (expr: unknown): boolean => {
-      if (!expr || typeof expr !== 'object') return false;
+    const isFileOrFolderHandleExpr = (expr: unknown, depth = 0): boolean => {
+      if (depth > 16 || !expr || typeof expr !== 'object') return false;
       const obj = expr as Record<string, unknown>;
       if (obj.type === 'Identifier') {
         const k = entryIdentKeyMap.get(obj);
@@ -1785,38 +2378,55 @@ export function scanScriptBundle(
         if (ctor === 'File' || ctor === 'Folder' || /(^|\.)(File|Folder)$/.test(ctor)) {
           return true;
         }
-        if (
-          obj.type === 'CallExpression' &&
-          (/(^|\.)(?:File|Folder)\.(?:openDialog|saveDialog|selectDialog|getFiles)$/i.test(ctor) ||
-            /(^|\.)(?:openDlg|saveDlg|selectDlg)$/i.test(ctor))
-        ) {
-          return true;
+        if (obj.type === 'CallExpression') {
+          if (
+            /(^|\.)(?:File|Folder)\.(?:openDialog|saveDialog|selectDialog|getFiles)$/i.test(ctor) ||
+            /(^|\.)(?:openDlg|saveDlg|selectDlg|getFiles)$/i.test(ctor)
+          ) {
+            return true;
+          }
+          if (
+            obj.callee &&
+            typeof obj.callee === 'object' &&
+            (obj.callee as Record<string, unknown>).type === 'MemberExpression'
+          ) {
+            const calleeMem = obj.callee as Record<string, unknown>;
+            const mProp = staticPropName(calleeMem.property, Boolean(calleeMem.computed));
+            if (
+              mProp &&
+              /^(?:getFiles|openDlg|saveDlg|selectDlg|resolve|slice|filter|concat|pop|shift)$/i.test(
+                mProp,
+              ) &&
+              isFileOrFolderHandleExpr(calleeMem.object, depth + 1)
+            ) {
+              return true;
+            }
+          }
         }
         return false;
       }
       if (obj.type === 'MemberExpression') {
         const p = memberPath(obj);
-        return (
-          /(^|\.)(?:File|Folder)\.(?:temp|desktop|myDocuments|startup|current|userData|appData|commonFiles|system|trash|fs)$/i.test(
-            p,
-          ) || /(^|\.)project\.file$/i.test(p)
-        );
+        if (FILE_FOLDER_STATIC_PROP_RE.test(p) || /(^|\.)project\.file$/i.test(p)) {
+          return true;
+        }
+        if (obj.computed && isFileOrFolderHandleExpr(obj.object, depth + 1)) {
+          return true;
+        }
+        const prop = staticPropName(obj.property, Boolean(obj.computed));
+        if (prop === 'parent' && isFileOrFolderHandleExpr(obj.object, depth + 1)) {
+          return true;
+        }
       }
       return false;
     };
+
+    const entryAssignEdges: Array<{ key: BindingKey; name: string; rhs: unknown }> = [];
     walkAst(ast, (n) => {
       if (n.type === 'VariableDeclarator' && n.id && (n.id as Record<string, unknown>).type === 'Identifier' && n.init) {
         const name = String((n.id as Record<string, unknown>).name ?? '');
-        const target = memberPath(n.init);
-        if (isSystemObjectExpr(n.init)) {
-          const k = entryIdentKeyMap.get(n.id);
-          if (k) systemAliasBindings.add(k);
-        }
-        if (/(^|\.)callSystem$/i.test(target) || callSystemAliases.has(target)) callSystemAliases.add(name);
-        if (isFileOrFolderHandleExpr(n.init)) {
-          const k = entryIdentKeyMap.get(n.id);
-          if (k) fileVarBindings.add(k);
-        }
+        const k = entryIdentKeyMap.get(n.id);
+        if (k) entryAssignEdges.push({ key: k, name, rhs: n.init });
       } else if (
         n.type === 'AssignmentExpression' &&
         n.left &&
@@ -1824,22 +2434,54 @@ export function scanScriptBundle(
         n.right
       ) {
         const name = String((n.left as Record<string, unknown>).name ?? '');
-        const target = memberPath(n.right);
-        if (isSystemObjectExpr(n.right)) {
-          const k = entryIdentKeyMap.get(n.left);
-          if (k) systemAliasBindings.add(k);
-        }
-        if (/(^|\.)callSystem$/i.test(target) || callSystemAliases.has(target)) callSystemAliases.add(name);
-        if (isFileOrFolderHandleExpr(n.right)) {
-          const k = entryIdentKeyMap.get(n.left);
-          if (k) fileVarBindings.add(k);
-        }
+        const k = entryIdentKeyMap.get(n.left);
+        if (k) entryAssignEdges.push({ key: k, name, rhs: n.right });
       }
     });
 
-    walkAst(ast, (node, parent, _grandparent, ctx) => {
+    for (let pass = 0; pass < 8; pass++) {
+      let changed = false;
+      for (const edge of entryAssignEdges) {
+        const target = memberPath(edge.rhs);
+        if (isSystemObjectExpr(edge.rhs) && !systemAliasBindings.has(edge.key)) {
+          systemAliasBindings.add(edge.key);
+          changed = true;
+        }
+        if (
+          (/(^|\.)callSystem$/i.test(target) || callSystemAliases.has(target)) &&
+          !callSystemAliases.has(edge.name)
+        ) {
+          callSystemAliases.add(edge.name);
+          changed = true;
+        }
+        if (isFileOrFolderHandleExpr(edge.rhs) && !fileVarBindings.has(edge.key)) {
+          fileVarBindings.add(edge.key);
+          changed = true;
+        }
+      }
+      if (!changed) break;
+    }
+
+    const entryExtraSensitiveBindings = new Set<BindingKey>([
+      ...thisAliasBindings,
+      ...systemAliasBindings,
+    ]);
+
+    walkAst(ast, (node, parent, grandparent, ctx) => {
       const loc = node.loc as { start?: { line?: number } } | undefined;
       const line = loc?.start?.line ?? 1;
+
+      if (node.type === 'ThisExpression' && isEscapingThisExpression(node, parent, grandparent, ctx, true)) {
+        pushFinding(
+          entryFilename,
+          entryLines,
+          'dynamic_eval',
+          'high',
+          '疑似通过 this 逃逸全局对象',
+          '检测到在非类/方法作用域中将 this 赋值给变量、返回或传参，可能用于隐匿访问 system / eval / Socket。',
+          line,
+        );
+      }
 
       if (node.type === 'WithStatement') {
         if (isSystemObjectExpr(node.object)) {
@@ -1869,9 +2511,14 @@ export function scanScriptBundle(
       if (node.type === 'CallExpression') {
         const calleePath = memberPath(node.callee);
         const calleeNode = node.callee as Record<string, unknown> | undefined;
+        const callArgs = Array.isArray(node.arguments) ? node.arguments : [];
         const isComputedMemberCallee = Boolean(calleeNode?.type === 'MemberExpression' && calleeNode.computed);
         const computedCalleeObj = isComputedMemberCallee ? memberPath(calleeNode?.object) : '';
         const computedPropResolved = isComputedMemberCallee ? extractStaticStringArg(calleeNode?.property) : null;
+        const computedObjNode = isComputedMemberCallee
+          ? (calleeNode?.object as Record<string, unknown> | undefined)
+          : undefined;
+        const computedObjKey = computedObjNode ? entryIdentKeyMap.get(computedObjNode) : undefined;
 
         if (/(^|\.)callSystem$/i.test(calleePath) || callSystemAliases.has(calleePath)) {
           const isBenignLocalTool =
@@ -1917,15 +2564,37 @@ export function scanScriptBundle(
         } else if (
           isComputedMemberCallee &&
           computedPropResolved === null &&
-          ['$', '$.global', 'app', 'window', 'global', 'globalThis', 'self', 'this'].includes(computedCalleeObj)
+          (['$', '$.global', 'app', 'window', 'global', 'globalThis', 'self', 'Reflect'].includes(computedCalleeObj) ||
+            (computedCalleeObj === 'this' && !ctx.inClassOrMethod) ||
+            Boolean(computedObjKey && thisAliasBindings.has(computedObjKey)) ||
+            isFunctionOrProtoExpr(computedObjNode, entryIdentKeyMap, entryFnBindings))
         ) {
           pushFinding(
             entryFilename,
             entryLines,
             'dynamic_eval',
             'high',
-            `动态计算属性调用 (${computedCalleeObj}[...])`,
-            '检测到通过动态属性名调用敏感全局对象方法，可能用于隐藏恶意调用。',
+            `动态计算属性调用 (${computedCalleeObj || 'expr'}[...])`,
+            '检测到通过动态属性名调用敏感全局对象或函数原型方法，可能用于隐藏恶意调用。',
+            line,
+          );
+        } else if (
+          isDangerousReflectionCall(
+            calleePath,
+            callArgs,
+            entryIdentKeyMap,
+            entryFnBindings,
+            ctx,
+            entryExtraSensitiveBindings,
+          )
+        ) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `反射动态属性读取/调用 (${calleePath})`,
+            '检测到通过 Reflect / getOwnPropertyDescriptor 访问敏感属性或函数原型，可能用于绕过静态安全审查。',
             line,
           );
         } else if (calleePath === 'eval' || /(^|\.)eval$/.test(calleePath)) {
@@ -1950,6 +2619,26 @@ export function scanScriptBundle(
             'high',
             `动态函数构造 (${calleePath})`,
             '运行时动态编译执行字符串代码，可能隐匿恶意逻辑。',
+            line,
+          );
+        } else if (calleePath === 'BridgeTalk' || /(^|\.)BridgeTalk$/.test(calleePath)) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `跨应用脚本通信 (${calleePath})`,
+            '检测到 ExtendScript BridgeTalk 调用，可向 After Effects 或其他 Adobe 宿主发送并动态执行任意脚本代码。',
+            line,
+          );
+        } else if (calleePath === 'app.scheduleTask' || /(^|\.)scheduleTask$/.test(calleePath)) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `定时执行动态脚本 (${calleePath})`,
+            '检测到 app.scheduleTask 调用，可在延迟后动态求值并执行字符串脚本代码。',
             line,
           );
         } else if (calleePath === '$.evalFile' || /(^|\.)evalFile$/i.test(calleePath)) {
@@ -1982,7 +2671,12 @@ export function scanScriptBundle(
             '尝试通过 ExtendScript ExternalObject 加载本地原生二进制库，存在高权限执行风险。',
             line,
           );
-        } else if (calleePath === 'File' || calleePath === 'Folder' || /(^|\.)(File|Folder)$/.test(calleePath)) {
+        } else if (
+          calleePath === 'File' ||
+          calleePath === 'Folder' ||
+          /(^|\.)(File|Folder)$/.test(calleePath) ||
+          FILE_FOLDER_STATIC_METHOD_RE.test(calleePath)
+        ) {
           requirements.add('需在 AE 首选项开启「允许脚本写入文件和访问网络」');
           pushFinding(
             entryFilename,
@@ -1990,7 +2684,7 @@ export function scanScriptBundle(
             'filesystem',
             'medium',
             `访问本地文件系统 (${calleePath})`,
-            '脚本会读取或写入本地磁盘文件（如读取配套 JS/素材或输出临时文件）。',
+            '脚本会读取、枚举或写入本地磁盘文件（如读取配套 JS/素材、选择目录或输出临时文件）。',
             line,
           );
         } else if (calleePath === 'app.executeCommand' || /(^|\.)executeCommand$/i.test(calleePath)) {
@@ -2085,6 +2779,16 @@ export function scanScriptBundle(
             '脚本会读取或写入本地磁盘文件（如读取配套 JS/素材或输出临时文件）。',
             line,
           );
+        } else if (ctor === 'BridgeTalk' || /(^|\.)BridgeTalk$/.test(ctor)) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `跨应用脚本通信 (new ${ctor})`,
+            '检测到 ExtendScript BridgeTalk 实例构造，可向宿主应用发送并动态执行任意脚本代码。',
+            line,
+          );
         } else if (ctor === 'Function' || ctor === 'constructor' || /(^|\.)(Function|constructor)$/.test(ctor)) {
           pushFinding(
             entryFilename,
@@ -2135,6 +2839,16 @@ export function scanScriptBundle(
               '检测到解构 constructor / __proto__ 属性，可能用于动态构造并执行任意代码。',
               line,
             );
+          } else if (Boolean(p.computed) && keyName === null) {
+            pushFinding(
+              entryFilename,
+              entryLines,
+              'dynamic_eval',
+              'high',
+              '疑似通过动态计算键解构属性',
+              '检测到对象解构中使用动态计算属性名，可能用于隐匿提取 constructor 或敏感全局属性。',
+              line,
+            );
           }
         }
       }
@@ -2161,7 +2875,22 @@ export function scanScriptBundle(
             line,
           );
         }
-        if (ENTRY_SYSTEM_MEMBER_RE.test(mPath)) {
+        const objNode = node.object as Record<string, unknown> | undefined;
+        const objKey = objNode ? entryIdentKeyMap.get(objNode) : undefined;
+        const isThisAliasObj = Boolean(objKey && thisAliasBindings.has(objKey));
+        if (FILE_FOLDER_STATIC_PROP_RE.test(mPath)) {
+          requirements.add('需在 AE 首选项开启「允许脚本写入文件和访问网络」');
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'filesystem',
+            'medium',
+            `访问本地系统目录 (${mPath})`,
+            '脚本引用了 ExtendScript File/Folder 静态目录属性（如桌面、临时目录、用户文档等）。',
+            line,
+          );
+        }
+        if (ENTRY_SYSTEM_MEMBER_RE.test(mPath) || (isThisAliasObj && prop === 'system')) {
           const isMemberObj = parent?.type === 'MemberExpression' && parent.object === node;
           const isWithObj = parent?.type === 'WithStatement' && parent.object === node;
           if (!isMemberObj && !isWithObj && !isSafeGuard) {
@@ -2177,6 +2906,26 @@ export function scanScriptBundle(
             );
           }
         }
+        if (
+          isThisAliasObj &&
+          !isSafeGuard &&
+          (prop === '$' ||
+            prop === 'globalThis' ||
+            prop === 'global' ||
+            prop === 'process' ||
+            prop === 'require' ||
+            prop === 'Reflect')
+        ) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `通过 this 别名访问敏感全局成员 (${mPath})`,
+            '检测到通过 this 别名访问全局敏感对象或加载器属性，可能用于隐匿执行危险逻辑。',
+            line,
+          );
+        }
         if (mPath === '$.global') {
           const isMemberObj = parent?.type === 'MemberExpression' && parent.object === node;
           if (!isMemberObj && !isSafeGuard) {
@@ -2191,9 +2940,20 @@ export function scanScriptBundle(
             );
           }
         }
+        if (!isDirectCallCallee && REFLECTION_MEMBER_RE.test(mPath)) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `间接引用反射方法 (${mPath})`,
+            '检测到将 Reflect / getOwnPropertyDescriptor 方法赋值或传参，可能用于绕过静态安全审计。',
+            line,
+          );
+        }
         if (node.computed && prop === null) {
           const objPath = memberPath(node.object);
-          const objNode = node.object as Record<string, unknown> | undefined;
+          const isLhsAssign = parent?.type === 'AssignmentExpression' && parent.left === node;
           if (isSystemObjectExpr(node.object)) {
             hasDangerousShell = true;
             pushFinding(
@@ -2206,16 +2966,18 @@ export function scanScriptBundle(
               line,
             );
           } else if (
-            ['$', '$.global', 'globalThis', 'global', 'window', 'self'].includes(objPath) ||
-            (objNode?.type === 'ThisExpression' && !ctx.inNonArrowFunction)
+            ['$', '$.global', 'globalThis', 'global', 'window', 'self', 'Reflect'].includes(objPath) ||
+            (objNode?.type === 'ThisExpression' && !ctx.inClassOrMethod && !isLhsAssign) ||
+            (isThisAliasObj && !isLhsAssign) ||
+            (!isLhsAssign && isFunctionOrProtoExpr(objNode, entryIdentKeyMap, entryFnBindings))
           ) {
             pushFinding(
               entryFilename,
               entryLines,
               'dynamic_eval',
               'high',
-              `动态计算属性访问 (${objPath}[...])`,
-              '检测到通过动态属性名访问敏感全局对象，可能用于隐藏恶意调用。',
+              `动态计算属性访问 (${objPath || 'expr'}[...])`,
+              '检测到通过动态属性名访问敏感全局对象或函数原型，可能用于隐藏恶意调用。',
               line,
             );
           }
@@ -2232,8 +2994,12 @@ export function scanScriptBundle(
           );
         }
         if (
-          (!isDirectCallCallee && /^(?:globalThis|global|window|self|this|\$\.global)\.eval$/.test(mPath)) ||
-          (!isDirectCallOrNewCallee && /^(?:globalThis|global|window|self|this|\$\.global)\.Function$/.test(mPath))
+          (!isDirectCallCallee &&
+            (/^(?:globalThis|global|window|self|this|\$\.global)\.eval$/.test(mPath) ||
+              (isThisAliasObj && prop === 'eval'))) ||
+          (!isDirectCallOrNewCallee &&
+            (/^(?:globalThis|global|window|self|this|\$\.global)\.Function$/.test(mPath) ||
+              (isThisAliasObj && prop === 'Function')))
         ) {
           pushFinding(
             entryFilename,
@@ -2242,6 +3008,33 @@ export function scanScriptBundle(
             'high',
             `间接动态代码引用 (${mPath})`,
             '检测到对全局 eval / Function 的间接引用，可能用于绕过静态安全审计。',
+            line,
+          );
+        }
+        if (
+          !isDirectCallOrNewCallee &&
+          !isSafeGuard &&
+          (/^(?:globalThis|global|window|self|this|\$\.global)\.BridgeTalk$/.test(mPath) ||
+            (isThisAliasObj && prop === 'BridgeTalk'))
+        ) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `间接引用跨应用脚本通信 (${mPath})`,
+            '检测到对全局 BridgeTalk 构造器的间接引用，可能用于隐匿执行跨应用脚本代码。',
+            line,
+          );
+        }
+        if (!isDirectCallCallee && /(^|\.)scheduleTask$/.test(mPath)) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            `间接引用定时脚本执行 (${mPath})`,
+            '检测到未直接调用的 scheduleTask 引用，可能用于通过别名动态执行字符串脚本。',
             line,
           );
         }
@@ -2259,7 +3052,8 @@ export function scanScriptBundle(
         if (
           !isDirectCallOrNewCallee &&
           !isSafeGuard &&
-          /^(?:globalThis|global|window|self|this|\$\.global)\.Socket$/.test(mPath)
+          (/^(?:globalThis|global|window|self|this|\$\.global)\.Socket$/.test(mPath) ||
+            (isThisAliasObj && prop === 'Socket'))
         ) {
           pushFinding(
             entryFilename,
@@ -2274,7 +3068,8 @@ export function scanScriptBundle(
         if (
           !isDirectCallOrNewCallee &&
           !isSafeGuard &&
-          /^(?:globalThis|global|window|self|this|\$\.global)\.ExternalObject$/.test(mPath)
+          (/^(?:globalThis|global|window|self|this|\$\.global)\.ExternalObject$/.test(mPath) ||
+            (isThisAliasObj && prop === 'ExternalObject'))
         ) {
           pushFinding(
             entryFilename,
@@ -2340,7 +3135,8 @@ export function scanScriptBundle(
         } else if (
           key === 'global:$' ||
           key === 'global:globalThis' ||
-          key === 'global:global'
+          key === 'global:global' ||
+          key === 'global:Reflect'
         ) {
           const isMemberObj = parent?.type === 'MemberExpression' && parent.object === node;
           const isWithObj = parent?.type === 'WithStatement' && parent.object === node;
@@ -2351,10 +3147,30 @@ export function scanScriptBundle(
               'dynamic_eval',
               'high',
               `间接引用全局对象 (${key.slice(7)})`,
-              '检测到将 $ / globalThis / global 赋值给变量或作为参数传递，可能用于隐匿访问 system / evalFile / Socket。',
+              '检测到将 $ / globalThis / global / Reflect 赋值给变量或作为参数传递，可能用于隐匿访问 system / evalFile / Socket。',
               line,
             );
           }
+        } else if (!isDirectCallOrNewCallee && !isSafeGuard && key === 'global:BridgeTalk') {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            '跨应用脚本通信引用 (BridgeTalk)',
+            '检测到引用 ExtendScript BridgeTalk 全局对象，可能用于向宿主应用发送并动态执行脚本代码。',
+            line,
+          );
+        } else if (!isDirectCallCallee && !isSafeGuard && key === 'global:scheduleTask') {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            '间接引用定时脚本执行 (scheduleTask)',
+            '检测到裸 scheduleTask 标识符引用，可能配合 with(app) 或别名执行动态脚本。',
+            line,
+          );
         } else if (!isDirectCallOrNewCallee && !isSafeGuard && key === 'global:Socket') {
           pushFinding(
             entryFilename,
@@ -2373,6 +3189,20 @@ export function scanScriptBundle(
             'high',
             '间接引用原生扩展构造器 (ExternalObject)',
             '检测到将 ExternalObject 赋值或传参，可能用于隐匿加载原生动态库。',
+            line,
+          );
+        } else if (
+          key &&
+          thisAliasBindings.has(key) &&
+          isEscapingThisAliasIdentifier(node, parent, grandparent, true)
+        ) {
+          pushFinding(
+            entryFilename,
+            entryLines,
+            'dynamic_eval',
+            'high',
+            '疑似通过 this 别名逃逸全局对象',
+            '检测到将 this 别名变量返回、传参或写入外部结构，可能用于隐匿逃逸全局对象。',
             line,
           );
         }
@@ -2439,15 +3269,19 @@ export function scanScriptBundle(
     scanRegexMatches(cleaned, /\bExternalObject\b/, (_m, line) => {
       pushFinding(entryFilename, entryLines, 'system_exec', 'high', '加载原生动态链接库 (ExternalObject)', '尝试加载原生本地扩展库。', line);
     });
-    scanRegexMatches(cleaned, /\b(?:new\s+)?(?:File|Folder)\s*\(/, (_m, line) => {
-      requirements.add('需在 AE 首选项开启「允许脚本写入文件和访问网络」');
-      pushFinding(entryFilename, entryLines, 'filesystem', 'medium', '访问本地文件系统 (File/Folder)', '脚本读写本地磁盘。', line);
-    });
+    scanRegexMatches(
+      cleaned,
+      /\b(?:new\s+)?(?:File|Folder)\s*\(|\b(?:File|Folder)\s*\.\s*(?:temp|desktop|myDocuments|startup|current|userData|appData|commonFiles|system|trash|fs|openDialog|saveDialog|selectDialog|getFiles)\b/i,
+      (_m, line) => {
+        requirements.add('需在 AE 首选项开启「允许脚本写入文件和访问网络」');
+        pushFinding(entryFilename, entryLines, 'filesystem', 'medium', '访问本地文件系统 (File/Folder)', '脚本读写或枚举本地磁盘目录。', line);
+      },
+    );
     scanRegexMatches(cleaned, /\.execute\s*\(/i, (_m, line) => {
       pushFinding(entryFilename, entryLines, 'filesystem', 'high', '启动外部程序 (.execute)', '正则降级扫描检测到直接执行本地文件调用。', line);
     });
-    scanRegexMatches(cleaned, /\beval\b|\bFunction\b|\bevalFile\b|\.constructor\b|\bwith\s*\(|\$\.global\b/, (_m, line) => {
-      pushFinding(entryFilename, entryLines, 'dynamic_eval', 'high', '动态代码执行 (eval / Function / evalFile / constructor / with)', '存在动态执行外部或字符串代码的风险。', line);
+    scanRegexMatches(cleaned, /\beval\b|\bFunction\b|\bevalFile\b|\bBridgeTalk\b|\bscheduleTask\b|\.constructor\b|\bwith\s*\(|\$\.global\b/, (_m, line) => {
+      pushFinding(entryFilename, entryLines, 'dynamic_eval', 'high', '动态代码执行 (eval / Function / evalFile / BridgeTalk / scheduleTask / constructor / with)', '存在动态执行外部或字符串代码的风险。', line);
     });
     scanRegexMatches(cleaned, /\bexecuteCommand\b/i, (_m, line) => {
       pushFinding(entryFilename, entryLines, 'ae_dom', 'high', '执行 AE 菜单命令 (executeCommand)', '存在触发内置菜单命令风险。', line);
@@ -2465,7 +3299,7 @@ export function scanScriptBundle(
   // ---------- 2. Scan Companion JS Files (e.g., Node.js helpers like spectrum_bake.js) ----------
   for (const comp of companions) {
     scannedFiles.push(comp.name);
-    const compLines = comp.source.split(/\r?\n/);
+    const compLines = comp.source.split(LINE_SPLIT_RE);
     totalLines += compLines.length;
     totalBytes += new TextEncoder().encode(comp.source).byteLength;
     requirements.add(`需将配套脚本 ${comp.name} 置于同一目录`);
@@ -2496,7 +3330,14 @@ export function scanScriptBundle(
     if (compAst) {
       try {
         const compIdentKeyMap = buildLexicalScopeResolver(compAst);
-        const childProcessBenign = isCompChildProcessBenign(compAst, compIdentKeyMap);
+        const compFnBindings = collectFunctionOrProtoBindings(compAst, compIdentKeyMap);
+        const compThisAliasBindings = collectThisAliasBindings(compAst, compIdentKeyMap, false);
+        const childProcessBenign = isCompChildProcessBenign(
+          compAst,
+          compIdentKeyMap,
+          compFnBindings,
+          compThisAliasBindings,
+        );
         const inspectModuleRef = (mod: string, line: number, via: string) => {
           if (/^data:/i.test(mod)) {
             hasDangerousShell = true;
@@ -2610,7 +3451,17 @@ export function scanScriptBundle(
           const loc = node.loc as { start?: { line?: number } } | undefined;
           const line = loc?.start?.line ?? 1;
 
-          if (node.type === 'WithStatement') {
+          if (node.type === 'ThisExpression' && isEscapingThisExpression(node, parent, grandparent, ctx, false)) {
+            pushFinding(
+              comp.name,
+              compLines,
+              'dynamic_eval',
+              'high',
+              '配套 JS 疑似通过 this 逃逸全局对象',
+              '检测到在非类/方法作用域中将 this 返回、赋值或传参，可能用于隐匿访问 globalThis / process / module。',
+              line,
+            );
+          } else if (node.type === 'WithStatement') {
             pushFinding(
               comp.name,
               compLines,
@@ -2645,6 +3496,16 @@ export function scanScriptBundle(
                   'high',
                   `配套 JS 解构敏感属性 (${keyName})`,
                   '检测到解构 constructor / __proto__ 属性，可能用于动态构造并执行任意代码。',
+                  line,
+                );
+              } else if (Boolean(p.computed) && keyName === null) {
+                pushFinding(
+                  comp.name,
+                  compLines,
+                  'dynamic_eval',
+                  'high',
+                  '配套 JS 使用动态计算键解构属性',
+                  '检测到对象解构中使用动态计算属性名，可能用于隐匿提取 constructor 或内置模块加载器。',
                   line,
                 );
               }
@@ -2684,6 +3545,7 @@ export function scanScriptBundle(
               parent?.type === 'BinaryExpression';
             const objNode = node.object as Record<string, unknown> | undefined;
             const objKey = objNode ? compIdentKeyMap.get(objNode) : undefined;
+            const isThisAliasObj = Boolean(objKey && compThisAliasBindings.has(objKey));
             const objPath = memberPath(node.object);
             if (prop !== null && DANGEROUS_LOADER_PROPS.has(prop)) {
               hasDangerousShell = true;
@@ -2740,6 +3602,25 @@ export function scanScriptBundle(
                   line,
                 );
               }
+            } else if (
+              isThisAliasObj &&
+              !isSafeGuard &&
+              (prop === 'process' ||
+                prop === 'module' ||
+                prop === 'globalThis' ||
+                prop === 'global' ||
+                prop === 'require' ||
+                prop === 'Reflect')
+            ) {
+              pushFinding(
+                comp.name,
+                compLines,
+                'dynamic_eval',
+                'high',
+                `配套 JS 通过 this 别名访问敏感成员 (${mPath})`,
+                '检测到通过 this 别名访问 process / module / globalThis / require / Reflect，可能用于隐匿加载模块或执行动态代码。',
+                line,
+              );
             } else if (GLOBAL_NESTED_SENSITIVE_RE.test(mPath)) {
               const isSafeMemberObj = parent?.type === 'MemberExpression' && parent.object === node;
               if (!isSafeMemberObj && !isSafeGuard) {
@@ -2753,40 +3634,59 @@ export function scanScriptBundle(
                   line,
                 );
               }
+            } else if (!isDirectCallCallee && REFLECTION_MEMBER_RE.test(mPath)) {
+              pushFinding(
+                comp.name,
+                compLines,
+                'dynamic_eval',
+                'high',
+                `配套 JS 间接引用反射方法 (${mPath})`,
+                '检测到将 Reflect / getOwnPropertyDescriptor 方法赋值或传参，可能用于绕过静态安全审计。',
+                line,
+              );
             } else if (node.computed && prop === null && objNode) {
+              const isLhsAssign = parent?.type === 'AssignmentExpression' && parent.left === node;
               const isUnsafeThisComputed =
-                objNode.type === 'ThisExpression' &&
-                !ctx.inClassOrMethod &&
-                !(parent?.type === 'AssignmentExpression' && parent.left === node);
+                objNode.type === 'ThisExpression' && !ctx.inClassOrMethod && !isLhsAssign;
+              const isUnsafeThisAliasComputed = isThisAliasObj && !isLhsAssign;
+              const isUnsafeFnOrProtoComputed =
+                !isLhsAssign && isFunctionOrProtoExpr(objNode, compIdentKeyMap, compFnBindings);
               if (
                 isUnsafeThisComputed ||
+                isUnsafeThisAliasComputed ||
+                isUnsafeFnOrProtoComputed ||
                 objKey === 'global:process' ||
                 objKey === 'global:module' ||
                 objKey === 'global:globalThis' ||
                 objKey === 'global:global' ||
                 objKey === 'global:window' ||
                 objKey === 'global:self' ||
+                objKey === 'global:Reflect' ||
                 GLOBAL_NESTED_SENSITIVE_RE.test(objPath)
               ) {
                 const label =
                   objNode.type === 'ThisExpression'
                     ? 'this'
-                    : objKey
-                      ? String(objKey).slice(7)
-                      : objPath;
+                    : objKey && typeof objKey === 'string' && objKey.startsWith('global:')
+                      ? objKey.slice(7)
+                      : objPath || 'fn';
                 pushFinding(
                   comp.name,
                   compLines,
                   'dynamic_eval',
                   'high',
                   `配套 JS 动态计算属性访问 (${label}[...])`,
-                  '检测到对敏感全局对象或 process / module 的动态计算属性访问，可能用于隐藏模块加载器或 eval 调用。',
+                  '检测到对敏感全局对象、函数原型或 process / module 的动态计算属性访问，可能用于隐藏 constructor、模块加载器或 eval 调用。',
                   line,
                 );
               }
             } else if (
-              (!isDirectCallCallee && /^(?:globalThis|global|window|self|this)\.eval$/.test(mPath)) ||
-              (!isDirectCallOrNewCallee && /^(?:globalThis|global|window|self|this)\.Function$/.test(mPath))
+              (!isDirectCallCallee &&
+                (/^(?:globalThis|global|window|self|this)\.eval$/.test(mPath) ||
+                  (isThisAliasObj && prop === 'eval'))) ||
+              (!isDirectCallOrNewCallee &&
+                (/^(?:globalThis|global|window|self|this)\.Function$/.test(mPath) ||
+                  (isThisAliasObj && prop === 'Function')))
             ) {
               pushFinding(
                 comp.name,
@@ -2800,7 +3700,8 @@ export function scanScriptBundle(
             } else if (
               !isDirectCallOrNewCallee &&
               !isSafeGuard &&
-              /^(?:globalThis|global|window|self|this)\.(fetch|WebSocket)$/.test(mPath)
+              (/^(?:globalThis|global|window|self|this)\.(fetch|WebSocket)$/.test(mPath) ||
+                (isThisAliasObj && (prop === 'fetch' || prop === 'WebSocket')))
             ) {
               pushFinding(
                 comp.name,
@@ -2867,7 +3768,26 @@ export function scanScriptBundle(
                 }
               }
             }
-            if (callee === 'fetch' || /^(?:globalThis|global|window|self)\.fetch$/.test(callee)) {
+            const calleeMemObj =
+              node.callee &&
+              typeof node.callee === 'object' &&
+              (node.callee as Record<string, unknown>).type === 'MemberExpression'
+                ? ((node.callee as Record<string, unknown>).object as Record<string, unknown> | undefined)
+                : undefined;
+            const calleeObjKey = calleeMemObj ? compIdentKeyMap.get(calleeMemObj) : undefined;
+            const isThisAliasFetchCall = Boolean(
+              calleeObjKey &&
+                compThisAliasBindings.has(calleeObjKey) &&
+                staticPropName(
+                  (node.callee as Record<string, unknown>).property,
+                  Boolean((node.callee as Record<string, unknown>).computed),
+                ) === 'fetch',
+            );
+            if (
+              callee === 'fetch' ||
+              /^(?:globalThis|global|window|self|this)\.fetch$/.test(callee) ||
+              isThisAliasFetchCall
+            ) {
               pushFinding(
                 comp.name,
                 compLines,
@@ -2899,6 +3819,18 @@ export function scanScriptBundle(
                 'high',
                 `配套 JS 动态构造函数 ${callee}`,
                 '存在隐藏恶意逻辑风险。',
+                line,
+              );
+            } else if (
+              isDangerousReflectionCall(callee, args, compIdentKeyMap, compFnBindings, ctx, compThisAliasBindings)
+            ) {
+              pushFinding(
+                comp.name,
+                compLines,
+                'dynamic_eval',
+                'high',
+                `配套 JS 反射动态属性读取/调用 (${callee})`,
+                '检测到通过 Reflect / getOwnPropertyDescriptor 访问敏感属性或函数原型，可能用于绕过静态安全审查。',
                 line,
               );
             }
@@ -2945,7 +3877,12 @@ export function scanScriptBundle(
                   line,
                 );
               }
-            } else if (key === 'global:process' || key === 'global:globalThis' || key === 'global:global') {
+            } else if (
+              key === 'global:process' ||
+              key === 'global:globalThis' ||
+              key === 'global:global' ||
+              key === 'global:Reflect'
+            ) {
               const isSafeMemberObj = parent?.type === 'MemberExpression' && parent.object === node;
               const isSafeGuard = isTypeofGuard || parent?.type === 'BinaryExpression';
               if (!isSafeMemberObj && !isSafeGuard) {
@@ -3015,6 +3952,20 @@ export function scanScriptBundle(
                 'high',
                 `配套 JS 间接动态代码引用 (${key.slice(7)})`,
                 '检测到 eval / Function 被间接引用，存在隐藏恶意逻辑风险。',
+                line,
+              );
+            } else if (
+              key &&
+              compThisAliasBindings.has(key) &&
+              isEscapingThisAliasIdentifier(node, parent, grandparent, false)
+            ) {
+              pushFinding(
+                comp.name,
+                compLines,
+                'dynamic_eval',
+                'high',
+                '配套 JS 疑似通过 this 别名逃逸全局对象',
+                '检测到将 this 别名变量返回、传参或写入外部结构，可能用于隐匿访问 globalThis / process / module。',
                 line,
               );
             }
@@ -3117,6 +4068,27 @@ export function scanScriptBundle(
     score = Math.min(100, score);
   }
 
+  let storedFindings = deduped;
+  if (deduped.length > MAX_STORED_FINDINGS) {
+    const prioritized = [...deduped].sort(
+      (a, b) => SEVERITY_PRIORITY[a.severity] - SEVERITY_PRIORITY[b.severity],
+    );
+    const kept = prioritized.slice(0, MAX_STORED_FINDINGS);
+    const omittedCount = deduped.length - MAX_STORED_FINDINGS;
+    const lastFinding = deduped[deduped.length - 1];
+    kept.push({
+      id: 'f-truncated',
+      file: lastFinding?.file ?? entryFilename,
+      category: kept[0]?.category ?? 'dynamic_eval',
+      severity: 'low',
+      title: `已折叠其余 ${omittedCount} 条静态扫描告警（共 ${deduped.length} 条）`,
+      detail: `为防止超大报告导致存储膨胀，仅保留按严重等级优先排序的前 ${MAX_STORED_FINDINGS} 条告警；评分与安全分级仍基于全部 ${deduped.length} 条去重告警计算。`,
+      line: lastFinding?.line ?? 1,
+      snippet: '',
+    });
+    storedFindings = kept;
+  }
+
   return {
     classification,
     riskLevel,
@@ -3126,7 +4098,7 @@ export function scanScriptBundle(
     permissions: Array.from(permissions),
     requirements: Array.from(requirements),
     scannedFiles,
-    findings: deduped,
+    findings: storedFindings,
     stats: {
       lines: totalLines,
       bytes: totalBytes,

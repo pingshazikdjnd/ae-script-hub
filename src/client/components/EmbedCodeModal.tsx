@@ -8,16 +8,31 @@ interface EmbedCodeModalProps {
   onClose: () => void;
 }
 
+function escapeHtmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 export const EmbedCodeModal: React.FC<EmbedCodeModalProps> = ({ open, script, onClose }) => {
   const [viewMode, setViewMode] = useState<'both' | 'comp' | 'ui'>('both');
-  const [height, setHeight] = useState(520);
+  const [heightInput, setHeightInput] = useState('520');
   const [copied, setCopied] = useState(false);
 
   if (!open) return null;
 
+  const trimmedHeight = heightInput.trim();
+  const parsedHeight = trimmedHeight === '' ? 520 : Number(trimmedHeight);
+  const clampedHeight = Number.isFinite(parsedHeight)
+    ? Math.min(1200, Math.max(320, Math.round(parsedHeight)))
+    : 520;
+
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://ae-script-hub.example';
   const embedUrl = `${origin}/embed/${encodeURIComponent(script.id)}?view=${viewMode}`;
-  const iframeSnippet = `<iframe src="${embedUrl}" width="100%" height="${height}" style="border:1px solid #282833;border-radius:12px;background:#111116;" loading="lazy" title="${script.title.replace(/"/g, '&quot;')} - AE Script Hub"></iframe>`;
+  const iframeSnippet = `<iframe src="${embedUrl}" width="100%" height="${clampedHeight}" style="border:1px solid #282833;border-radius:12px;background:#111116;" loading="lazy" title="${escapeHtmlAttr(script.title)} - AE Script Hub"></iframe>`;
 
   const handleCopy = async () => {
     try {
@@ -79,10 +94,11 @@ export const EmbedCodeModal: React.FC<EmbedCodeModalProps> = ({ open, script, on
               <input
                 type="number"
                 min={320}
-                max={960}
+                max={1200}
                 step={20}
-                value={height}
-                onChange={(e) => setHeight(Math.max(320, Math.min(960, Number(e.target.value) || 520)))}
+                value={heightInput}
+                onChange={(e) => setHeightInput(e.target.value)}
+                onBlur={() => setHeightInput(String(clampedHeight))}
                 className="w-full rounded bg-[#121217] border border-[#2d2d3a] px-3 py-1.5 font-mono text-white focus:outline-none focus:border-[#4f7cff]"
               />
             </div>

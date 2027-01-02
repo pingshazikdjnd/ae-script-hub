@@ -6,14 +6,87 @@ import type {
   VirtualVideoAssetMeta,
 } from '../../shared/types.ts';
 
+const VIDEO_METADATA_PROBE_TIMEOUT_MS = 5000;
+
 export function parseScriptIdFromPath(pathname: string): string | null {
   const m = pathname.match(/^\/s\/([^/?#]+)$/);
-  return m ? decodeURIComponent(m[1]) : null;
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return null;
+  }
 }
 
 export function parseEmbedIdFromPath(pathname: string): string | null {
   const m = pathname.match(/^\/embed\/([^/?#]+)$/);
-  return m ? decodeURIComponent(m[1]) : null;
+  if (!m) return null;
+  try {
+    return decodeURIComponent(m[1]);
+  } catch {
+    return null;
+  }
+}
+
+async function probeVideoAssetMeta(
+  url: string,
+  assetName: string,
+  timeoutMs = VIDEO_METADATA_PROBE_TIMEOUT_MS,
+): Promise<VirtualVideoAssetMeta> {
+  const fallbackMeta: VirtualVideoAssetMeta = {
+    url,
+    name: `${assetName} (包内自带)`,
+    width: 1920,
+    height: 1080,
+    duration: 6,
+  };
+  const video = document.createElement('video');
+  video.preload = 'metadata';
+  video.muted = true;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  try {
+    return await new Promise<VirtualVideoAssetMeta>((resolve) => {
+      let settled = false;
+      const finish = (meta: VirtualVideoAssetMeta) => {
+        if (settled) return;
+        settled = true;
+        resolve(meta);
+      };
+      timer = setTimeout(() => finish(fallbackMeta), timeoutMs);
+      video.onloadedmetadata = () =>
+        finish({
+          url,
+          name: `${assetName} (包内自带)`,
+          width: video.videoWidth || 1920,
+          height: video.videoHeight || 1080,
+          duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 6,
+        });
+      video.onerror = () => finish(fallbackMeta);
+      try {
+        video.src = url;
+      } catch {
+        finish(fallbackMeta);
+      }
+    });
+  } finally {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+    video.onloadedmetadata = null;
+    video.onerror = null;
+    try {
+      video.pause();
+    } catch {
+      // Ignore pause errors on detached/mock video elements
+    }
+    video.removeAttribute('src');
+    try {
+      video.load();
+    } catch {
+      // Ignore load errors on detached/mock video elements
+    }
+  }
 }
 
 export function getTier(
@@ -80,33 +153,16 @@ export async function loadBundledPreviewAssets(script: ScriptDetail): Promise<Vi
 
   const videoAssets = assets.filter((f) => /\.(mp4|webm|mov|m4v|ogv)$/i.test(f.name));
   if (videoAssets.length > 0 && typeof document !== 'undefined') {
+    const entries = await Promise.all(
+      videoAssets.map(async (vAsset) => {
+        const url = `/api/scripts/${encodeURIComponent(script.id)}/files/${encodeURIComponent(vAsset.name)}`;
+        const meta = await probeVideoAssetMeta(url, vAsset.name);
+        return [vAsset.name, meta] as const;
+      }),
+    );
     const videosMap: Record<string, VirtualVideoAssetMeta> = {};
-    for (const vAsset of videoAssets) {
-      const url = `/api/scripts/${encodeURIComponent(script.id)}/files/${encodeURIComponent(vAsset.name)}`;
-      const meta = await new Promise<VirtualVideoAssetMeta>((resolve) => {
-        const video = document.createElement('video');
-        video.preload = 'metadata';
-        video.muted = true;
-        const done = () =>
-          resolve({
-            url,
-            name: `${vAsset.name} (包内自带)`,
-            width: video.videoWidth || 1920,
-            height: video.videoHeight || 1080,
-            duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 6,
-          });
-        video.onloadedmetadata = done;
-        video.onerror = () =>
-          resolve({
-            url,
-            name: `${vAsset.name} (包内自带)`,
-            width: 1920,
-            height: 1080,
-            duration: 6,
-          });
-        video.src = url;
-      });
-      videosMap[vAsset.name] = meta;
+    for (const [name, meta] of entries) {
+      videosMap[name] = meta;
     }
     out.videos = videosMap;
     const first = videosMap[videoAssets[0].name];

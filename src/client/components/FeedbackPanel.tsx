@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckCircle2,
@@ -37,38 +37,103 @@ export const FeedbackPanel: React.FC<FeedbackPanelProps> = ({
   const [verdict, setVerdict] = useState<FeedbackVerdict>('works');
   const [content, setContent] = useState('');
   const [turnstileToken, setTurnstileToken] = useState('');
+  const [turnstileResetNonce, setTurnstileResetNonce] = useState(0);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [replyingId, setReplyingId] = useState<string | null>(null);
   const [replyDraft, setReplyDraft] = useState('');
   const [hasManageToken, setHasManageToken] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const activeScriptIdRef = useRef(scriptId);
+  activeScriptIdRef.current = scriptId;
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const loadSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+    };
+  }, []);
 
   const loadFeedback = useCallback(async () => {
+    const targetScriptId = scriptId;
+    if (!mountedRef.current || activeScriptIdRef.current !== targetScriptId) {
+      return;
+    }
+    const seq = ++loadSeqRef.current;
+    loadAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadAbortRef.current = controller;
+
     setLoading(true);
+    setLoadError(null);
     try {
-      const res = await fetch(`/api/scripts/${encodeURIComponent(scriptId)}/feedback`);
-      if (!res.ok) return;
-      const data = (await res.json()) as {
-        feedback: ScriptFeedbackRecord[];
-        summary: { total: number; worksCount: number; issueCount: number };
+      const res = await fetch(`/api/scripts/${encodeURIComponent(targetScriptId)}/feedback`, {
+        signal: controller.signal,
+      });
+      if (!mountedRef.current || seq !== loadSeqRef.current || activeScriptIdRef.current !== targetScriptId) {
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        feedback?: ScriptFeedbackRecord[];
+        summary?: { total: number; worksCount: number; issueCount: number };
+        error?: string;
       };
+      if (!mountedRef.current || seq !== loadSeqRef.current || activeScriptIdRef.current !== targetScriptId) {
+        return;
+      }
+      if (!res.ok) {
+        setLoadError(data.error || `加载社区反馈失败 (${res.status})`);
+        return;
+      }
       setItems(data.feedback ?? []);
       setSummary(data.summary ?? { total: 0, worksCount: 0, issueCount: 0 });
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        !mountedRef.current ||
+        seq !== loadSeqRef.current ||
+        activeScriptIdRef.current !== targetScriptId
+      ) {
+        return;
+      }
+      setLoadError('加载社区反馈失败，请检查网络连接后重试。');
     } finally {
-      setLoading(false);
+      if (loadAbortRef.current === controller) {
+        loadAbortRef.current = null;
+      }
+      if (mountedRef.current && seq === loadSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [scriptId]);
 
   useEffect(() => {
     setHasManageToken(!isSample && Boolean(getLocalManageToken(scriptId)));
     setError(null);
+    setLoadError(null);
+    setActionError(null);
+    setReplyingId(null);
+    setReplyDraft('');
     void loadFeedback();
   }, [scriptId, isSample, loadFeedback]);
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!content.trim()) return;
+    const trimmed = content.trim();
+    if (trimmed.length < 2) {
+      setError('反馈内容至少需要 2 个字符。');
+      return;
+    }
     if (turnstileSiteKey && !turnstileToken) {
       setError('请先完成人机验证再提交反馈。');
       return;
@@ -84,22 +149,26 @@ export const FeedbackPanel: React.FC<FeedbackPanelProps> = ({
           aeVersion,
           osPlatform,
           verdict,
-          content: content.trim(),
+          content: trimmed,
           turnstileToken: turnstileToken || undefined,
         }),
       });
-      const data = (await res.json()) as { item?: ScriptFeedbackRecord; error?: string };
+      const data = (await res.json().catch(() => ({}))) as {
+        item?: ScriptFeedbackRecord;
+        error?: string;
+      };
       if (!res.ok || !data.item) {
-        setError(data.error || '提交反馈失败');
+        setError(data.error || `提交反馈失败 (${res.status})`);
         return;
       }
       setContent('');
-      setTurnstileToken('');
       void loadFeedback();
     } catch {
       setError('网络请求失败，请稍后重试');
     } finally {
       setSubmitting(false);
+      setTurnstileToken('');
+      setTurnstileResetNonce((n) => n + 1);
     }
   };
 
@@ -110,54 +179,94 @@ export const FeedbackPanel: React.FC<FeedbackPanelProps> = ({
   };
 
   const handleTogglePin = async (item: ScriptFeedbackRecord) => {
+    if (busyId) return;
     const token = getTokenOrPrompt();
     if (!token.trim()) return;
-    const res = await fetch(
-      `/api/scripts/${encodeURIComponent(scriptId)}/feedback/${encodeURIComponent(item.id)}`,
-      {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Manage-Token': token.trim(),
+    setBusyId(item.id);
+    setActionError(null);
+    try {
+      const res = await fetch(
+        `/api/scripts/${encodeURIComponent(scriptId)}/feedback/${encodeURIComponent(item.id)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Manage-Token': token.trim(),
+          },
+          body: JSON.stringify({ isPinned: !item.isPinned }),
         },
-        body: JSON.stringify({ isPinned: !item.isPinned }),
-      },
-    );
-    if (res.ok) void loadFeedback();
+      );
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setActionError(data.error || `更新置顶状态失败 (${res.status})`);
+        return;
+      }
+      void loadFeedback();
+    } catch {
+      setActionError('更新置顶状态时发生网络异常，请稍后重试');
+    } finally {
+      if (mountedRef.current) setBusyId(null);
+    }
   };
 
   const handleSaveReply = async (feedbackId: string) => {
+    if (busyId) return;
     const token = getTokenOrPrompt();
     if (!token.trim()) return;
-    const res = await fetch(
-      `/api/scripts/${encodeURIComponent(scriptId)}/feedback/${encodeURIComponent(feedbackId)}`,
-      {
-        method: 'PATCH',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Manage-Token': token.trim(),
+    setBusyId(feedbackId);
+    setActionError(null);
+    try {
+      const res = await fetch(
+        `/api/scripts/${encodeURIComponent(scriptId)}/feedback/${encodeURIComponent(feedbackId)}`,
+        {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Manage-Token': token.trim(),
+          },
+          body: JSON.stringify({ authorReply: replyDraft.trim().slice(0, 500) }),
         },
-        body: JSON.stringify({ authorReply: replyDraft.trim() }),
-      },
-    );
-    if (res.ok) {
+      );
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setActionError(data.error || `保存作者回复失败 (${res.status})`);
+        return;
+      }
       setReplyingId(null);
       setReplyDraft('');
       void loadFeedback();
+    } catch {
+      setActionError('保存作者回复时发生网络异常，请稍后重试');
+    } finally {
+      if (mountedRef.current) setBusyId(null);
     }
   };
 
   const handleDelete = async (feedbackId: string) => {
+    if (busyId) return;
     const token = getTokenOrPrompt();
     if (!token.trim()) return;
-    const res = await fetch(
-      `/api/scripts/${encodeURIComponent(scriptId)}/feedback/${encodeURIComponent(feedbackId)}`,
-      {
-        method: 'DELETE',
-        headers: { 'X-Manage-Token': token.trim() },
-      },
-    );
-    if (res.ok) void loadFeedback();
+    setBusyId(feedbackId);
+    setActionError(null);
+    try {
+      const res = await fetch(
+        `/api/scripts/${encodeURIComponent(scriptId)}/feedback/${encodeURIComponent(feedbackId)}`,
+        {
+          method: 'DELETE',
+          headers: { 'X-Manage-Token': token.trim() },
+        },
+      );
+      const data = (await res.json().catch(() => ({}))) as { error?: string };
+      if (!res.ok) {
+        setActionError(data.error || `删除反馈失败 (${res.status})`);
+        return;
+      }
+      void loadFeedback();
+    } catch {
+      setActionError('删除反馈时发生网络异常，请稍后重试');
+    } finally {
+      if (mountedRef.current) setBusyId(null);
+    }
   };
 
   return (
@@ -243,6 +352,7 @@ export const FeedbackPanel: React.FC<FeedbackPanelProps> = ({
           <textarea
             rows={3}
             required
+            minLength={2}
             maxLength={600}
             value={content}
             onChange={(e) => setContent(e.target.value)}
@@ -255,6 +365,7 @@ export const FeedbackPanel: React.FC<FeedbackPanelProps> = ({
           <TurnstileWidget
             siteKey={turnstileSiteKey}
             onToken={setTurnstileToken}
+            resetNonce={turnstileResetNonce}
           />
         )}
 
@@ -292,6 +403,12 @@ export const FeedbackPanel: React.FC<FeedbackPanelProps> = ({
             <span className="text-[10px] text-amber-300">已识别作者口令（可置顶 / 回复 / 删除）</span>
           )}
         </div>
+
+        {(loadError || actionError) && (
+          <div className="rounded border border-rose-500/40 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-300">
+            {actionError || loadError}
+          </div>
+        )}
 
         {loading ? (
           <div className="flex items-center gap-2 text-[#828298] py-4">
@@ -364,27 +481,30 @@ export const FeedbackPanel: React.FC<FeedbackPanelProps> = ({
                   <div className="flex items-center gap-2 pt-1 border-t border-[#22222c]">
                     <button
                       type="button"
+                      disabled={busyId === item.id}
                       onClick={() => void handleTogglePin(item)}
-                      className="inline-flex items-center gap-1 text-[10px] text-[#9898ae] hover:text-amber-200 cursor-pointer"
+                      className="inline-flex items-center gap-1 text-[10px] text-[#9898ae] hover:text-amber-200 cursor-pointer disabled:opacity-50"
                     >
                       <Pin className="w-3 h-3" />
                       {item.isPinned ? '取消置顶' : '置顶'}
                     </button>
                     <button
                       type="button"
+                      disabled={busyId === item.id}
                       onClick={() => {
                         setReplyingId(replyingId === item.id ? null : item.id);
                         setReplyDraft(item.authorReply || '');
                       }}
-                      className="inline-flex items-center gap-1 text-[10px] text-[#9898ae] hover:text-[#8fb4ff] cursor-pointer"
+                      className="inline-flex items-center gap-1 text-[10px] text-[#9898ae] hover:text-[#8fb4ff] cursor-pointer disabled:opacity-50"
                     >
                       <Reply className="w-3 h-3" />
                       回复
                     </button>
                     <button
                       type="button"
+                      disabled={busyId === item.id}
                       onClick={() => void handleDelete(item.id)}
-                      className="inline-flex items-center gap-1 text-[10px] text-[#9898ae] hover:text-rose-300 cursor-pointer"
+                      className="inline-flex items-center gap-1 text-[10px] text-[#9898ae] hover:text-rose-300 cursor-pointer disabled:opacity-50"
                     >
                       <Trash2 className="w-3 h-3" />
                       删除
@@ -396,6 +516,7 @@ export const FeedbackPanel: React.FC<FeedbackPanelProps> = ({
                   <div className="flex items-center gap-1.5 pt-1">
                     <input
                       type="text"
+                      maxLength={500}
                       value={replyDraft}
                       onChange={(e) => setReplyDraft(e.target.value)}
                       placeholder="输入作者回复..."
@@ -403,10 +524,11 @@ export const FeedbackPanel: React.FC<FeedbackPanelProps> = ({
                     />
                     <button
                       type="button"
+                      disabled={busyId === item.id}
                       onClick={() => void handleSaveReply(item.id)}
-                      className="px-2.5 py-1 rounded bg-[#4f7cff] hover:bg-[#3f6ef7] text-white text-[11px] cursor-pointer"
+                      className="px-2.5 py-1 rounded bg-[#4f7cff] hover:bg-[#3f6ef7] text-white text-[11px] cursor-pointer disabled:opacity-50"
                     >
-                      保存
+                      {busyId === item.id ? '保存中...' : '保存'}
                     </button>
                   </div>
                 )}

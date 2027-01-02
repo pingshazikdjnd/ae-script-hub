@@ -12,8 +12,11 @@ import {
 } from 'lucide-react';
 import type { CompIR } from '../../shared/types.ts';
 import {
+  computeAudioSyncedCompTime,
   detectSpectrumLayers,
   formatTimecode,
+  pauseCachedVideos,
+  releaseMediaCache,
   renderCompFrame,
 } from '../renderer/comp-renderer.ts';
 import { useCanvasMedia } from '../hooks/useCanvasMedia.ts';
@@ -96,7 +99,7 @@ export const CompViewport: React.FC<CompViewportProps> = ({
       setCurrentTime((prev) => {
         const audioEl = audioRef.current;
         if (audioEl && audioObjectUrl && !audioEl.paused && Number.isFinite(audioEl.currentTime)) {
-          return audioEl.currentTime >= comp.duration ? 0 : audioEl.currentTime;
+          return computeAudioSyncedCompTime(audioEl.currentTime, comp.duration);
         }
         const next = prev + dt;
         return next >= comp.duration ? 0 : next;
@@ -114,8 +117,8 @@ export const CompViewport: React.FC<CompViewportProps> = ({
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    canvas.width = comp.width;
-    canvas.height = comp.height;
+    if (canvas.width !== comp.width) canvas.width = comp.width;
+    if (canvas.height !== comp.height) canvas.height = comp.height;
 
     const { bins, sampleRate } = readLiveFreqBins();
     renderCompFrame(
@@ -150,6 +153,24 @@ export const CompViewport: React.FC<CompViewportProps> = ({
     selectedLayerId,
     isPlaying,
   ]);
+
+  useEffect(() => {
+    if (!isPlaying) {
+      pauseCachedVideos();
+    }
+  }, [isPlaying]);
+
+  useEffect(() => {
+    return () => {
+      pauseCachedVideos();
+    };
+  }, [comp?.id]);
+
+  useEffect(() => {
+    return () => {
+      releaseMediaCache();
+    };
+  }, []);
 
   const handleToggleHidden = useCallback((layerId: string) => {
     setHiddenLayerIds((prev) => {

@@ -320,6 +320,18 @@ export function bootAeSandboxEngine(
   let activeAllowedImageUrl: ((u: unknown) => string | undefined) = () => undefined;
   let activeAllowedVideoUrl: ((u: unknown) => string | undefined) = () => undefined;
 
+  const MAX_IR_DEPTH = 64;
+
+  function safeTextString(val: unknown): string {
+    if (typeof val === 'string') return val;
+    if (val === null || val === undefined) return '';
+    try {
+      return String(val);
+    } catch {
+      return '';
+    }
+  }
+
   function pushLog(level: ConsoleEntry['level'], message: string) {
     logs.push({ level, message: String(message), timestamp: Date.now() });
     if (logs.length > 140) logs.shift();
@@ -543,7 +555,17 @@ export function bootAeSandboxEngine(
     }
     close(): void {}
 
-    toIR(): ScriptUINode {
+    toIR(visited: WeakSet<object> = new WeakSet(), depth = 0): ScriptUINode {
+      visited.add(this);
+      const childIRs: ScriptUINode[] = [];
+      if (depth < MAX_IR_DEPTH && Array.isArray(this.children)) {
+        for (let i = 0; i < this.children.length; i++) {
+          const c = this.children[i];
+          if (c && typeof c === 'object' && typeof c.toIR === 'function' && !visited.has(c)) {
+            childIRs.push(c.toIR(visited, depth + 1));
+          }
+        }
+      }
       return {
         id: this.__id,
         type: this.__type,
@@ -553,7 +575,9 @@ export function bootAeSandboxEngine(
         minvalue: this.minvalue,
         maxvalue: this.maxvalue,
         selectionIndex: this._selectionIndex,
-        items: this.items.map((i) => i.text),
+        items: Array.isArray(this.items)
+          ? this.items.map((i) => (i && typeof i === 'object' ? safeTextString(i.text) : safeTextString(i)))
+          : [],
         orientation: this.orientation,
         alignChildren: this.alignChildren,
         alignment: this.alignment,
@@ -566,9 +590,44 @@ export function bootAeSandboxEngine(
         multiline: this.multiline,
         hasOnClick: typeof this.onClick === 'function',
         hasOnChange: typeof this.onChange === 'function' || typeof this.onChanging === 'function',
-        children: this.children.map((c) => c.toIR()),
+        children: childIRs,
       };
     }
+  }
+
+  function coerceTextDocument(val: unknown, template?: MockTextDocument): MockTextDocument {
+    if (val instanceof MockTextDocument) {
+      return val.clone();
+    }
+    const base = template instanceof MockTextDocument ? template.clone() : new MockTextDocument();
+    if (val && typeof val === 'object') {
+      const obj = val as Record<string, unknown>;
+      base.text = 'text' in obj ? safeTextString(obj.text) : safeTextString(val);
+      if (typeof obj.fontSize === 'number' && Number.isFinite(obj.fontSize)) {
+        base.fontSize = obj.fontSize;
+      }
+      if (Array.isArray(obj.fillColor)) {
+        base.fillColor = clampColor(obj.fillColor, base.fillColor);
+      }
+      if (typeof obj.font === 'string') {
+        base.font = obj.font;
+      }
+      if (obj.justification === 'left' || obj.justification === 'center' || obj.justification === 'right') {
+        base.justification = obj.justification;
+      }
+      if (typeof obj.applyStroke === 'boolean') {
+        base.applyStroke = obj.applyStroke;
+      }
+      if (Array.isArray(obj.strokeColor)) {
+        base.strokeColor = clampColor(obj.strokeColor, base.strokeColor);
+      }
+      if (typeof obj.strokeWidth === 'number' && Number.isFinite(obj.strokeWidth)) {
+        base.strokeWidth = obj.strokeWidth;
+      }
+      return base;
+    }
+    base.text = safeTextString(val);
+    return base;
   }
 
   class MockShape {
@@ -598,18 +657,19 @@ export function bootAeSandboxEngine(
     strokeWidth: number;
     tracking: number;
 
-    constructor(init?: Partial<MockTextDocument>) {
-      this.text = init?.text ?? 'Text Layer';
-      this.fontSize = init?.fontSize ?? 56;
-      this.fillColor = init?.fillColor ? [...init.fillColor] : [1, 1, 1];
-      this.font = init?.font ?? 'Inter';
-      this.justification = init?.justification ?? 'center';
-      this.applyFill = init?.applyFill ?? true;
-      this.applyStroke = init?.applyStroke ?? false;
-      this.strokeOverFill = init?.strokeOverFill ?? false;
-      this.strokeColor = init?.strokeColor ? [...init.strokeColor] : [1, 1, 1];
-      this.strokeWidth = init?.strokeWidth ?? 0;
-      this.tracking = init?.tracking ?? 0;
+    constructor(init?: string | Partial<MockTextDocument>) {
+      const obj = typeof init === 'string' ? undefined : init;
+      this.text = typeof init === 'string' ? init : (obj?.text ?? 'Text Layer');
+      this.fontSize = obj?.fontSize ?? 56;
+      this.fillColor = obj?.fillColor ? [...obj.fillColor] : [1, 1, 1];
+      this.font = obj?.font ?? 'Inter';
+      this.justification = obj?.justification ?? 'center';
+      this.applyFill = obj?.applyFill ?? true;
+      this.applyStroke = obj?.applyStroke ?? false;
+      this.strokeOverFill = obj?.strokeOverFill ?? false;
+      this.strokeColor = obj?.strokeColor ? [...obj.strokeColor] : [1, 1, 1];
+      this.strokeWidth = obj?.strokeWidth ?? 0;
+      this.tracking = obj?.tracking ?? 0;
     }
 
     resetCharStyle(): void {
@@ -624,7 +684,7 @@ export function bootAeSandboxEngine(
 
     toIR(): TextDataIR {
       return {
-        text: String(this.text ?? ''),
+        text: safeTextString(this.text),
         fontSize: Number(this.fontSize) || 32,
         fillColor: clampColor(this.fillColor, [1, 1, 1]),
         font: this.font,
@@ -639,13 +699,23 @@ export function bootAeSandboxEngine(
   class MockProperty<T> {
     name: string;
     protected _value: T;
+    private _isTextDoc: boolean;
     keyframes: { time: number; value: T; easing: EasingKind }[];
     expression?: string;
 
     constructor(name: string, initialValue: T) {
       this.name = name;
       this._value = initialValue;
+      this._isTextDoc = initialValue instanceof MockTextDocument;
       this.keyframes = [];
+    }
+
+    private normalizeValue(v: T): T {
+      if (this._isTextDoc) {
+        const template = this._value instanceof MockTextDocument ? this._value : undefined;
+        return coerceTextDocument(v, template) as unknown as T;
+      }
+      return v instanceof MockTextDocument ? (v.clone() as unknown as T) : v;
     }
 
     get value(): T {
@@ -656,7 +726,7 @@ export function bootAeSandboxEngine(
     }
 
     set value(v: T) {
-      this._value = v instanceof MockTextDocument ? (v.clone() as unknown as T) : v;
+      this._value = this.normalizeValue(v);
     }
 
     get numKeys(): number {
@@ -669,7 +739,7 @@ export function bootAeSandboxEngine(
 
     setValueAtTime(time: number, v: T): void {
       const t = Number(time) || 0;
-      const stored = v instanceof MockTextDocument ? (v.clone() as unknown as T) : v;
+      const stored = this.normalizeValue(v);
       const existing = this.keyframes.find((k) => Math.abs(k.time - t) < 0.0001);
       if (existing) {
         existing.value = stored;
@@ -882,15 +952,22 @@ export function bootAeSandboxEngine(
       return null;
     }
 
-    toGroupIR(): ShapeGroupIR {
+    toGroupIR(visited: WeakSet<object> = new WeakSet(), depth = 0): ShapeGroupIR {
+      visited.add(this);
       const items: ShapeItemIR[] = [];
       const subgroups: ShapeGroupIR[] = [];
-      for (const child of this.children) {
-        if (child.matchName === 'ADBE Vector Group') {
-          subgroups.push(child.toGroupIR());
-        } else {
-          const item = child.toSelfItem();
-          if (item) items.push(item);
+      if (depth < MAX_IR_DEPTH && Array.isArray(this.children)) {
+        for (let i = 0; i < this.children.length; i++) {
+          const child = this.children[i];
+          if (!child || typeof child !== 'object') continue;
+          if (child.matchName === 'ADBE Vector Group') {
+            if (!visited.has(child) && typeof child.toGroupIR === 'function') {
+              subgroups.push(child.toGroupIR(visited, depth + 1));
+            }
+          } else if (typeof child.toSelfItem === 'function') {
+            const item = child.toSelfItem();
+            if (item) items.push(item);
+          }
         }
       }
       return {
@@ -1149,13 +1226,19 @@ export function bootAeSandboxEngine(
             : [rootGroup]
           : undefined;
 
-      const textData = this.sourceText ? this.sourceText.value.toIR() : undefined;
+      const toSafeTextIR = (val: unknown): TextDataIR => {
+        if (val && typeof (val as MockTextDocument).toIR === 'function') {
+          return (val as MockTextDocument).toIR();
+        }
+        return coerceTextDocument(val).toIR();
+      };
+      const textData = this.sourceText ? toSafeTextIR(this.sourceText.value) : undefined;
       const textKeyframes =
-        this.sourceText && this.sourceText.keyframes.length > 0
+        this.sourceText && Array.isArray(this.sourceText.keyframes) && this.sourceText.keyframes.length > 0
           ? this.sourceText.keyframes.map((k) => ({
-              time: k.time,
-              easing: k.easing,
-              value: k.value.toIR(),
+              time: Number(k?.time) || 0,
+              easing: k?.easing ?? 'hold',
+              value: toSafeTextIR(k?.value),
             }))
           : undefined;
 
@@ -1470,6 +1553,31 @@ export function bootAeSandboxEngine(
       isolationMode,
       error,
     };
+  }
+
+  function buildSafeSnapshot(executionMs: number, error?: string): SandboxSnapshot {
+    try {
+      return buildSnapshot(executionMs, error);
+    } catch (snapErr) {
+      let snapMsg = error;
+      if (!snapMsg) {
+        try {
+          const rawMsg = snapErr instanceof Error ? snapErr.message : undefined;
+          snapMsg = typeof rawMsg === 'string' ? rawMsg : String(snapErr);
+        } catch {
+          snapMsg = '快照序列化失败';
+        }
+      }
+      return {
+        uiRoot: null,
+        comps: [],
+        activeCompId: null,
+        logs: [...logs],
+        executionMs,
+        isolationMode,
+        error: snapMsg,
+      };
+    }
   }
 
   function runScript(source: string, virtualAssets?: VirtualAssetsInput): SandboxSnapshot {
@@ -1994,7 +2102,7 @@ export function bootAeSandboxEngine(
         msg = '脚本运行时错误';
       }
       pushLog('error', `运行时错误: ${msg}`);
-      return buildSnapshot(Math.round(performance.now() - start), msg);
+      return buildSafeSnapshot(Math.round(performance.now() - start), msg);
     }
   }
 
@@ -2002,7 +2110,7 @@ export function bootAeSandboxEngine(
     const start = performance.now();
     const node = uiRegistry.get(event.nodeId);
     if (!node) {
-      return buildSnapshot(0, `未找到控件节点: ${event.nodeId}`);
+      return buildSafeSnapshot(0, `未找到控件节点: ${event.nodeId}`);
     }
 
     try {
@@ -2036,7 +2144,7 @@ export function bootAeSandboxEngine(
         msg = '交互回调错误';
       }
       pushLog('error', `交互回调错误: ${msg}`);
-      return buildSnapshot(Math.round(performance.now() - start), msg);
+      return buildSafeSnapshot(Math.round(performance.now() - start), msg);
     }
   }
 

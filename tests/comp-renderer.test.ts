@@ -1,18 +1,20 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   applyEase,
   buildEffectFilter,
   computeDropShadowOffset,
   computeVideoSourceTime,
   detectSpectrumLayers,
+  estimateLayerBounds,
   evalSafeExpression,
   formatTimecode,
+  renderCompFrame,
   resolveMatteLayer,
   sampleLogSpectrumBand,
   sampleNumber,
   type ExprContext,
 } from '../src/client/renderer/comp-renderer.ts';
-import type { CompIR } from '../src/shared/types.ts';
+import type { CompIR, LayerIR } from '../src/shared/types.ts';
 
 const baseCtx: ExprContext = {
   duration: 10,
@@ -161,5 +163,73 @@ describe('comp-renderer (interpolation, safe expressions, FFT, timecode)', () =>
     expect(computeVideoSourceTime(7.5, 1, 4, false)).toBeCloseTo(4, 5);
     // Before startTime -> clamped to 0
     expect(computeVideoSourceTime(0.5, 2, 4, true)).toBe(0);
+  });
+
+  it('handles 150k-line text layers in estimateLayerBounds and caps drawLayerGeometry lines without stack overflow', () => {
+    const hugeLinesText = 'line\n'.repeat(150_000);
+    const textLayer: LayerIR = {
+      id: 'huge-text',
+      index: 1,
+      name: 'HugeText',
+      kind: 'text',
+      enabled: true,
+      inPoint: 0,
+      outPoint: 5,
+      textData: {
+        text: hugeLinesText,
+        fontSize: 40,
+        fillColor: [1, 1, 1],
+        justification: 'center',
+      },
+      transform: {
+        anchorPoint: { value: [0, 0], keyframes: [] },
+        position: { value: [640, 360], keyframes: [] },
+        scale: { value: [100, 100], keyframes: [] },
+        rotation: { value: 0, keyframes: [] },
+        opacity: { value: 100, keyframes: [] },
+      },
+    };
+
+    const bounds = estimateLayerBounds(textLayer, 0, baseCtx);
+    expect(Number.isFinite(bounds.w)).toBe(true);
+    expect(Number.isFinite(bounds.h)).toBe(true);
+    // Capped at MAX_RENDER_TEXT_LINES = 200 lines -> 200 * 40 * 1.25 = 10000
+    expect(bounds.h).toBe(200 * 40 * 1.25);
+
+    const fillText = vi.fn();
+    const mockCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      scale: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      fillText,
+      strokeText: vi.fn(),
+      fillStyle: '#000',
+      strokeStyle: '#fff',
+      lineWidth: 1,
+      font: '40px sans-serif',
+      textAlign: 'center',
+      textBaseline: 'middle',
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      filter: 'none',
+    } as unknown as CanvasRenderingContext2D;
+
+    const comp: CompIR = {
+      id: 'c-huge-text',
+      name: 'HugeTextComp',
+      width: 1280,
+      height: 720,
+      duration: 5,
+      frameRate: 30,
+      bgColor: [0, 0, 0],
+      layers: [textLayer],
+    };
+
+    expect(() => renderCompFrame(mockCtx, comp, 0, baseCtx, new Map(), () => {})).not.toThrow();
+    expect(fillText).toHaveBeenCalledTimes(200);
   });
 });

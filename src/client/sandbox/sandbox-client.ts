@@ -1,4 +1,5 @@
 import type {
+  AnimatedPropIR,
   BlendingModeIR,
   CompIR,
   ConsoleEntry,
@@ -37,6 +38,10 @@ const MAX_SHAPE_ITEMS = 128;
 const MAX_SHAPE_VERTICES = 512;
 const MAX_LAYER_EFFECTS = 32;
 const MAX_TEXT_KEYFRAMES = 200;
+const MAX_TRANSFORM_KEYFRAMES = 256;
+const MAX_TRANSFORM_EXPRESSION_LENGTH = 2000;
+const MAX_TEXT_LENGTH = 8192;
+const MAX_TEXT_LINES = 200;
 
 const VALID_LAYER_KINDS = new Set<LayerIR['kind']>([
   'solid',
@@ -233,58 +238,80 @@ function sanitizeBgColor(val: unknown): [number, number, number] {
   return [...DEFAULT_BG_COLOR];
 }
 
-function isValidVec2Tuple(val: unknown): boolean {
-  return (
-    Array.isArray(val) &&
-    val.length >= 2 &&
-    typeof val[0] === 'number' &&
-    Number.isFinite(val[0]) &&
-    typeof val[1] === 'number' &&
-    Number.isFinite(val[1])
-  );
+function sanitizeTransformExpression(raw: unknown): string | undefined {
+  if (
+    typeof raw !== 'string' ||
+    raw.length === 0 ||
+    raw.length > MAX_TRANSFORM_EXPRESSION_LENGTH
+  ) {
+    return undefined;
+  }
+  return raw;
 }
 
-function isValidAnimatedNumberProp(prop: unknown): boolean {
-  return (
-    isRecordObject(prop) &&
-    typeof prop.value === 'number' &&
-    Number.isFinite(prop.value) &&
-    Array.isArray(prop.keyframes) &&
-    prop.keyframes.every(
-      (kf) =>
-        isRecordObject(kf) &&
-        typeof kf.time === 'number' &&
-        Number.isFinite(kf.time) &&
-        typeof kf.value === 'number' &&
-        Number.isFinite(kf.value),
-    )
-  );
+function sanitizeAnimatedNumberProp(prop: unknown): AnimatedPropIR<number> | null {
+  if (!isRecordObject(prop)) return null;
+  const value = sanitizeFiniteNumber(prop.value);
+  if (value === undefined || !Array.isArray(prop.keyframes)) return null;
+  const keyframes: KeyframeIR<number>[] = [];
+  const limit = Math.min(prop.keyframes.length, MAX_TRANSFORM_KEYFRAMES);
+  for (let i = 0; i < limit; i++) {
+    const kf = prop.keyframes[i];
+    if (!isRecordObject(kf)) continue;
+    const time = sanitizeFiniteNumber(kf.time);
+    const kfValue = sanitizeFiniteNumber(kf.value);
+    if (time === undefined || kfValue === undefined) continue;
+    const easing: EasingKind =
+      typeof kf.easing === 'string' && VALID_EASINGS.has(kf.easing as EasingKind)
+        ? (kf.easing as EasingKind)
+        : 'linear';
+    keyframes.push({ time, value: kfValue, easing });
+  }
+  keyframes.sort((a, b) => a.time - b.time);
+  const out: AnimatedPropIR<number> = { value, keyframes };
+  const expression = sanitizeTransformExpression(prop.expression);
+  if (expression !== undefined) out.expression = expression;
+  return out;
 }
 
-function isValidAnimatedVec2Prop(prop: unknown): boolean {
-  return (
-    isRecordObject(prop) &&
-    isValidVec2Tuple(prop.value) &&
-    Array.isArray(prop.keyframes) &&
-    prop.keyframes.every(
-      (kf) =>
-        isRecordObject(kf) &&
-        typeof kf.time === 'number' &&
-        Number.isFinite(kf.time) &&
-        isValidVec2Tuple(kf.value),
-    )
-  );
+function sanitizeAnimatedVec2Prop(prop: unknown): AnimatedPropIR<[number, number]> | null {
+  if (!isRecordObject(prop)) return null;
+  const value = sanitizeOptionalVec2(prop.value);
+  if (!value || !Array.isArray(prop.keyframes)) return null;
+  const keyframes: KeyframeIR<[number, number]>[] = [];
+  const limit = Math.min(prop.keyframes.length, MAX_TRANSFORM_KEYFRAMES);
+  for (let i = 0; i < limit; i++) {
+    const kf = prop.keyframes[i];
+    if (!isRecordObject(kf)) continue;
+    const time = sanitizeFiniteNumber(kf.time);
+    const kfValue = sanitizeOptionalVec2(kf.value);
+    if (time === undefined || !kfValue) continue;
+    const easing: EasingKind =
+      typeof kf.easing === 'string' && VALID_EASINGS.has(kf.easing as EasingKind)
+        ? (kf.easing as EasingKind)
+        : 'linear';
+    keyframes.push({ time, value: kfValue, easing });
+  }
+  keyframes.sort((a, b) => a.time - b.time);
+  const out: AnimatedPropIR<[number, number]> = { value, keyframes };
+  const expression = sanitizeTransformExpression(prop.expression);
+  if (expression !== undefined) out.expression = expression;
+  return out;
 }
 
-function isValidLayerTransform(transform: unknown): transform is LayerTransformIR {
-  if (!isRecordObject(transform)) return false;
-  return (
-    isValidAnimatedVec2Prop(transform.anchorPoint) &&
-    isValidAnimatedVec2Prop(transform.position) &&
-    isValidAnimatedVec2Prop(transform.scale) &&
-    isValidAnimatedNumberProp(transform.rotation) &&
-    isValidAnimatedNumberProp(transform.opacity)
-  );
+function sanitizeLayerTransform(raw: unknown): LayerTransformIR | null {
+  if (!isRecordObject(raw)) return null;
+  const anchorPoint = sanitizeAnimatedVec2Prop(raw.anchorPoint);
+  if (!anchorPoint) return null;
+  const position = sanitizeAnimatedVec2Prop(raw.position);
+  if (!position) return null;
+  const scale = sanitizeAnimatedVec2Prop(raw.scale);
+  if (!scale) return null;
+  const rotation = sanitizeAnimatedNumberProp(raw.rotation);
+  if (!rotation) return null;
+  const opacity = sanitizeAnimatedNumberProp(raw.opacity);
+  if (!opacity) return null;
+  return { anchorPoint, position, scale, rotation, opacity };
 }
 
 function sanitizeFiniteNumber(val: unknown): number | undefined {
@@ -471,13 +498,23 @@ function sanitizeEffects(raw: unknown): LayerEffectIR[] | undefined {
   return out;
 }
 
+function sanitizeBoundedText(raw: unknown): string {
+  const rawStr = raw !== undefined ? safeCoerceString(raw, '') : '';
+  const clamped = rawStr.length > MAX_TEXT_LENGTH ? rawStr.slice(0, MAX_TEXT_LENGTH) : rawStr;
+  const lines = clamped.split(/\r?\n/, MAX_TEXT_LINES + 1);
+  if (lines.length <= MAX_TEXT_LINES) {
+    return clamped;
+  }
+  return lines.slice(0, MAX_TEXT_LINES).join('\n');
+}
+
 function sanitizeTextData(raw: unknown): TextDataIR | undefined {
   if (!isRecordObject(raw)) return undefined;
-  const text = raw.text !== undefined ? safeCoerceString(raw.text, '') : '';
+  const text = sanitizeBoundedText(raw.text);
   const fontSize = clampFiniteNumber(raw.fontSize, 1, 1000, 48);
   const fillColor = sanitizeOptionalRgb(raw.fillColor) ?? [1, 1, 1];
   const out: TextDataIR = { text, fontSize, fillColor };
-  if (raw.font !== undefined) out.font = safeCoerceString(raw.font);
+  if (raw.font !== undefined) out.font = safeCoerceString(raw.font).slice(0, 128);
   if (raw.justification === 'left' || raw.justification === 'center' || raw.justification === 'right') {
     out.justification = raw.justification;
   }
@@ -505,6 +542,7 @@ function sanitizeTextKeyframes(raw: unknown): KeyframeIR<TextDataIR>[] | undefin
         : 'hold';
     out.push({ time, value, easing });
   }
+  out.sort((a, b) => a.time - b.time);
   return out;
 }
 
@@ -626,99 +664,100 @@ export function sanitizeSnapshotAssets(
         .slice(0, MAX_SNAPSHOT_COMPS)
         .map((comp) => {
           const safeDuration = clampFiniteNumber(comp.duration, 0.5, 360, 10);
-          const safeLayers: LayerIR[] = Array.isArray(comp.layers)
-            ? comp.layers
-                .filter(
-                  (layer): layer is LayerIR =>
-                    isRecordObject(layer) && isValidLayerTransform(layer.transform),
-                )
-                .slice(0, MAX_COMP_LAYERS)
-                .map((layer, idx) => {
-                  let safeImage: string | undefined = undefined;
-                  if (typeof layer.imageDataUrl === 'string' && layer.imageDataUrl) {
-                    if (
-                      isWhitelistedImageScheme(layer.imageDataUrl) &&
-                      (SAFE_DATA_IMAGE_URL_RE.test(layer.imageDataUrl.trim()) ||
-                        whitelist.imageUrls.has(layer.imageDataUrl))
-                    ) {
-                      safeImage = layer.imageDataUrl;
-                    }
-                  }
-                  const safeVideo =
-                    typeof layer.videoUrl === 'string' && whitelist.videoUrls.has(layer.videoUrl)
-                      ? layer.videoUrl
-                      : undefined;
-                  const safeKind: LayerIR['kind'] =
-                    typeof layer.kind === 'string' && VALID_LAYER_KINDS.has(layer.kind as LayerIR['kind'])
-                      ? (layer.kind as LayerIR['kind'])
-                      : 'null';
-                  const out: LayerIR = {
-                    id: typeof layer.id === 'string' && layer.id ? layer.id : `layer_${idx + 1}`,
-                    index:
-                      typeof layer.index === 'number' && Number.isFinite(layer.index)
-                        ? Math.trunc(layer.index)
-                        : idx + 1,
-                    name: typeof layer.name === 'string' ? layer.name : 'Layer',
-                    kind: safeKind,
-                    enabled: typeof layer.enabled === 'boolean' ? layer.enabled : true,
-                    inPoint:
-                      typeof layer.inPoint === 'number' && Number.isFinite(layer.inPoint)
-                        ? layer.inPoint
-                        : 0,
-                    outPoint:
-                      typeof layer.outPoint === 'number' && Number.isFinite(layer.outPoint)
-                        ? layer.outPoint
-                        : safeDuration,
-                    transform: layer.transform,
-                  };
-                  if (
-                    typeof layer.blendingMode === 'string' &&
-                    VALID_BLENDING_MODES.has(layer.blendingMode as BlendingModeIR)
-                  ) {
-                    out.blendingMode = layer.blendingMode as BlendingModeIR;
-                  }
-                  if (
-                    typeof layer.trackMatteType === 'string' &&
-                    VALID_TRACK_MATTE_TYPES.has(layer.trackMatteType as TrackMatteIR)
-                  ) {
-                    out.trackMatteType = layer.trackMatteType as TrackMatteIR;
-                  }
-                  if (typeof layer.trackMatteLayerId === 'string' && layer.trackMatteLayerId) {
-                    out.trackMatteLayerId = layer.trackMatteLayerId;
-                  }
-                  const effects = sanitizeEffects(layer.effects);
-                  if (effects && effects.length > 0) out.effects = effects;
-                  const startTime = sanitizeFiniteNumber(layer.startTime);
-                  if (startTime !== undefined) out.startTime = startTime;
-                  if (typeof layer.parentId === 'string' && layer.parentId) {
-                    out.parentId = layer.parentId;
-                  }
-                  const color = sanitizeOptionalRgb(layer.color);
-                  if (color) out.color = color;
-                  if (layer.width !== undefined) {
-                    out.width = clampFiniteNumber(layer.width, 1, 8192, 100);
-                  }
-                  if (layer.height !== undefined) {
-                    out.height = clampFiniteNumber(layer.height, 1, 8192, 100);
-                  }
-                  if (safeImage !== undefined) out.imageDataUrl = safeImage;
-                  if (safeVideo !== undefined) out.videoUrl = safeVideo;
-                  const videoDuration = sanitizeFiniteNumber(layer.videoDuration);
-                  if (videoDuration !== undefined && videoDuration > 0) {
-                    out.videoDuration = videoDuration;
-                  }
-                  if (typeof layer.videoLoop === 'boolean') out.videoLoop = layer.videoLoop;
-                  const textData = sanitizeTextData(layer.textData);
-                  if (textData) out.textData = textData;
-                  const textKeyframes = sanitizeTextKeyframes(layer.textKeyframes);
-                  if (textKeyframes && textKeyframes.length > 0) out.textKeyframes = textKeyframes;
-                  const shapes = sanitizeShapeItems(layer.shapes);
-                  if (shapes && shapes.length > 0) out.shapes = shapes;
-                  const shapeGroups = sanitizeShapeGroups(layer.shapeGroups);
-                  if (shapeGroups && shapeGroups.length > 0) out.shapeGroups = shapeGroups;
-                  return out;
-                })
-            : [];
+          const safeLayers: LayerIR[] = [];
+          if (Array.isArray(comp.layers)) {
+            const inspectedLimit = Math.min(comp.layers.length, MAX_COMP_LAYERS);
+            for (let li = 0; li < inspectedLimit; li++) {
+              const layer = comp.layers[li];
+              if (!isRecordObject(layer)) continue;
+              const safeTransform = sanitizeLayerTransform(layer.transform);
+              if (!safeTransform) continue;
+              const idx = safeLayers.length;
+              let safeImage: string | undefined = undefined;
+              if (typeof layer.imageDataUrl === 'string' && layer.imageDataUrl) {
+                if (
+                  isWhitelistedImageScheme(layer.imageDataUrl) &&
+                  (SAFE_DATA_IMAGE_URL_RE.test(layer.imageDataUrl.trim()) ||
+                    whitelist.imageUrls.has(layer.imageDataUrl))
+                ) {
+                  safeImage = layer.imageDataUrl;
+                }
+              }
+              const safeVideo =
+                typeof layer.videoUrl === 'string' && whitelist.videoUrls.has(layer.videoUrl)
+                  ? layer.videoUrl
+                  : undefined;
+              const safeKind: LayerIR['kind'] =
+                typeof layer.kind === 'string' && VALID_LAYER_KINDS.has(layer.kind as LayerIR['kind'])
+                  ? (layer.kind as LayerIR['kind'])
+                  : 'null';
+              const out: LayerIR = {
+                id: typeof layer.id === 'string' && layer.id ? layer.id : `layer_${idx + 1}`,
+                index:
+                  typeof layer.index === 'number' && Number.isFinite(layer.index)
+                    ? Math.trunc(layer.index)
+                    : idx + 1,
+                name: typeof layer.name === 'string' ? layer.name : 'Layer',
+                kind: safeKind,
+                enabled: typeof layer.enabled === 'boolean' ? layer.enabled : true,
+                inPoint:
+                  typeof layer.inPoint === 'number' && Number.isFinite(layer.inPoint)
+                    ? layer.inPoint
+                    : 0,
+                outPoint:
+                  typeof layer.outPoint === 'number' && Number.isFinite(layer.outPoint)
+                    ? layer.outPoint
+                    : safeDuration,
+                transform: safeTransform,
+              };
+              if (
+                typeof layer.blendingMode === 'string' &&
+                VALID_BLENDING_MODES.has(layer.blendingMode as BlendingModeIR)
+              ) {
+                out.blendingMode = layer.blendingMode as BlendingModeIR;
+              }
+              if (
+                typeof layer.trackMatteType === 'string' &&
+                VALID_TRACK_MATTE_TYPES.has(layer.trackMatteType as TrackMatteIR)
+              ) {
+                out.trackMatteType = layer.trackMatteType as TrackMatteIR;
+              }
+              if (typeof layer.trackMatteLayerId === 'string' && layer.trackMatteLayerId) {
+                out.trackMatteLayerId = layer.trackMatteLayerId;
+              }
+              const effects = sanitizeEffects(layer.effects);
+              if (effects && effects.length > 0) out.effects = effects;
+              const startTime = sanitizeFiniteNumber(layer.startTime);
+              if (startTime !== undefined) out.startTime = startTime;
+              if (typeof layer.parentId === 'string' && layer.parentId) {
+                out.parentId = layer.parentId;
+              }
+              const color = sanitizeOptionalRgb(layer.color);
+              if (color) out.color = color;
+              if (layer.width !== undefined) {
+                out.width = clampFiniteNumber(layer.width, 1, 8192, 100);
+              }
+              if (layer.height !== undefined) {
+                out.height = clampFiniteNumber(layer.height, 1, 8192, 100);
+              }
+              if (safeImage !== undefined) out.imageDataUrl = safeImage;
+              if (safeVideo !== undefined) out.videoUrl = safeVideo;
+              const videoDuration = sanitizeFiniteNumber(layer.videoDuration);
+              if (videoDuration !== undefined && videoDuration > 0) {
+                out.videoDuration = videoDuration;
+              }
+              if (typeof layer.videoLoop === 'boolean') out.videoLoop = layer.videoLoop;
+              const textData = sanitizeTextData(layer.textData);
+              if (textData) out.textData = textData;
+              const textKeyframes = sanitizeTextKeyframes(layer.textKeyframes);
+              if (textKeyframes && textKeyframes.length > 0) out.textKeyframes = textKeyframes;
+              const shapes = sanitizeShapeItems(layer.shapes);
+              if (shapes && shapes.length > 0) out.shapes = shapes;
+              const shapeGroups = sanitizeShapeGroups(layer.shapeGroups);
+              if (shapeGroups && shapeGroups.length > 0) out.shapeGroups = shapeGroups;
+              safeLayers.push(out);
+            }
+          }
           return {
             id: typeof comp.id === 'string' && comp.id ? comp.id : 'comp',
             name: typeof comp.name === 'string' ? comp.name : 'Comp',
@@ -852,13 +891,25 @@ export function buildSandboxIframeSrcdoc(): string {
       } catch (e) {
         revokeWorkerUrl();
         // Fallback: run directly inside this null-origin CSP-locked iframe
-        var bootFn = new Function('return (' + engineSrc + ')')();
-        bootFn(
-          function(out) { sendToParent(out); },
-          function(cb) { fallbackHandler = cb; },
-          'iframe-worker-csp'
-        );
-        sendToParent({ kind: 'ready' });
+        try {
+          var bootFn = new Function('return (' + engineSrc + ')')();
+          bootFn(
+            function(out) { sendToParent(out); },
+            function(cb) { fallbackHandler = cb; },
+            'iframe-worker-csp'
+          );
+          sendToParent({ kind: 'ready' });
+        } catch (fallbackInitErr) {
+          var initMsg = String((fallbackInitErr && fallbackInitErr.message) || fallbackInitErr || 'Sandbox fallback init error');
+          sendToParent({
+            requestId: -1,
+            snapshot: {
+              uiRoot: null, comps: [], activeCompId: null,
+              logs: [{ level: 'error', message: initMsg, timestamp: Date.now() }],
+              executionMs: 0, isolationMode: 'iframe-worker-csp', error: initMsg
+            }
+          });
+        }
       }
       return;
     }
@@ -867,7 +918,19 @@ export function buildSandboxIframeSrcdoc(): string {
       if (worker) {
         worker.postMessage(msg.payload);
       } else if (fallbackHandler) {
-        fallbackHandler(msg.payload);
+        try {
+          fallbackHandler(msg.payload);
+        } catch (err) {
+          var errMsg = String((err && err.message) || err || 'Sandbox fallback error');
+          sendToParent({
+            requestId: msg.payload && msg.payload.requestId != null ? msg.payload.requestId : -1,
+            snapshot: {
+              uiRoot: null, comps: [], activeCompId: null,
+              logs: [{ level: 'error', message: errMsg, timestamp: Date.now() }],
+              executionMs: 0, isolationMode: 'iframe-worker-csp', error: errMsg
+            }
+          });
+        }
       }
     }
   });
@@ -990,17 +1053,17 @@ export class AeSandboxClient {
     return this.readyPromise;
   }
 
-  private resetSandbox(): void {
+  private resetSandbox(terminalSnapshot?: SandboxSnapshot): void {
     this.sandboxEpoch += 1;
     if (this.readyTimer) {
       clearTimeout(this.readyTimer);
       this.readyTimer = null;
     }
     if (this.pending.size > 0) {
-      const cancelled = makeCancelledSnapshot();
+      const settlement = terminalSnapshot ?? makeCancelledSnapshot();
       for (const [, p] of this.pending) {
         clearTimeout(p.timer);
-        p.resolve(cancelled);
+        p.resolve(settlement);
       }
       this.pending.clear();
     }
@@ -1059,13 +1122,12 @@ export class AeSandboxClient {
           resolve(makeCancelledSnapshot());
           return;
         }
-        this.resetSandbox();
-        resolve(
-          makeTimeoutSnapshot(
-            `双层强隔离沙箱执行超过 ${EXECUTION_TIMEOUT_MS}ms（疑似死循环或重度阻塞），已自动强制销毁隔离容器。`,
-            '执行超时，沙箱已强制终止',
-          ),
+        const timeoutSnapshot = makeTimeoutSnapshot(
+          `双层强隔离沙箱执行超过 ${EXECUTION_TIMEOUT_MS}ms（疑似死循环或重度阻塞），已自动强制销毁隔离容器。`,
+          '执行超时，沙箱已强制终止',
         );
+        this.resetSandbox(timeoutSnapshot);
+        resolve(timeoutSnapshot);
       }, EXECUTION_TIMEOUT_MS);
 
       this.pending.set(requestId, { resolve, timer });

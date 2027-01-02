@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Download,
   GitCompare,
@@ -26,70 +26,169 @@ export const VersionsPanel: React.FC<VersionsPanelProps> = ({
   onRolledBack,
 }) => {
   const [versions, setVersions] = useState<ScriptVersionRecord[]>([]);
+  const [loadedScriptId, setLoadedScriptId] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [baseId, setBaseId] = useState<string>('');
-  const [targetId, setTargetId] = useState<string>(EDITOR_VIRTUAL_ID);
+  const [targetId, setTargetId] = useState<string>('');
   const [sourceCache, setSourceCache] = useState<Record<string, string>>({});
   const [diffLoading, setDiffLoading] = useState(false);
   const [onlyChanges, setOnlyChanges] = useState(true);
   const [rollingBackId, setRollingBackId] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
+  const mountedRef = useRef(true);
+  const activeScriptIdRef = useRef(script.id);
+  activeScriptIdRef.current = script.id;
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
+  const sourceCacheRef = useRef<Record<string, string>>({});
+  const versionsAbortRef = useRef<AbortController | null>(null);
+  const versionsSeqRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      versionsAbortRef.current?.abort();
+      versionsAbortRef.current = null;
+    };
+  }, []);
+
   const loadVersions = useCallback(async () => {
+    const targetScriptId = script.id;
+    if (!mountedRef.current || activeScriptIdRef.current !== targetScriptId) {
+      return;
+    }
+    const seq = ++versionsSeqRef.current;
+    versionsAbortRef.current?.abort();
+    const controller = new AbortController();
+    versionsAbortRef.current = controller;
+
     setLoading(true);
     setNotice(null);
     try {
-      const res = await fetch(`/api/scripts/${encodeURIComponent(script.id)}/versions`);
-      if (!res.ok) return;
-      const data = (await res.json()) as { versions: ScriptVersionRecord[] };
+      const res = await fetch(`/api/scripts/${encodeURIComponent(targetScriptId)}/versions`, {
+        signal: controller.signal,
+      });
+      if (!mountedRef.current || seq !== versionsSeqRef.current || activeScriptIdRef.current !== targetScriptId) {
+        return;
+      }
+      const data = (await res.json().catch(() => ({}))) as {
+        versions?: ScriptVersionRecord[];
+        error?: string;
+      };
+      if (!mountedRef.current || seq !== versionsSeqRef.current || activeScriptIdRef.current !== targetScriptId) {
+        return;
+      }
+      if (!res.ok) {
+        setVersions([]);
+        setLoadedScriptId('');
+        setBaseId('');
+        setTargetId('');
+        setNotice(data.error || `加载版本历史失败 (${res.status})`);
+        return;
+      }
       const list = data.versions ?? [];
       setVersions(list);
+      setLoadedScriptId(targetScriptId);
       if (list.length >= 2) {
         setBaseId(list[1].id);
-        setTargetId(isDirty ? EDITOR_VIRTUAL_ID : list[0].id);
+        setTargetId(isDirtyRef.current ? EDITOR_VIRTUAL_ID : list[0].id);
       } else if (list.length === 1) {
         setBaseId(list[0].id);
         setTargetId(EDITOR_VIRTUAL_ID);
+      } else {
+        setBaseId('');
+        setTargetId('');
       }
+    } catch (err) {
+      if (
+        controller.signal.aborted ||
+        (err instanceof Error && err.name === 'AbortError') ||
+        !mountedRef.current ||
+        seq !== versionsSeqRef.current ||
+        activeScriptIdRef.current !== targetScriptId
+      ) {
+        return;
+      }
+      setNotice('加载版本历史时发生网络异常，请稍后重试。');
     } finally {
-      setLoading(false);
+      if (versionsAbortRef.current === controller) {
+        versionsAbortRef.current = null;
+      }
+      if (mountedRef.current && seq === versionsSeqRef.current) {
+        setLoading(false);
+      }
     }
-  }, [script.id, isDirty]);
+  }, [script.id]);
 
   useEffect(() => {
+    sourceCacheRef.current = {};
     setSourceCache({});
+    setLoadedScriptId('');
+    setBaseId('');
+    setTargetId('');
     void loadVersions();
   }, [script.id, script.updatedAt, loadVersions]);
 
   const fetchVersionSource = useCallback(
-    async (vid: string): Promise<string> => {
-      if (vid === EDITOR_VIRTUAL_ID) return currentEditorSource;
-      if (sourceCache[vid] !== undefined) return sourceCache[vid];
+    async (targetScriptId: string, vid: string, signal: AbortSignal): Promise<string> => {
+      if (vid === EDITOR_VIRTUAL_ID) return '';
+      if (sourceCacheRef.current[vid] !== undefined) return sourceCacheRef.current[vid];
       const res = await fetch(
-        `/api/scripts/${encodeURIComponent(script.id)}/versions/${encodeURIComponent(vid)}/source`,
+        `/api/scripts/${encodeURIComponent(targetScriptId)}/versions/${encodeURIComponent(vid)}/source`,
+        { signal },
       );
-      if (!res.ok) return '';
-      const data = (await res.json()) as { source?: string };
+      if (!res.ok) {
+        const errData = (await res.json().catch(() => ({}))) as { error?: string };
+        throw new Error(errData.error || `加载版本源码失败 (${res.status})`);
+      }
+      const data = (await res.json().catch(() => ({}))) as { source?: string };
       const src = data.source ?? '';
-      setSourceCache((prev) => ({ ...prev, [vid]: src }));
+      if (!signal.aborted && mountedRef.current && activeScriptIdRef.current === targetScriptId) {
+        sourceCacheRef.current = { ...sourceCacheRef.current, [vid]: src };
+        setSourceCache((prev) => ({ ...prev, [vid]: src }));
+      }
       return src;
     },
-    [script.id, currentEditorSource, sourceCache],
+    [],
   );
 
   useEffect(() => {
-    if (!baseId || !targetId) return;
-    let cancelled = false;
+    if (!baseId || !targetId || loadedScriptId !== script.id) return;
+    const needBase = baseId !== EDITOR_VIRTUAL_ID && sourceCacheRef.current[baseId] === undefined;
+    const needTarget = targetId !== EDITOR_VIRTUAL_ID && sourceCacheRef.current[targetId] === undefined;
+    if (!needBase && !needTarget) {
+      setDiffLoading(false);
+      return;
+    }
+    const targetScriptId = script.id;
+    const controller = new AbortController();
     setDiffLoading(true);
-    Promise.all([fetchVersionSource(baseId), fetchVersionSource(targetId)])
-      .catch(() => {})
+    Promise.all([
+      needBase ? fetchVersionSource(targetScriptId, baseId, controller.signal) : Promise.resolve(''),
+      needTarget ? fetchVersionSource(targetScriptId, targetId, controller.signal) : Promise.resolve(''),
+    ])
+      .catch((err) => {
+        if (
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === 'AbortError') ||
+          !mountedRef.current ||
+          activeScriptIdRef.current !== targetScriptId
+        ) {
+          return;
+        }
+        setNotice(err instanceof Error ? err.message : '加载版本源码失败');
+      })
       .finally(() => {
-        if (!cancelled) setDiffLoading(false);
+        if (!controller.signal.aborted && mountedRef.current && activeScriptIdRef.current === targetScriptId) {
+          setDiffLoading(false);
+        }
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [baseId, targetId, fetchVersionSource]);
+  }, [script.id, loadedScriptId, baseId, targetId, fetchVersionSource]);
 
   const baseSource = baseId === EDITOR_VIRTUAL_ID ? currentEditorSource : sourceCache[baseId];
   const targetSource = targetId === EDITOR_VIRTUAL_ID ? currentEditorSource : sourceCache[targetId];
@@ -132,16 +231,22 @@ export const VersionsPanel: React.FC<VersionsPanelProps> = ({
           headers: { 'X-Manage-Token': token.trim() },
         },
       );
-      const data = (await res.json()) as { script?: ScriptDetail; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { script?: ScriptDetail; error?: string };
       if (!res.ok || !data.script) {
-        setNotice(data.error || '回滚失败');
+        setNotice(data.error || `回滚失败 (${res.status})`);
         return;
       }
       setNotice(`已成功回滚至 ${ver.versionLabel} 并生成新版本快照`);
       onRolledBack(data.script);
       void loadVersions();
+    } catch (err) {
+      if (mountedRef.current) {
+        setNotice(err instanceof Error ? err.message : '回滚请求网络异常，请稍后重试');
+      }
     } finally {
-      setRollingBackId(null);
+      if (mountedRef.current) {
+        setRollingBackId(null);
+      }
     }
   };
 

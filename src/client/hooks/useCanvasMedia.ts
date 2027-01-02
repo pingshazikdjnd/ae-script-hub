@@ -3,6 +3,7 @@ import type { CompIR } from '../../shared/types.ts';
 import { formatTimecode } from '../renderer/comp-renderer.ts';
 
 const RECORD_MAX_SEC = 5;
+const stoppedCaptureStreams = new WeakSet<MediaStream>();
 
 function triggerBlobDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -41,22 +42,89 @@ export function useCanvasMedia({
   const [exportNote, setExportNote] = useState<string | null>(null);
 
   const audioCtxRef = useRef<AudioContext | null>(null);
+  const audioSourceNodeRef = useRef<MediaElementAudioSourceNode | null>(null);
   const analyserRef = useRef<AnalyserNode | null>(null);
   const audioSourceConnectedRef = useRef<HTMLAudioElement | null>(null);
   const audioDestRef = useRef<MediaStreamAudioDestinationNode | null>(null);
   const freqBinsRef = useRef<Uint8Array<ArrayBuffer> | null>(null);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const captureStreamRef = useRef<MediaStream | null>(null);
   const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const exportNoteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const unmountedRef = useRef(false);
+
+  const showExportNote = useCallback((note: string, durationMs: number) => {
+    if (unmountedRef.current) return;
+    if (exportNoteTimerRef.current) {
+      clearTimeout(exportNoteTimerRef.current);
+      exportNoteTimerRef.current = null;
+    }
+    setExportNote(note);
+    exportNoteTimerRef.current = setTimeout(() => {
+      exportNoteTimerRef.current = null;
+      if (!unmountedRef.current) {
+        setExportNote(null);
+      }
+    }, durationMs);
+  }, []);
+
+  const stopCaptureStream = useCallback((expectedStream?: MediaStream | null) => {
+    const stream = expectedStream !== undefined ? expectedStream : captureStreamRef.current;
+    if (!stream) return;
+    if (captureStreamRef.current === stream) {
+      captureStreamRef.current = null;
+    }
+    if (stoppedCaptureStreams.has(stream)) return;
+    stoppedCaptureStreams.add(stream);
+    try {
+      for (const track of stream.getTracks()) {
+        track.stop();
+      }
+    } catch {
+      // Ignore track stop errors
+    }
+  }, []);
+
+  const disconnectWebAudioNodes = useCallback(() => {
+    try {
+      audioSourceNodeRef.current?.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    try {
+      analyserRef.current?.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    try {
+      audioDestRef.current?.disconnect();
+    } catch {
+      // Ignore disconnect errors
+    }
+    audioSourceNodeRef.current = null;
+    analyserRef.current = null;
+    audioDestRef.current = null;
+    freqBinsRef.current = null;
+    audioSourceConnectedRef.current = null;
+  }, []);
 
   const ensureWebAudioGraph = useCallback(() => {
     const el = audioRef.current;
     if (!el || !audioObjectUrl) return;
-    if (audioSourceConnectedRef.current === el) {
-      if (audioCtxRef.current?.state === 'suspended') {
+    if (
+      audioSourceConnectedRef.current === el &&
+      audioCtxRef.current &&
+      audioCtxRef.current.state !== 'closed'
+    ) {
+      if (audioCtxRef.current.state === 'suspended') {
         void audioCtxRef.current.resume().catch(() => {});
       }
       return;
+    }
+    disconnectWebAudioNodes();
+    if (audioCtxRef.current?.state === 'closed') {
+      audioCtxRef.current = null;
     }
     try {
       const AudioCtx =
@@ -76,6 +144,7 @@ export function useCanvasMedia({
       analyser.connect(ctx.destination);
       analyser.connect(streamDest);
 
+      audioSourceNodeRef.current = source;
       analyserRef.current = analyser;
       audioDestRef.current = streamDest;
       freqBinsRef.current = new Uint8Array(new ArrayBuffer(analyser.frequencyBinCount));
@@ -83,20 +152,41 @@ export function useCanvasMedia({
     } catch {
       // Ignore if browser restricts Web Audio in current context
     }
-  }, [audioObjectUrl, audioRef]);
+  }, [audioObjectUrl, audioRef, disconnectWebAudioNodes]);
 
   useEffect(() => {
+    unmountedRef.current = false;
     return () => {
-      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
-      if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-        recorderRef.current.stop();
+      unmountedRef.current = true;
+      if (recordTimerRef.current) {
+        clearInterval(recordTimerRef.current);
+        recordTimerRef.current = null;
       }
+      if (exportNoteTimerRef.current) {
+        clearTimeout(exportNoteTimerRef.current);
+        exportNoteTimerRef.current = null;
+      }
+      const recorder = recorderRef.current;
+      if (recorder) {
+        recorder.ondataavailable = null;
+        recorder.onstop = null;
+        if (recorder.state !== 'inactive') {
+          try {
+            recorder.stop();
+          } catch {
+            // Ignore stop error on unmount
+          }
+        }
+        recorderRef.current = null;
+      }
+      stopCaptureStream();
+      disconnectWebAudioNodes();
       if (audioCtxRef.current) {
         void audioCtxRef.current.close().catch(() => {});
         audioCtxRef.current = null;
       }
     };
-  }, []);
+  }, [stopCaptureStream, disconnectWebAudioNodes]);
 
   useEffect(() => {
     const el = audioRef.current;
@@ -111,8 +201,12 @@ export function useCanvasMedia({
         el.currentTime = currentTime;
       }
       el.play()
-        .then(() => setLiveFftActive(true))
-        .catch(() => setLiveFftActive(false));
+        .then(() => {
+          if (!unmountedRef.current) setLiveFftActive(true);
+        })
+        .catch(() => {
+          if (!unmountedRef.current) setLiveFftActive(false);
+        });
     } else {
       el.pause();
       setLiveFftActive(false);
@@ -138,27 +232,38 @@ export function useCanvasMedia({
     const canvas = canvasRef.current;
     if (!canvas || !comp) return;
     canvas.toBlob((blob) => {
-      if (!blob) return;
+      if (!blob || unmountedRef.current) return;
       const safe = comp.name.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_');
       triggerBlobDownload(
         blob,
         `${safe}_${formatTimecode(currentTime, comp.frameRate).replace(/:/g, '-')}.png`,
       );
-      setExportNote('已导出高清 PNG 帧');
-      setTimeout(() => setExportNote(null), 2200);
+      showExportNote('已导出高清 PNG 帧', 2200);
     }, 'image/png');
-  }, [canvasRef, comp, currentTime]);
+  }, [canvasRef, comp, currentTime, showExportNote]);
 
   const stopRecording = useCallback(() => {
     if (recordTimerRef.current) {
       clearInterval(recordTimerRef.current);
       recordTimerRef.current = null;
     }
-    if (recorderRef.current && recorderRef.current.state !== 'inactive') {
-      recorderRef.current.stop();
+    const recorder = recorderRef.current;
+    const stream = captureStreamRef.current;
+    if (recorderRef.current === recorder) {
+      recorderRef.current = null;
     }
-    setRecordingSecLeft(null);
-  }, []);
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        // Ignore stop error
+      }
+    }
+    stopCaptureStream(stream);
+    if (!unmountedRef.current) {
+      setRecordingSecLeft(null);
+    }
+  }, [stopCaptureStream]);
 
   const toggleRecordWebm = useCallback(() => {
     if (recordingSecLeft !== null) {
@@ -167,46 +272,61 @@ export function useCanvasMedia({
     }
     const canvas = canvasRef.current;
     if (!canvas || !comp || typeof MediaRecorder === 'undefined' || !canvas.captureStream) {
-      setExportNote('当前浏览器不支持 Canvas MediaRecorder 录屏');
-      setTimeout(() => setExportNote(null), 3000);
+      showExportNote('当前浏览器不支持 Canvas MediaRecorder 录屏', 3000);
       return;
     }
 
+    let localStream: MediaStream | null = null;
     try {
       const videoStream = canvas.captureStream(30);
+      localStream = videoStream;
+      captureStreamRef.current = videoStream;
       const tracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
-      if (audioObjectUrl && !muted && audioDestRef.current) {
+      if (audioObjectUrl && !muted) {
         ensureWebAudioGraph();
-        tracks.push(...audioDestRef.current.stream.getAudioTracks());
+        if (audioDestRef.current) {
+          tracks.push(...audioDestRef.current.stream.getAudioTracks());
+        }
       }
       const combined = new MediaStream(tracks);
 
       const candidates = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
       const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
       const recorder = new MediaRecorder(combined, mimeType ? { mimeType } : undefined);
+      const localRecorder = recorder;
       const chunks: BlobPart[] = [];
 
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) chunks.push(ev.data);
       };
       recorder.onstop = () => {
+        stopCaptureStream(localStream);
+        if (recorderRef.current === localRecorder) {
+          recorderRef.current = null;
+        }
+        if (unmountedRef.current) return;
         const blob = new Blob(chunks, { type: mimeType || 'video/webm' });
         if (blob.size > 0) {
           const safe = comp.name.replace(/[^a-zA-Z0-9._\-\u4e00-\u9fa5]/g, '_');
           triggerBlobDownload(blob, `${safe}_preview.webm`);
-          setExportNote('已导出 WebM 预览视频');
-          setTimeout(() => setExportNote(null), 2500);
+          showExportNote('已导出 WebM 预览视频', 2500);
         }
-        recorderRef.current = null;
       };
 
       onRestartForRecord();
       recorder.start(200);
-      recorderRef.current = recorder;
+      recorderRef.current = localRecorder;
 
       const startedAt = Date.now();
       setRecordingSecLeft(RECORD_MAX_SEC);
       recordTimerRef.current = setInterval(() => {
+        if (unmountedRef.current || recorderRef.current !== localRecorder) {
+          if (recordTimerRef.current) {
+            clearInterval(recordTimerRef.current);
+            recordTimerRef.current = null;
+          }
+          return;
+        }
         const elapsed = (Date.now() - startedAt) / 1000;
         const left = Math.max(0, RECORD_MAX_SEC - elapsed);
         if (left <= 0.05) {
@@ -216,12 +336,14 @@ export function useCanvasMedia({
         }
       }, 150);
     } catch {
-      setExportNote('启动录屏失败，请重试');
-      setTimeout(() => setExportNote(null), 2500);
+      stopCaptureStream(localStream);
+      showExportNote('启动录屏失败，请重试', 2500);
     }
   }, [
     recordingSecLeft,
     stopRecording,
+    stopCaptureStream,
+    showExportNote,
     canvasRef,
     comp,
     audioObjectUrl,

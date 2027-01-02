@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -8,6 +8,7 @@ import {
   Flag,
   KeyRound,
   Layers,
+  LogOut,
   RefreshCw,
   Shield,
   ShieldAlert,
@@ -30,6 +31,13 @@ interface AdminStats {
   totalBytes: number;
 }
 
+interface AdminVfxStats {
+  total: number;
+  published: number;
+  hidden: number;
+  totalBytes: number;
+}
+
 interface AdminAuthInfo {
   ok: boolean;
   actor?: string;
@@ -42,64 +50,138 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function readStoredAdminKey(): string {
+  try {
+    return sessionStorage.getItem('aesh_admin_key') || '';
+  } catch {
+    return '';
+  }
+}
+
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }) => {
-  const [adminKey, setAdminKey] = useState<string>(() => sessionStorage.getItem('aesh_admin_key') || '');
+  const [adminKey, setAdminKey] = useState<string>(() => readStoredAdminKey());
+  const adminKeyRef = useRef<string>(adminKey);
+  adminKeyRef.current = adminKey;
   const [keyInput, setKeyInput] = useState('');
   const [unauthorized, setUnauthorized] = useState(false);
+  const unauthorizedRef = useRef(unauthorized);
+  unauthorizedRef.current = unauthorized;
+  const [unlockError, setUnlockError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  const requestGenRef = useRef(0);
+  const authGenRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      requestGenRef.current += 1;
+      authGenRef.current += 1;
+    };
+  }, []);
 
   const [auth, setAuth] = useState<AdminAuthInfo | null>(null);
   const [stats, setStats] = useState<AdminStats | null>(null);
+  const [vfxStats, setVfxStats] = useState<AdminVfxStats | null>(null);
   const [scripts, setScripts] = useState<ScriptRecord[]>([]);
   const [vfxClips, setVfxClips] = useState<VfxClipRecord[]>([]);
   const [section, setSection] = useState<'scripts' | 'vfx'>('scripts');
   const [filter, setFilter] = useState<'all' | ScriptStatus>('all');
 
   const buildHeaders = useCallback(
-    (extra?: Record<string, string>) => {
+    (extra?: Record<string, string>, keyOverride?: string) => {
       const h: Record<string, string> = { ...(extra ?? {}) };
-      if (adminKey) h['X-Admin-Key'] = adminKey;
+      const key = keyOverride !== undefined ? keyOverride : adminKeyRef.current;
+      if (key) h['X-Admin-Key'] = key;
       return h;
     },
-    [adminKey],
+    [],
   );
 
-  const fetchAdminData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const handleUnauthorized = useCallback((showError: boolean) => {
+    authGenRef.current += 1;
+    requestGenRef.current += 1;
     try {
-      const [res, vfxRes] = await Promise.all([
-        fetch('/api/admin/scripts', { headers: buildHeaders() }),
-        fetch('/api/admin/vfx', { headers: buildHeaders() }),
-      ]);
-      if (res.status === 401) {
-        setUnauthorized(true);
-        setLoading(false);
-        return;
-      }
-      const data = (await res.json()) as {
-        auth?: AdminAuthInfo;
-        stats?: AdminStats;
-        scripts?: ScriptRecord[];
-        error?: string;
-      };
-      if (!res.ok) throw new Error(data.error || '加载后台数据失败');
-      setUnauthorized(false);
-      setAuth(data.auth ?? null);
-      setStats(data.stats ?? null);
-      setScripts(data.scripts ?? []);
-      if (vfxRes.ok) {
-        const vfxData = (await vfxRes.json()) as { clips?: VfxClipRecord[] };
-        setVfxClips(vfxData.clips ?? []);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '加载失败');
-    } finally {
-      setLoading(false);
+      sessionStorage.removeItem('aesh_admin_key');
+    } catch {
+      // Ignore storage errors
     }
-  }, [buildHeaders]);
+    adminKeyRef.current = '';
+    setAdminKey('');
+    setAuth(null);
+    setUnauthorized(true);
+    setLoading(false);
+    setBusyId(null);
+    setUnlockError(showError ? '密钥无效或权限已过期，请重新输入管理员密钥' : null);
+  }, []);
+
+  const fetchAdminData = useCallback(
+    async (options?: { keyOverride?: string; fromUnlock?: boolean }) => {
+      const gen = ++requestGenRef.current;
+      const activeKey = options?.keyOverride !== undefined ? options.keyOverride : adminKeyRef.current;
+      const hadKeyAttempt = Boolean(options?.fromUnlock || activeKey);
+      const showInUnlockCard = Boolean(options?.fromUnlock || unauthorizedRef.current);
+      setLoading(true);
+      setError(null);
+      try {
+        const headers = buildHeaders(undefined, activeKey);
+        const [res, vfxRes] = await Promise.all([
+          fetch('/api/admin/scripts', { headers }),
+          fetch('/api/admin/vfx', { headers }),
+        ]);
+        if (!mountedRef.current || gen !== requestGenRef.current) return;
+        if (res.status === 401 || vfxRes.status === 401) {
+          handleUnauthorized(hadKeyAttempt);
+          return;
+        }
+        const [data, vfxData] = (await Promise.all([
+          res.json().catch(() => ({})),
+          vfxRes.json().catch(() => ({})),
+        ])) as [
+          {
+            auth?: AdminAuthInfo;
+            stats?: AdminStats;
+            scripts?: ScriptRecord[];
+            error?: string;
+          },
+          {
+            clips?: VfxClipRecord[];
+            stats?: AdminVfxStats;
+            error?: string;
+          },
+        ];
+        if (!mountedRef.current || gen !== requestGenRef.current) return;
+        if (!res.ok) throw new Error(data.error || '加载后台数据失败');
+        setUnauthorized(false);
+        setUnlockError(null);
+        setAuth(data.auth ?? null);
+        setStats(data.stats ?? null);
+        setScripts(data.scripts ?? []);
+
+        if (vfxRes.ok) {
+          setVfxClips(vfxData.clips ?? []);
+          setVfxStats(vfxData.stats ?? null);
+        } else {
+          setError(vfxData.error || `加载特效短片列表失败 (${vfxRes.status})`);
+        }
+      } catch (err) {
+        if (!mountedRef.current || gen !== requestGenRef.current) return;
+        const msg = err instanceof Error ? err.message : '加载失败';
+        setError(msg);
+        if (showInUnlockCard) {
+          setUnlockError(msg);
+        }
+      } finally {
+        if (mountedRef.current && gen === requestGenRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [buildHeaders, handleUnauthorized],
+  );
 
   useEffect(() => {
     void fetchAdminData();
@@ -109,46 +191,83 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
     e.preventDefault();
     const cleaned = keyInput.trim();
     if (!cleaned) return;
-    sessionStorage.setItem('aesh_admin_key', cleaned);
+    try {
+      sessionStorage.setItem('aesh_admin_key', cleaned);
+    } catch {
+      // Ignore storage errors
+    }
+    adminKeyRef.current = cleaned;
     setAdminKey(cleaned);
+    setKeyInput('');
+    setError(null);
+    setUnlockError(null);
+    void fetchAdminData({ keyOverride: cleaned, fromUnlock: true });
+  };
+
+  const handleLogout = () => {
+    handleUnauthorized(false);
+    setKeyInput('');
+    setError(null);
   };
 
   const updateStatus = async (id: string, status: 'published' | 'flagged' | 'rejected') => {
+    const authGen = authGenRef.current;
     setBusyId(id);
+    setError(null);
     try {
       const res = await fetch(`/api/admin/scripts/${encodeURIComponent(id)}/status`, {
         method: 'PATCH',
         headers: buildHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ status }),
       });
+      if (!mountedRef.current || authGen !== authGenRef.current) return;
+      if (res.status === 401) {
+        handleUnauthorized(true);
+        return;
+      }
       if (!res.ok) {
         const d = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!mountedRef.current || authGen !== authGenRef.current) return;
         throw new Error(d.error || '状态更新失败');
       }
       await fetchAdminData();
     } catch (err) {
+      if (!mountedRef.current || authGen !== authGenRef.current) return;
       setError(err instanceof Error ? err.message : '操作失败');
     } finally {
-      setBusyId(null);
+      if (mountedRef.current && authGen === authGenRef.current) {
+        setBusyId(null);
+      }
     }
   };
 
   const reauditScript = async (id: string) => {
+    const authGen = authGenRef.current;
     setBusyId(id);
+    setError(null);
     try {
       const res = await fetch(`/api/scripts/${encodeURIComponent(id)}/reaudit`, {
         method: 'POST',
         headers: buildHeaders(),
       });
+      if (!mountedRef.current || authGen !== authGenRef.current) return;
+      if (res.status === 401) {
+        handleUnauthorized(true);
+        return;
+      }
       if (!res.ok) {
         const d = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!mountedRef.current || authGen !== authGenRef.current) return;
         throw new Error(d.error || '重审失败');
       }
       await fetchAdminData();
     } catch (err) {
+      if (!mountedRef.current || authGen !== authGenRef.current) return;
       setError(err instanceof Error ? err.message : '重审失败');
     } finally {
-      setBusyId(null);
+      if (mountedRef.current && authGen === authGenRef.current) {
+        setBusyId(null);
+      }
     }
   };
 
@@ -156,55 +275,94 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
     if (!window.confirm(`确定彻底删除「${title}」及其在 R2 中的所有附属文件吗？此操作不可撤销。`)) {
       return;
     }
+    const authGen = authGenRef.current;
     setBusyId(id);
+    setError(null);
     try {
       const res = await fetch(`/api/admin/scripts/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: buildHeaders(),
       });
+      if (!mountedRef.current || authGen !== authGenRef.current) return;
+      if (res.status === 401) {
+        handleUnauthorized(true);
+        return;
+      }
       if (!res.ok) {
         const d = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!mountedRef.current || authGen !== authGenRef.current) return;
         throw new Error(d.error || '删除失败');
       }
       await fetchAdminData();
     } catch (err) {
+      if (!mountedRef.current || authGen !== authGenRef.current) return;
       setError(err instanceof Error ? err.message : '删除失败');
     } finally {
-      setBusyId(null);
+      if (mountedRef.current && authGen === authGenRef.current) {
+        setBusyId(null);
+      }
     }
   };
 
   const updateVfxStatus = async (id: string, status: 'published' | 'hidden') => {
+    const authGen = authGenRef.current;
     setBusyId(id);
+    setError(null);
     try {
       const res = await fetch(`/api/admin/vfx/${encodeURIComponent(id)}/status`, {
         method: 'PATCH',
         headers: buildHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ status }),
       });
-      if (!res.ok) throw new Error('更新特效短片状态失败');
+      if (!mountedRef.current || authGen !== authGenRef.current) return;
+      if (res.status === 401) {
+        handleUnauthorized(true);
+        return;
+      }
+      if (!res.ok) {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!mountedRef.current || authGen !== authGenRef.current) return;
+        throw new Error(d.error || '更新特效短片状态失败');
+      }
       await fetchAdminData();
     } catch (err) {
+      if (!mountedRef.current || authGen !== authGenRef.current) return;
       setError(err instanceof Error ? err.message : '操作失败');
     } finally {
-      setBusyId(null);
+      if (mountedRef.current && authGen === authGenRef.current) {
+        setBusyId(null);
+      }
     }
   };
 
   const deleteVfxClip = async (id: string, title: string) => {
     if (!window.confirm(`确定彻底删除特效短片「${title}」及其 R2 视频文件吗？`)) return;
+    const authGen = authGenRef.current;
     setBusyId(id);
+    setError(null);
     try {
       const res = await fetch(`/api/admin/vfx/${encodeURIComponent(id)}`, {
         method: 'DELETE',
         headers: buildHeaders(),
       });
-      if (!res.ok) throw new Error('删除特效短片失败');
+      if (!mountedRef.current || authGen !== authGenRef.current) return;
+      if (res.status === 401) {
+        handleUnauthorized(true);
+        return;
+      }
+      if (!res.ok) {
+        const d = (await res.json().catch(() => ({}))) as { error?: string };
+        if (!mountedRef.current || authGen !== authGenRef.current) return;
+        throw new Error(d.error || '删除特效短片失败');
+      }
       await fetchAdminData();
     } catch (err) {
+      if (!mountedRef.current || authGen !== authGenRef.current) return;
       setError(err instanceof Error ? err.message : '删除失败');
     } finally {
-      setBusyId(null);
+      if (mountedRef.current && authGen === authGenRef.current) {
+        setBusyId(null);
+      }
     }
   };
 
@@ -237,6 +395,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
               认证方式：{auth.method} ({auth.actor})
             </span>
           )}
+          {(!unauthorized || Boolean(adminKey)) && (
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#261c22] hover:bg-[#35232d] border border-rose-500/35 px-3 py-1.5 text-xs text-rose-200 cursor-pointer"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              退出管理 / 清除密钥
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void fetchAdminData()}
@@ -259,6 +427,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
               公网环境下管理后台默认拒绝未授权访问。推荐通过 <strong>Cloudflare Access</strong> 保护{' '}
               <code>/admin</code> 与 <code>/api/admin/*</code>；如配置了 <code>ADMIN_SECRET</code>，可在下方输入密钥进入：
             </p>
+            {(unlockError || error) && (
+              <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {unlockError || error}
+              </div>
+            )}
             <form onSubmit={handleUnlock} className="space-y-3">
               <input
                 type="password"
@@ -278,7 +451,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
         ) : (
           <>
             {/* KPI Stats */}
-            {stats && (
+            {section === 'scripts' && stats && (
               <section className="grid grid-cols-2 sm:grid-cols-5 gap-3">
                 <div className="rounded-xl border border-[#282834] bg-[#18181f] p-3.5">
                   <p className="text-[11px] text-[#88889d]">总托管脚本</p>
@@ -299,6 +472,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
                 <div className="rounded-xl border border-[#282834] bg-[#18181f] p-3.5">
                   <p className="text-[11px] text-[#88889d]">R2 占用体积</p>
                   <p className="text-xl font-bold text-[#a6c1ff] mt-1">{formatBytes(stats.totalBytes)}</p>
+                </div>
+              </section>
+            )}
+            {section === 'vfx' && vfxStats && (
+              <section className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+                <div className="rounded-xl border border-[#282834] bg-[#18181f] p-3.5">
+                  <p className="text-[11px] text-[#88889d]">总特效短片</p>
+                  <p className="text-xl font-bold text-white mt-1">{vfxStats.total}</p>
+                </div>
+                <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3.5">
+                  <p className="text-[11px] text-emerald-300/80">已公开发布</p>
+                  <p className="text-xl font-bold text-emerald-300 mt-1">{vfxStats.published}</p>
+                </div>
+                <div className="rounded-xl border border-rose-500/25 bg-rose-500/5 p-3.5">
+                  <p className="text-[11px] text-rose-300/80">已隐藏下架</p>
+                  <p className="text-xl font-bold text-rose-300 mt-1">{vfxStats.hidden}</p>
+                </div>
+                <div className="rounded-xl border border-[#282834] bg-[#18181f] p-3.5">
+                  <p className="text-[11px] text-[#88889d]">短片占用体积</p>
+                  <p className="text-xl font-bold text-cyan-300 mt-1">{formatBytes(vfxStats.totalBytes)}</p>
                 </div>
               </section>
             )}

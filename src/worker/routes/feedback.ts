@@ -16,9 +16,11 @@ import {
   InvalidContentLengthError,
   PayloadTooLargeError,
   readJsonWithLimit,
+  resolveExpectedTurnstileHostnames,
   sha256Hex,
   validateContentLengthHeader,
   verifyTurnstileToken,
+  type AdminAuthResult,
 } from '../security.ts';
 
 const FEEDBACK_MAX_BODY_BYTES = 16 * 1024;
@@ -41,8 +43,9 @@ async function canModerateFeedback(
   req: Request,
   env: Bindings,
   scriptRow: DbScriptRow | null,
+  precheckedAdmin?: AdminAuthResult,
 ): Promise<{ allowed: boolean; isAdmin: boolean }> {
-  const admin = await checkAdminAuth(req, env);
+  const admin = precheckedAdmin ?? (await checkAdminAuth(req, env));
   if (admin.ok) {
     return { allowed: true, isAdmin: true };
   }
@@ -121,6 +124,10 @@ feedbackRoutes.post('/:id/feedback', async (c) => {
     throw err;
   }
 
+  if (c.env.TURNSTILE_SITE_KEY?.trim() && !c.env.TURNSTILE_SECRET_KEY?.trim()) {
+    return c.json({ error: '服务器人机验证配置不完整（缺少 TURNSTILE_SECRET_KEY），已暂停提交反馈。' }, 503);
+  }
+
   const id = c.req.param('id');
   await ensureSchema(c.env.DB);
 
@@ -161,7 +168,10 @@ feedbackRoutes.post('/:id/feedback', async (c) => {
     return c.json({ error: parsed.error.issues[0]?.message || '反馈参数不合法' }, 400);
   }
 
-  const tsCheck = await verifyTurnstileToken(c.env.TURNSTILE_SECRET_KEY, parsed.data.turnstileToken, ip);
+  const tsCheck = await verifyTurnstileToken(c.env.TURNSTILE_SECRET_KEY, parsed.data.turnstileToken, ip, {
+    siteKey: c.env.TURNSTILE_SITE_KEY,
+    ...resolveExpectedTurnstileHostnames(c.req.url, c.env.TURNSTILE_ALLOWED_HOSTNAMES),
+  });
   if (!tsCheck.ok) {
     return c.json({ error: tsCheck.error || '人机验证失败' }, 400);
   }
@@ -171,24 +181,51 @@ feedbackRoutes.post('/:id/feedback', async (c) => {
   const now = new Date().toISOString();
   const authorName = parsed.data.authorName || '匿名用户';
 
-  await c.env.DB.prepare(
-    `INSERT INTO script_feedback (
-      id, script_id, author_name, ae_version, os_platform, verdict, content,
-      is_pinned, author_reply, author_replied_at, ip_hash, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)`,
-  )
-    .bind(
-      feedbackId,
-      id,
-      authorName,
-      parsed.data.aeVersion,
-      parsed.data.osPlatform,
-      parsed.data.verdict,
-      parsed.data.content,
-      ipHash,
-      now,
+  if (isSample) {
+    await c.env.DB.prepare(
+      `INSERT INTO script_feedback (
+        id, script_id, author_name, ae_version, os_platform, verdict, content,
+        is_pinned, author_reply, author_replied_at, ip_hash, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?)`,
     )
-    .run();
+      .bind(
+        feedbackId,
+        id,
+        authorName,
+        parsed.data.aeVersion,
+        parsed.data.osPlatform,
+        parsed.data.verdict,
+        parsed.data.content,
+        ipHash,
+        now,
+      )
+      .run();
+  } else {
+    const insertRes = await c.env.DB.prepare(
+      `INSERT INTO script_feedback (
+        id, script_id, author_name, ae_version, os_platform, verdict, content,
+        is_pinned, author_reply, author_replied_at, ip_hash, created_at
+      )
+      SELECT ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, ?, ?
+      WHERE EXISTS (SELECT 1 FROM scripts WHERE id = ? AND status != 'rejected')`,
+    )
+      .bind(
+        feedbackId,
+        id,
+        authorName,
+        parsed.data.aeVersion,
+        parsed.data.osPlatform,
+        parsed.data.verdict,
+        parsed.data.content,
+        ipHash,
+        now,
+        id,
+      )
+      .run();
+    if (Number(insertRes.meta?.changes ?? 0) === 0) {
+      return c.json({ error: '脚本不存在或不可评论' }, 404);
+    }
+  }
 
   return c.json(
     {
@@ -211,14 +248,38 @@ feedbackRoutes.post('/:id/feedback', async (c) => {
 });
 
 feedbackRoutes.patch('/:id/feedback/:feedbackId', async (c) => {
+  try {
+    validateContentLengthHeader(c.req.raw, FEEDBACK_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: '请求体过大，反馈内容上限为 16KB' }, 413);
+    }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
+  }
+
   const id = c.req.param('id');
   const feedbackId = c.req.param('feedbackId');
   await ensureSchema(c.env.DB);
 
+  const adminAuth = await checkAdminAuth(c.req.raw, c.env);
+  if (!adminAuth.ok) {
+    const rl = await checkRateLimit(c.env.DB, getClientIp(c.req.raw), 'feedback_moderate', 30, 600);
+    if (!rl.allowed) {
+      return c.json(
+        { error: `反馈管理操作过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
+        429,
+        { 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
+  }
+
   const scriptRow = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
     .bind(id)
     .first<DbScriptRow>();
-  const auth = await canModerateFeedback(c.req.raw, c.env, scriptRow);
+  const auth = await canModerateFeedback(c.req.raw, c.env, scriptRow, adminAuth);
   if (!auth.allowed) {
     return c.json({ error: '需要作者管理口令或管理员权限' }, 403);
   }
@@ -298,10 +359,22 @@ feedbackRoutes.delete('/:id/feedback/:feedbackId', async (c) => {
   const feedbackId = c.req.param('feedbackId');
   await ensureSchema(c.env.DB);
 
+  const adminAuth = await checkAdminAuth(c.req.raw, c.env);
+  if (!adminAuth.ok) {
+    const rl = await checkRateLimit(c.env.DB, getClientIp(c.req.raw), 'feedback_delete', 30, 600);
+    if (!rl.allowed) {
+      return c.json(
+        { error: `反馈删除操作过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
+        429,
+        { 'Retry-After': String(rl.retryAfterSec) },
+      );
+    }
+  }
+
   const scriptRow = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
     .bind(id)
     .first<DbScriptRow>();
-  const auth = await canModerateFeedback(c.req.raw, c.env, scriptRow);
+  const auth = await canModerateFeedback(c.req.raw, c.env, scriptRow, adminAuth);
   if (!auth.allowed) {
     return c.json({ error: '需要作者管理口令或管理员权限' }, 403);
   }

@@ -14,7 +14,8 @@ import {
   type DbScriptRow,
   type DbScriptVersionRow,
 } from '../db.ts';
-import { checkRateLimit, constantTimeEqual, getClientIp, sha256Hex } from '../security.ts';
+import { checkAdminAuth, checkRateLimit, constantTimeEqual, getClientIp, sha256Hex } from '../security.ts';
+import { isAuditableCompanionFile, isMaliciousScript } from './scripts.ts';
 
 export const versionsRoutes = new Hono<{ Bindings: Bindings }>();
 
@@ -69,7 +70,10 @@ versionsRoutes.get('/:id/versions', async (c) => {
     return c.json({ versions: [synthetic] });
   }
 
-  const versions = rows.map((r, idx) => versionRowToRecord(r, idx === 0));
+  const hasExactMatch = rows.some((r) => r.r2_key === row.r2_key);
+  const versions = rows.map((r, idx) =>
+    versionRowToRecord(r, hasExactMatch ? r.r2_key === row.r2_key : idx === 0),
+  );
   return c.json({ versions });
 });
 
@@ -116,6 +120,8 @@ versionsRoutes.get('/:id/versions/:versionId/download', async (c) => {
     return new Response(sample.source, {
       headers: {
         'Content-Type': 'text/plain; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
         'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(sample.filename)}`,
       },
     });
@@ -129,9 +135,15 @@ versionsRoutes.get('/:id/versions/:versionId/download', async (c) => {
     return c.json({ error: '脚本不存在' }, 404);
   }
 
+  const scriptRecord = rowToRecord(scriptRow);
   let r2Key = scriptRow.r2_key;
   let filename = scriptRow.filename;
-  if (versionId !== 'current') {
+  let versionMalicious = false;
+  let preloadedSource: string | null = null;
+
+  if (versionId === 'current') {
+    versionMalicious = isMaliciousScript(scriptRow, scriptRecord);
+  } else {
     const vRow = await c.env.DB.prepare(
       'SELECT * FROM script_versions WHERE id = ? AND script_id = ?',
     )
@@ -141,14 +153,61 @@ versionsRoutes.get('/:id/versions/:versionId/download', async (c) => {
     r2Key = vRow.r2_key;
     const label = (vRow.version_label || `v${vRow.version_number}`).replace(/[^a-zA-Z0-9._-]/g, '_');
     filename = vRow.filename.replace(/(\.[^.]+)$/, `_${label}$1`);
+
+    const storedVerdict = (vRow.audit_verdict || '').trim();
+    const isCurrentVersionRow =
+      vRow.r2_key === scriptRow.r2_key ||
+      (vRow.version_number === 1 && scriptRow.r2_key.startsWith(`scripts/${id}/bundle/`));
+
+    if (storedVerdict === 'malicious' || vRow.risk_level === 'critical') {
+      versionMalicious = true;
+    } else if (storedVerdict === '') {
+      if (isCurrentVersionRow) {
+        versionMalicious = isMaliciousScript(scriptRow, scriptRecord);
+      } else {
+        const snapObj = await c.env.SCRIPTS_BUCKET.get(r2Key);
+        if (!snapObj) return c.json({ error: '版本文件丢失' }, 404);
+        preloadedSource = await snapObj.text();
+        const companionJsFiles: CompanionJsInput[] = [];
+        for (const f of scriptRecord.files ?? []) {
+          if (isAuditableCompanionFile(f)) {
+            const compObj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
+            if (compObj) {
+              companionJsFiles.push({ name: f.name, source: await compObj.text() });
+            }
+          }
+        }
+        const scan = scanScriptBundle(preloadedSource, vRow.filename, companionJsFiles);
+        if (scan.classification === 'malicious') {
+          versionMalicious = true;
+        }
+      }
+    } else if (isCurrentVersionRow && isMaliciousScript(scriptRow, scriptRecord)) {
+      versionMalicious = true;
+    }
   }
 
-  const obj = await c.env.SCRIPTS_BUCKET.get(r2Key);
-  if (!obj) return c.json({ error: '版本文件丢失' }, 404);
+  if (versionMalicious) {
+    const adminAuth = await checkAdminAuth(c.req.raw, c.env);
+    if (!adminAuth.ok) {
+      return c.json({ error: '该脚本已被判定为高危恶意代码，已禁止公开下载' }, 403);
+    }
+  }
 
-  return new Response(obj.body, {
+  let responseBody: BodyInit;
+  if (preloadedSource !== null) {
+    responseBody = preloadedSource;
+  } else {
+    const obj = await c.env.SCRIPTS_BUCKET.get(r2Key);
+    if (!obj) return c.json({ error: '版本文件丢失' }, 404);
+    responseBody = obj.body;
+  }
+
+  return new Response(responseBody, {
     headers: {
       'Content-Type': 'text/plain; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
       'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
     },
   });
@@ -157,10 +216,20 @@ versionsRoutes.get('/:id/versions/:versionId/download', async (c) => {
 versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
   const id = c.req.param('id');
   const versionId = c.req.param('versionId');
+  await ensureSchema(c.env.DB);
+  const ip = getClientIp(c.req.raw);
+  const rl = await checkRateLimit(c.env.DB, ip, 'script_rollback', 12, 600);
+  if (!rl.allowed) {
+    return c.json(
+      { error: `版本回滚过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
+      429,
+      { 'Retry-After': String(rl.retryAfterSec) },
+    );
+  }
+
   const token = c.req.header('x-manage-token')?.trim();
   if (!token) return c.json({ error: '缺少作者管理口令 (X-Manage-Token)' }, 401);
 
-  await ensureSchema(c.env.DB);
   const row = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
     .bind(id)
     .first<DbScriptRow>();
@@ -170,16 +239,6 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
   }
   if (row.status === 'rejected') {
     return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
-  }
-
-  const ip = getClientIp(c.req.raw);
-  const rl = await checkRateLimit(c.env.DB, ip, 'script_rollback', 12, 600);
-  if (!rl.allowed) {
-    return c.json(
-      { error: `版本回滚过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
-      429,
-      { 'Retry-After': String(rl.retryAfterSec) },
-    );
   }
 
   const vRow = await c.env.DB.prepare(
@@ -201,7 +260,7 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
     if (f.role !== 'entry') {
       companionsBytes += Number(f.byteSize || 0);
     }
-    if (f.role === 'companion_js' && f.r2Key) {
+    if (isAuditableCompanionFile(f)) {
       const obj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
       if (obj) {
         const txt = await obj.text();
@@ -243,8 +302,8 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
       try {
         await c.env.DB.prepare(
           `INSERT INTO script_versions (
-            id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, audit_verdict, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
           .bind(
             nextVerId,
@@ -256,6 +315,7 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
             nextVerKey,
             entryBytes,
             staticReport.riskLevel,
+            aiAudit.verdict || staticReport.classification,
             now,
           )
           .run();
@@ -269,7 +329,7 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
       }
     }
   } catch (err) {
-    await c.env.SCRIPTS_BUCKET.delete(nextVerKey).catch(() => {});
+    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey, id);
     throw err;
   }
 
@@ -294,29 +354,35 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
     ];
   }
 
-  const updateResult = await c.env.DB.prepare(
-    `UPDATE scripts
-     SET r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
-         static_report_json = ?, ai_audit_json = ?, files_json = ?,
-         has_script_ui = ?, has_comp_preview = ?, updated_at = ?
-     WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
-  )
-    .bind(
-      nextVerKey,
-      nextByteSize,
-      nextStatus,
-      staticReport.riskLevel,
-      JSON.stringify(staticReport),
-      JSON.stringify(aiAudit),
-      JSON.stringify(nextFiles),
-      nextHasScriptUI ? 1 : 0,
-      nextHasCompPreview ? 1 : 0,
-      now,
-      id,
-      id,
-      assignedVerNum,
+  let updateResult: D1Result;
+  try {
+    updateResult = await c.env.DB.prepare(
+      `UPDATE scripts
+       SET r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
+           static_report_json = ?, ai_audit_json = ?, files_json = ?,
+           has_script_ui = ?, has_comp_preview = ?, updated_at = ?
+       WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
     )
-    .run();
+      .bind(
+        nextVerKey,
+        nextByteSize,
+        nextStatus,
+        staticReport.riskLevel,
+        JSON.stringify(staticReport),
+        JSON.stringify(aiAudit),
+        JSON.stringify(nextFiles),
+        nextHasScriptUI ? 1 : 0,
+        nextHasCompPreview ? 1 : 0,
+        now,
+        id,
+        id,
+        assignedVerNum,
+      )
+      .run();
+  } catch (err) {
+    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey, id);
+    throw err;
+  }
 
   if (Number(updateResult.meta?.changes ?? 0) === 0) {
     await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey, id);

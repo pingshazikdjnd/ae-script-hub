@@ -4,9 +4,12 @@ import type { VirtualAssetsInput } from '../../shared/types.ts';
 
 interface VirtualAssetsBarProps {
   assets: VirtualAssetsInput;
-  onChange: (next: VirtualAssetsInput, audioUrl?: string | null) => void;
+  hasCustom?: boolean;
+  onChange: (patch: Partial<VirtualAssetsInput>, audioUrl?: string | null) => void;
   onReset: () => void;
 }
+
+const LOCAL_MEDIA_PROBE_TIMEOUT_MS = 5000;
 
 function loadImageMeta(file: File): Promise<{ dataUrl: string; width: number; height: number }> {
   return new Promise((resolve, reject) => {
@@ -28,10 +31,31 @@ function loadAudioMeta(file: File): Promise<{ objectUrl: string; duration: numbe
     const objectUrl = URL.createObjectURL(file);
     const audio = new Audio();
     audio.preload = 'metadata';
-    audio.onloadedmetadata = () => {
-      resolve({ objectUrl, duration: Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 30 });
+    let settled = false;
+    const finish = (duration: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      audio.onloadedmetadata = null;
+      audio.onerror = null;
+      try {
+        audio.pause();
+      } catch {
+        // ignore
+      }
+      audio.removeAttribute('src');
+      try {
+        audio.load();
+      } catch {
+        // ignore
+      }
+      resolve({ objectUrl, duration });
     };
-    audio.onerror = () => resolve({ objectUrl, duration: 30 });
+    const timer = setTimeout(() => finish(30), LOCAL_MEDIA_PROBE_TIMEOUT_MS);
+    audio.onloadedmetadata = () => {
+      finish(Number.isFinite(audio.duration) && audio.duration > 0 ? audio.duration : 30);
+    };
+    audio.onerror = () => finish(30);
     audio.src = objectUrl;
   });
 }
@@ -44,21 +68,47 @@ function loadVideoMeta(
     const video = document.createElement('video');
     video.preload = 'metadata';
     video.muted = true;
-    video.onloadedmetadata = () => {
-      resolve({
-        objectUrl,
-        width: video.videoWidth || 1920,
-        height: video.videoHeight || 1080,
-        duration: Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 6,
-      });
+    let settled = false;
+    const finish = (width: number, height: number, duration: number) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      video.onloadedmetadata = null;
+      video.onerror = null;
+      try {
+        video.pause();
+      } catch {
+        // ignore
+      }
+      video.removeAttribute('src');
+      try {
+        video.load();
+      } catch {
+        // ignore
+      }
+      resolve({ objectUrl, width, height, duration });
     };
-    video.onerror = () => resolve({ objectUrl, width: 1920, height: 1080, duration: 6 });
+    const timer = setTimeout(() => finish(1920, 1080, 6), LOCAL_MEDIA_PROBE_TIMEOUT_MS);
+    video.onloadedmetadata = () => {
+      finish(
+        video.videoWidth || 1920,
+        video.videoHeight || 1080,
+        Number.isFinite(video.duration) && video.duration > 0 ? video.duration : 6,
+      );
+    };
+    video.onerror = () => finish(1920, 1080, 6);
     video.src = objectUrl;
   });
 }
 
-export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({ assets, onChange, onReset }) => {
-  const hasCustom = Boolean(assets.coverDataUrl || assets.lrcText || assets.audioName || assets.videoUrl);
+export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({
+  assets,
+  hasCustom,
+  onChange,
+  onReset,
+}) => {
+  const showReset =
+    hasCustom ?? Boolean(assets.coverDataUrl || assets.lrcText || assets.audioName || assets.videoUrl);
 
   const handleCoverPick = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -66,7 +116,6 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({ assets, onCh
     if (!file) return;
     const meta = await loadImageMeta(file);
     onChange({
-      ...assets,
       coverDataUrl: meta.dataUrl,
       coverName: file.name,
       coverWidth: meta.width,
@@ -80,7 +129,6 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({ assets, onCh
     if (!file) return;
     const text = await file.text();
     onChange({
-      ...assets,
       lrcText: text,
       lrcName: file.name,
     });
@@ -93,7 +141,6 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({ assets, onCh
     const meta = await loadAudioMeta(file);
     onChange(
       {
-        ...assets,
         audioName: file.name,
         audioDuration: meta.duration,
       },
@@ -107,14 +154,12 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({ assets, onCh
     if (!file) return;
     const meta = await loadVideoMeta(file);
     onChange({
-      ...assets,
       videoUrl: meta.objectUrl,
       videoName: file.name,
       videoWidth: meta.width,
       videoHeight: meta.height,
       videoDuration: meta.duration,
       videos: {
-        ...(assets.videos ?? {}),
         [file.name]: {
           url: meta.objectUrl,
           name: file.name,
@@ -189,7 +234,7 @@ export const VirtualAssetsBar: React.FC<VirtualAssetsBarProps> = ({ assets, onCh
         </label>
       </div>
 
-      {hasCustom && (
+      {showReset && (
         <button
           type="button"
           onClick={onReset}
