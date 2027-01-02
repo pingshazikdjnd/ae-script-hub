@@ -71,8 +71,20 @@ describe('createZipArchive (UTF-8 Store ZIP builder)', () => {
     expect(extracted[1].content).toEqual(checkBytes);
   });
 
-  it('rejects unsafe entry names, path traversal, case-colliding duplicates, and oversized names', () => {
+  it('allows case-distinct legacy entries while rejecting exact duplicates, unsafe paths, and oversized names', () => {
     const data = new Uint8Array([1, 2, 3]);
+    // Legacy bundles with case-distinct filenames remain downloadable on ZIP cache miss
+    const caseDistinctZip = createZipArchive([
+      { name: 'Script.jsx', data: new Uint8Array([1]) },
+      { name: 'script.jsx', data: new Uint8Array([2]) },
+    ]);
+    const dv = new DataView(
+      caseDistinctZip.buffer,
+      caseDistinctZip.byteOffset,
+      caseDistinctZip.byteLength,
+    );
+    expect(dv.getUint16(caseDistinctZip.length - 22 + 8, true)).toBe(2);
+
     expect(() => createZipArchive([{ name: '', data }])).toThrow();
     expect(() => createZipArchive([{ name: '../evil.jsx', data }])).toThrow();
     expect(() => createZipArchive([{ name: 'dir/../evil.jsx', data }])).toThrow();
@@ -82,7 +94,7 @@ describe('createZipArchive (UTF-8 Store ZIP builder)', () => {
     expect(() =>
       createZipArchive([
         { name: 'Script.jsx', data },
-        { name: 'script.jsx', data },
+        { name: 'Script.jsx', data },
       ]),
     ).toThrow();
     expect(() => createZipArchive([{ name: 'a'.repeat(0x10000), data }])).toThrow();

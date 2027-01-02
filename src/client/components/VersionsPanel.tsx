@@ -56,6 +56,9 @@ export const VersionsPanel: React.FC<VersionsPanelProps> = ({
 
   const loadVersions = useCallback(async () => {
     const targetScriptId = script.id;
+    if (!mountedRef.current || activeScriptIdRef.current !== targetScriptId) {
+      return;
+    }
     const seq = ++versionsSeqRef.current;
     versionsAbortRef.current?.abort();
     const controller = new AbortController();

@@ -65,11 +65,10 @@ export function createZipArchive(entries: ZipEntryInput[]): Uint8Array {
 
   for (const entry of entries) {
     validateZipEntryName(entry.name);
-    const lowerName = entry.name.toLowerCase();
-    if (seenNames.has(lowerName)) {
-      throw new Error(`Duplicate ZIP entry name (case-insensitive): ${entry.name}`);
+    if (seenNames.has(entry.name)) {
+      throw new Error(`Duplicate ZIP entry name: ${entry.name}`);
     }
-    seenNames.add(lowerName);
+    seenNames.add(entry.name);
 
     const nameBytes = encoder.encode(entry.name);
     if (nameBytes.length > MAX_UINT16) {

@@ -167,7 +167,9 @@ export const App: React.FC = () => {
   const reauditSeqRef = useRef(0);
   const loadSeqRef = useRef(0);
   const loadAbortRef = useRef<AbortController | null>(null);
+  const sandboxRunEpochRef = useRef(0);
   const runSeqRef = useRef(0);
+  const lastAppliedSeqRef = useRef(0);
   const hasSnapshotRef = useRef(false);
 
   const revokeOwnedVideoBlobs = useCallback((keepUrls?: Set<string>): Set<string> => {
@@ -204,6 +206,7 @@ export const App: React.FC = () => {
     const client = new AeSandboxClient();
     sandboxRef.current = client;
     return () => {
+      sandboxRunEpochRef.current++;
       client.dispose();
       sandboxRef.current = null;
     };
@@ -244,6 +247,7 @@ export const App: React.FC = () => {
 
   const executeSource = useCallback(async (source: string, assetsOverride?: VirtualAssetsInput) => {
     if (!sandboxRef.current) return;
+    const runEpoch = ++sandboxRunEpochRef.current;
     const runSeq = ++runSeqRef.current;
     setRunning(true);
     try {
@@ -251,9 +255,18 @@ export const App: React.FC = () => {
         source,
         assetsOverride ?? effectiveVirtualAssetsRef.current,
       );
-      if (!mountedRef.current || runSeq !== runSeqRef.current || snap.cancelled) return;
+      if (!mountedRef.current || snap.cancelled) return;
+      const isTerminalSessionError =
+        Boolean(snap.error) &&
+        runEpoch === sandboxRunEpochRef.current &&
+        runSeq > lastAppliedSeqRef.current;
+      if (runSeq !== runSeqRef.current && !isTerminalSessionError) return;
+      lastAppliedSeqRef.current = runSeq;
       hasSnapshotRef.current = true;
       setSnapshot(snap);
+      if (isTerminalSessionError) {
+        setRunning(false);
+      }
     } finally {
       if (mountedRef.current && runSeq === runSeqRef.current) {
         setRunning(false);
@@ -395,7 +408,11 @@ export const App: React.FC = () => {
     if (!isStudioActive) return;
     const pendingId = pendingOpenScriptIdRef.current;
     pendingOpenScriptIdRef.current = null;
-    const deepId = pendingId ?? parseScriptIdFromPath(window.location.pathname);
+    if (pendingId) {
+      void loadScriptById(pendingId, false);
+      return;
+    }
+    const deepId = parseScriptIdFromPath(window.location.pathname);
     if (deepId && (deepId !== activeScriptIdRef.current || !hasSnapshotRef.current)) {
       void loadScriptById(deepId, false);
     } else {
@@ -477,12 +494,22 @@ export const App: React.FC = () => {
 
   const handleUiEvent = useCallback(async (event: UIEventPayload) => {
     if (!sandboxRef.current) return;
+    const runEpoch = sandboxRunEpochRef.current;
     const runSeq = ++runSeqRef.current;
     try {
       const snap = await sandboxRef.current.sendUiEvent(event);
-      if (!mountedRef.current || runSeq !== runSeqRef.current || snap.cancelled) return;
+      if (!mountedRef.current || snap.cancelled) return;
+      const isTerminalSessionError =
+        Boolean(snap.error) &&
+        runEpoch === sandboxRunEpochRef.current &&
+        runSeq > lastAppliedSeqRef.current;
+      if (runSeq !== runSeqRef.current && !isTerminalSessionError) return;
+      lastAppliedSeqRef.current = runSeq;
       hasSnapshotRef.current = true;
       setSnapshot(snap);
+      if (isTerminalSessionError) {
+        setRunning(false);
+      }
     } finally {
       if (mountedRef.current && runSeq === runSeqRef.current) {
         setRunning(false);

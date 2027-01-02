@@ -302,6 +302,7 @@ import { CompViewport } from '../src/client/components/CompViewport.tsx';
 import { EmbedView } from '../src/client/components/EmbedView.tsx';
 import { FeedbackPanel } from '../src/client/components/FeedbackPanel.tsx';
 import { ScriptSidebar } from '../src/client/components/ScriptSidebar.tsx';
+import { ScriptUIRenderer } from '../src/client/components/ScriptUIRenderer.tsx';
 import { ScriptActionHeader } from '../src/client/components/StudioHeader.tsx';
 import { TurnstileWidget } from '../src/client/components/TurnstileWidget.tsx';
 import { UploadModal } from '../src/client/components/UploadModal.tsx';
@@ -541,19 +542,19 @@ describe('P1 #13 — App & EmbedView async fetch races and cancelled sandbox sna
     (findVNode(tree, (n) => n.type === ScriptActionHeader)!.props.onRunSandbox as () => void)();
     tree = h.render({});
 
-    // Run #2 returns cancelled: true — must NOT clear running or overwrite snapshot
+    // Run #2 returns a non-cancelled stale snapshot — MUST be ignored solely by the sequence guard
+    // and must NOT clear running or overwrite the active snapshot
     resolveRun2({
-      uiRoot: null,
-      comps: [],
-      activeCompId: null,
-      logs: [],
-      executionMs: 0,
-      isolationMode: 'iframe-worker-csp',
-      cancelled: true,
+      ...makeSnapshot('comp-stale'),
+      comps: [{ ...makeComp('comp-stale'), name: 'Stale Comp' }],
+      cancelled: false,
     });
     await flushMicrotasks();
     tree = h.render({});
-    expect(findVNode(tree, (n) => n.type === CompViewport)?.props.activeCompId).toBe('comp-initial');
+    const vpAfterStale = findVNode(tree, (n) => n.type === CompViewport);
+    expect(vpAfterStale).not.toBeNull();
+    expect(vpAfterStale!.props.activeCompId).toBe('comp-initial');
+    expect((vpAfterStale!.props.comps as CompIR[])[0]?.name).not.toBe('Stale Comp');
     expect(findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.running).toBe(true);
 
     // Even if the latest run #3 itself returns cancelled: true, snapshot stays intact and running clears
@@ -681,6 +682,17 @@ describe('P1 #13 — App & EmbedView async fetch races and cancelled sandbox sna
     };
 
     sandboxControl.runImpl = async () => ({
+      ...makeSnapshot('comp-embed-visible'),
+      uiRoot: {
+        id: 'win-1',
+        type: 'window',
+        text: 'Embed UI',
+        orientation: 'column',
+        children: [{ id: 'btn-1', type: 'button', text: 'Run' }],
+      },
+      comps: [{ ...makeComp('comp-embed-visible'), name: 'Visible Embed Comp' }],
+    });
+    sandboxControl.uiEventImpl = async () => ({
       uiRoot: null,
       comps: [],
       activeCompId: null,
@@ -712,11 +724,26 @@ describe('P1 #13 — App & EmbedView async fetch races and cancelled sandbox sna
     h.render({ scriptId: 'embed-second' });
     expect(firstSignal?.aborted).toBe(true);
     await flushMicrotasks();
-    const tree = h.render({ scriptId: 'embed-second' });
+    let tree = h.render({ scriptId: 'embed-second' });
 
-    // Cancelled snapshot must NOT populate CompViewport comps
-    const vp = findVNode(tree, (n) => n.type === CompViewport);
-    expect(vp?.props.comps ?? []).toEqual([]);
+    // Initial visible snapshot must render CompViewport with 'Visible Embed Comp'
+    const vpBefore = findVNode(tree, (n) => n.type === CompViewport);
+    expect(vpBefore).not.toBeNull();
+    expect((vpBefore!.props.comps as CompIR[]).map((c) => c.name)).toEqual(['Visible Embed Comp']);
+
+    // Trigger a UI event whose sandbox result is cancelled: true — must NOT blank the visible comp
+    const uiRenderer = findVNode(tree, (n) => n.type === ScriptUIRenderer);
+    expect(uiRenderer).not.toBeNull();
+    await (uiRenderer!.props.onEvent as (ev: { nodeId: string; event: 'click' }) => Promise<void>)({
+      nodeId: 'btn-1',
+      event: 'click',
+    });
+    await flushMicrotasks();
+    tree = h.render({ scriptId: 'embed-second' });
+
+    const vpAfter = findVNode(tree, (n) => n.type === CompViewport);
+    expect(vpAfter).not.toBeNull();
+    expect((vpAfter!.props.comps as CompIR[]).map((c) => c.name)).toEqual(['Visible Embed Comp']);
 
     resolveFirst(new Response(JSON.stringify({ script: remoteScript }), { status: 200 }));
     await flushMicrotasks();

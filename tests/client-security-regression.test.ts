@@ -2367,6 +2367,13 @@ describe('client security, concurrency & renderer regression suite', () => {
       }
     }
 
+    const pendingStopDeliveries: Array<() => void> = [];
+    const flushRecorderStops = () => {
+      while (pendingStopDeliveries.length > 0) {
+        const deliver = pendingStopDeliveries.shift()!;
+        deliver();
+      }
+    };
     const recorders: FakeMediaRecorder[] = [];
     class FakeMediaRecorder {
       static isTypeSupported = vi.fn(() => true);
@@ -2384,8 +2391,10 @@ describe('client security, concurrency & renderer regression suite', () => {
       stop() {
         if (this.state === 'inactive') return;
         this.state = 'inactive';
-        this.ondataavailable?.({ data: new Blob(['webm-bytes']) });
-        this.onstop?.();
+        pendingStopDeliveries.push(() => {
+          this.ondataavailable?.({ data: new Blob(['webm-bytes']) });
+          this.onstop?.();
+        });
       }
     }
 
@@ -2481,9 +2490,49 @@ describe('client security, concurrency & renderer regression suite', () => {
       expect(api.recordingSecLeft).not.toBeNull();
       api.toggleRecordWebm();
 
-      // Stopping recording stops the canvas video capture track and triggers a single download
+      // Stopping recording stops the canvas video capture track; download occurs once async onstop fires
       expect(videoTracks[0].stop).toHaveBeenCalledTimes(1);
+      expect(downloads).toHaveLength(0);
+      flushRecorderStops();
       expect(downloads).toHaveLength(1);
+      expect(videoTracks[0].stop).toHaveBeenCalledTimes(1);
+
+      // 1b. Overlapping recordings: start A -> stop A -> start B -> flush A's delayed onstop -> B stays active & owned
+      api = renderHook({ isPlaying: false, muted: false });
+      expect(api.recordingSecLeft).toBeNull();
+      api.toggleRecordWebm(); // start A -> videoTracks[1], recorders[1]
+      expect(videoTracks).toHaveLength(2);
+      expect(videoTracks[1].stop).not.toHaveBeenCalled();
+
+      api = renderHook({ isPlaying: false, muted: false });
+      expect(api.recordingSecLeft).not.toBeNull();
+      api.toggleRecordWebm(); // stop A (queues A's dataavailable/onstop asynchronously)
+      expect(videoTracks[1].stop).toHaveBeenCalledTimes(1);
+      expect(pendingStopDeliveries).toHaveLength(1);
+
+      api = renderHook({ isPlaying: false, muted: false });
+      expect(api.recordingSecLeft).toBeNull();
+      api.toggleRecordWebm(); // start B BEFORE A's onstop fires -> videoTracks[2], recorders[2]
+      expect(videoTracks).toHaveLength(3);
+      expect(videoTracks[2].stop).not.toHaveBeenCalled();
+      expect(recorders[2].state).toBe('recording');
+
+      // Deliver A's delayed onstop -> must NOT stop B's video track or clear B's recorder/stream refs
+      flushRecorderStops();
+      expect(downloads).toHaveLength(2);
+      expect(videoTracks[1].stop).toHaveBeenCalledTimes(1);
+      expect(videoTracks[2].stop).not.toHaveBeenCalled();
+      expect(recorders[2].state).toBe('recording');
+
+      // Now stop B cleanly -> proves captureStreamRef and recorderRef still belong to B
+      api = renderHook({ isPlaying: false, muted: false });
+      expect(api.recordingSecLeft).not.toBeNull();
+      api.toggleRecordWebm();
+      expect(videoTracks[2].stop).toHaveBeenCalledTimes(1);
+      expect(recorders[2].state).toBe('inactive');
+      flushRecorderStops();
+      expect(downloads).toHaveLength(3);
+      expect(videoTracks[2].stop).toHaveBeenCalledTimes(1);
 
       // 2. StrictMode double-mount simulation: cleanup -> remount must disconnect old nodes & reconnect cleanly
       const firstCtx = audioContexts[0];
@@ -2510,18 +2559,19 @@ describe('client security, concurrency & renderer regression suite', () => {
       expect(audioContexts[1].dests[0].disconnect).toHaveBeenCalledTimes(1);
       expect(audioContexts[1].sources).toHaveLength(2);
 
-      // 3. Start recording #2, then unmount mid-recording -> stops capture track, no download, no post-unmount setState
+      // 3. Start recording #4, then unmount mid-recording -> stops capture track, no download, no post-unmount setState
       api = renderHook({ isPlaying: true, muted: false });
       api.toggleRecordWebm();
-      expect(videoTracks).toHaveLength(2);
-      expect(videoTracks[1].stop).not.toHaveBeenCalled();
+      expect(videoTracks).toHaveLength(4);
+      expect(videoTracks[3].stop).not.toHaveBeenCalled();
 
       const downloadsBeforeUnmount = downloads.length;
       hookState.unmounted = true;
       runAllCleanups();
+      flushRecorderStops();
 
       // Video capture track stopped; recorder callbacks nulled so no download occurred
-      expect(videoTracks[1].stop).toHaveBeenCalledTimes(1);
+      expect(videoTracks[3].stop).toHaveBeenCalledTimes(1);
       expect(downloads).toHaveLength(downloadsBeforeUnmount);
 
       // Advance timers past exportNote & recording interval durations -> zero post-unmount setState calls
@@ -2531,5 +2581,180 @@ describe('client security, concurrency & renderer regression suite', () => {
       vi.doUnmock('react');
       vi.resetModules();
     }
+  });
+
+  it('caps inspected layers at MAX_COMP_LAYERS, short-circuits sanitizeLayerTransform, and propagates execution timeout to overlapping requests', async () => {
+    const wl = collectVirtualAssetWhitelist();
+
+    // 1. Short-circuit sanitizeLayerTransform: if anchorPoint fails, position/scale/rotation/opacity are never accessed
+    const positionGetter = vi.fn(() => ({ value: [0, 0], keyframes: [] }));
+    const shortCircuitLayer = {
+      id: 'l-sc',
+      index: 1,
+      name: 'ShortCircuit',
+      kind: 'solid',
+      enabled: true,
+      inPoint: 0,
+      outPoint: 5,
+      transform: Object.defineProperties(
+        {
+          anchorPoint: { value: 'invalid', keyframes: [] },
+        },
+        {
+          position: { enumerable: true, get: positionGetter },
+        },
+      ),
+    };
+    const scRes = sanitizeSnapshotAssets(
+      {
+        uiRoot: null,
+        activeCompId: 'c1',
+        logs: [],
+        executionMs: 1,
+        comps: [
+          {
+            id: 'c1',
+            name: 'SC',
+            width: 1280,
+            height: 720,
+            duration: 5,
+            frameRate: 30,
+            bgColor: [0, 0, 0],
+            layers: [shortCircuitLayer],
+          },
+        ],
+      } as unknown as SandboxSnapshot,
+      wl,
+    );
+    expect(scRes.comps[0].layers).toHaveLength(0);
+    expect(positionGetter).not.toHaveBeenCalled();
+
+    // 2. 50,000 invalid layers with large keyframe payloads are bounded by inspected MAX_COMP_LAYERS (200)
+    const heavyKeyframes = Array.from({ length: 256 }, (_, i) => ({
+      time: 256 - i,
+      value: [i, i],
+      easing: 'linear',
+    }));
+    const invalidLayers: unknown[] = Array.from({ length: 50_000 }, (_, i) => ({
+      id: `bad-${i}`,
+      index: i + 1,
+      name: `Bad${i}`,
+      kind: 'solid',
+      enabled: true,
+      inPoint: 0,
+      outPoint: 5,
+      transform: {
+        anchorPoint: { value: [0, 0], keyframes: heavyKeyframes },
+        position: { value: [0, 0], keyframes: heavyKeyframes },
+        scale: { value: [100, 100], keyframes: heavyKeyframes },
+        rotation: { value: 0, keyframes: [] },
+        opacity: null, // fails at the final channel
+      },
+    }));
+    // Valid layer placed past the 200-entry inspection cap must not be reached
+    invalidLayers.push({
+      id: 'valid-tail',
+      index: 50_001,
+      name: 'ValidTail',
+      kind: 'solid',
+      enabled: true,
+      inPoint: 0,
+      outPoint: 5,
+      transform: makeLayerTransform([100, 100]),
+    });
+
+    const t0 = performance.now();
+    const bounded = sanitizeSnapshotAssets(
+      {
+        uiRoot: null,
+        activeCompId: 'c-dos',
+        logs: [],
+        executionMs: 1,
+        comps: [
+          {
+            id: 'c-dos',
+            name: 'DoSComp',
+            width: 1280,
+            height: 720,
+            duration: 5,
+            frameRate: 30,
+            bgColor: [0, 0, 0],
+            layers: invalidLayers,
+          },
+        ],
+      } as unknown as SandboxSnapshot,
+      wl,
+    );
+    const elapsedMs = performance.now() - t0;
+    expect(bounded.comps[0].layers).toHaveLength(0);
+    expect(elapsedMs).toBeLessThan(300);
+
+    // 3. Execution timeout delivers terminal timeout error snapshot to overlapping pending UI events too
+    vi.useFakeTimers();
+    const listeners = new Set<(ev: MessageEvent) => void>();
+    const iframes: Array<{
+      attrs: Record<string, string>;
+      style: Record<string, string>;
+      srcdoc: string;
+      removed: boolean;
+      contentWindow: { postMessage: (msg: unknown) => void };
+      setAttribute: (k: string, v: string) => void;
+      remove: () => void;
+    }> = [];
+
+    vi.stubGlobal('window', {
+      addEventListener: (t: string, cb: (ev: MessageEvent) => void) => {
+        if (t === 'message') listeners.add(cb);
+      },
+      removeEventListener: (t: string, cb: (ev: MessageEvent) => void) => {
+        if (t === 'message') listeners.delete(cb);
+      },
+    });
+    vi.stubGlobal('document', {
+      createElement: () => ({
+        attrs: {} as Record<string, string>,
+        style: {} as Record<string, string>,
+        srcdoc: '',
+        removed: false,
+        contentWindow: { postMessage: vi.fn() },
+        setAttribute(k: string, v: string) {
+          this.attrs[k] = v;
+        },
+        remove() {
+          this.removed = true;
+        },
+      }),
+      body: {
+        appendChild: (node: (typeof iframes)[number]) => iframes.push(node),
+      },
+    });
+
+    const client = new AeSandboxClient();
+    const runPromise = client.run('while(1){}');
+    const frame = iframes[0];
+    const readyEv = {
+      source: frame.contentWindow,
+      data: { __aeshSandbox: true, payload: { kind: 'ready' } },
+    } as unknown as MessageEvent;
+    for (const cb of [...listeners]) cb(readyEv);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Queue an overlapping UI event while the script is hung
+    await vi.advanceTimersByTimeAsync(1000);
+    const uiEventPromise = client.sendUiEvent({ type: 'click', nodeId: 'btn_1' });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Advance past the first request's 5000ms execution timeout
+    await vi.advanceTimersByTimeAsync(4100);
+    const [runSnap, uiSnap] = await Promise.all([runPromise, uiEventPromise]);
+
+    expect(runSnap.cancelled).toBeUndefined();
+    expect(runSnap.error).toBe('执行超时，沙箱已强制终止');
+    expect(uiSnap.cancelled).toBeUndefined();
+    expect(uiSnap.error).toBe('执行超时，沙箱已强制终止');
+    expect(frame.removed).toBe(true);
+    client.dispose();
   });
 });

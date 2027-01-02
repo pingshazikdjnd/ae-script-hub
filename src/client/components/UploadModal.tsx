@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   FileCode2,
   FolderPlus,
@@ -59,6 +59,40 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+function mergeCompanionBatch(
+  prev: PendingCompanion[],
+  incoming: PendingCompanion[],
+  entryBytes: number,
+): { next: PendingCompanion[]; warnings: string[]; skippedOverflowCount: number } {
+  const mergedMap = new Map<string, PendingCompanion>();
+  for (const c of prev) mergedMap.set(c.name, c);
+  let companionsTotalBytes = prev.reduce((sum, c) => sum + c.byteSize, 0);
+  const warnings: string[] = [];
+  let skippedOverflowCount = 0;
+
+  for (const item of incoming) {
+    const isExisting = mergedMap.has(item.name);
+    if (!isExisting && mergedMap.size >= MAX_COMPANIONS) {
+      skippedOverflowCount++;
+      continue;
+    }
+    const replacedBytes = mergedMap.get(item.name)?.byteSize ?? 0;
+    const projectedTotal = entryBytes + companionsTotalBytes - replacedBytes + item.byteSize;
+    if (projectedTotal > MAX_TOTAL_BUNDLE_BYTES) {
+      warnings.push(`脚本包总大小超过 12 MB 上限，已跳过「${item.name}」`);
+      continue;
+    }
+    mergedMap.set(item.name, item);
+    companionsTotalBytes = companionsTotalBytes - replacedBytes + item.byteSize;
+  }
+
+  return {
+    next: Array.from(mergedMap.values()),
+    warnings,
+    skippedOverflowCount,
+  };
+}
+
 const PREVIEW_BADGE: Record<
   SecurityClassification,
   { box: string; title: string; icon: React.ReactNode }
@@ -100,7 +134,26 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const [turnstileToken, setTurnstileToken] = useState('');
   const [turnstileResetNonce, setTurnstileResetNonce] = useState(0);
   const [submitting, setSubmitting] = useState(false);
+  const [importingCompanions, setImportingCompanions] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const mountedRef = useRef(true);
+  const titleRef = useRef(title);
+  titleRef.current = title;
+  const filenameRef = useRef(filename);
+  filenameRef.current = filename;
+  const sourceRef = useRef(source);
+  sourceRef.current = source;
+  const companionsRef = useRef(companions);
+  companionsRef.current = companions;
+  const importingCountRef = useRef(0);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const previewScan = useMemo(() => {
     if (!source.trim()) return null;
@@ -115,96 +168,133 @@ export const UploadModal: React.FC<UploadModalProps> = ({
   const ingestFiles = async (pickedFiles: File[], forceCompanionOnly = false) => {
     if (!pickedFiles || pickedFiles.length === 0) return;
     setError(null);
+    importingCountRef.current += 1;
+    setImportingCompanions(true);
 
     const warnings: string[] = [];
-    let nextSource = source;
-    let nextFilename = filename;
-    let nextTitle = title;
-    let entryBytes = nextSource ? getUtf8ByteSize(nextSource) : 0;
+    let preSkippedOverflowCount = 0;
+    let entryUpdate: { filename: string; source: string; title?: string; byteSize: number } | null = null;
+    const incomingMap = new Map<string, PendingCompanion>();
 
-    const existingMap = new Map<string, PendingCompanion>();
-    for (const c of companions) existingMap.set(c.name, c);
-    let companionsTotalBytes = companions.reduce((sum, c) => sum + c.byteSize, 0);
-    let skippedOverflowCount = 0;
-
-    for (const file of pickedFiles) {
-      const isEntryCandidate = !forceCompanionOnly && /\.(jsx|jsxbin)$/i.test(file.name);
-      if (isEntryCandidate && (!nextSource.trim() || pickedFiles.length === 1)) {
-        if (file.size > MAX_ENTRY_BYTES) {
-          warnings.push(`主脚本「${file.name}」超过 1 MB 上限（当前 ${formatBytes(file.size)}）`);
-          continue;
-        }
-        if (file.size + companionsTotalBytes > MAX_TOTAL_BUNDLE_BYTES) {
-          warnings.push(`脚本包总大小超过 12 MB 上限，无法载入「${file.name}」`);
-          continue;
-        }
-        nextFilename = file.name;
-        if (!nextTitle) nextTitle = file.name.replace(/\.(jsx|jsxbin|js)$/i, '');
-        nextSource = await file.text();
-        entryBytes = file.size;
-      } else {
-        const isExisting = existingMap.has(file.name);
-        if (!isExisting && existingMap.size >= MAX_COMPANIONS) {
-          skippedOverflowCount++;
-          continue;
-        }
-        const isText = /\.(js|mjs|cjs|jsx|json|lrc|srt|txt|md|css|html)$/i.test(file.name);
-        const isJs = /\.(js|mjs|cjs|jsx)$/i.test(file.name);
-        const maxSingleBytes = isText ? MAX_COMPANION_TEXT_BYTES : MAX_COMPANION_BINARY_BYTES;
-        if (file.size > maxSingleBytes) {
-          warnings.push(
-            `配套文件「${file.name}」超过单文件上限（${isText ? '10 MB' : '7.5 MB'}，当前 ${formatBytes(file.size)}）`,
-          );
-          continue;
-        }
-        const replacedBytes = existingMap.get(file.name)?.byteSize ?? 0;
-        const projectedTotal = entryBytes + companionsTotalBytes - replacedBytes + file.size;
-        if (projectedTotal > MAX_TOTAL_BUNDLE_BYTES) {
-          warnings.push(`脚本包总大小超过 12 MB 上限，已跳过「${file.name}」`);
-          continue;
-        }
-
-        if (isText) {
+    try {
+      for (const file of pickedFiles) {
+        const isEntryCandidate = !forceCompanionOnly && /\.(jsx|jsxbin)$/i.test(file.name);
+        const currentSourceText = entryUpdate?.source ?? sourceRef.current;
+        if (isEntryCandidate && (!currentSourceText.trim() || pickedFiles.length === 1)) {
+          if (file.size > MAX_ENTRY_BYTES) {
+            warnings.push(`主脚本「${file.name}」超过 1 MB 上限（当前 ${formatBytes(file.size)}）`);
+            continue;
+          }
           const text = await file.text();
-          existingMap.set(file.name, {
-            name: file.name,
-            content: text,
-            encoding: 'utf8',
-            mimeType: file.type || (isJs ? 'text/javascript; charset=utf-8' : 'text/plain; charset=utf-8'),
-            byteSize: file.size,
-            isJs,
-          });
+          entryUpdate = {
+            filename: file.name,
+            source: text,
+            title: !titleRef.current ? file.name.replace(/\.(jsx|jsxbin|js)$/i, '') : undefined,
+            byteSize: file.size || getUtf8ByteSize(text),
+          };
         } else {
-          const b64 = await readFileAsBase64(file);
-          existingMap.set(file.name, {
-            name: file.name,
-            content: b64,
-            encoding: 'base64',
-            mimeType: file.type || 'application/octet-stream',
-            byteSize: file.size,
-            isJs: false,
-          });
+          const isInBatch = incomingMap.has(file.name);
+          if (!isInBatch && incomingMap.size >= MAX_COMPANIONS) {
+            preSkippedOverflowCount++;
+            continue;
+          }
+          const isText = /\.(js|mjs|cjs|jsx|json|lrc|srt|txt|md|css|html)$/i.test(file.name);
+          const isJs = /\.(js|mjs|cjs|jsx)$/i.test(file.name);
+          const maxSingleBytes = isText ? MAX_COMPANION_TEXT_BYTES : MAX_COMPANION_BINARY_BYTES;
+          if (file.size > maxSingleBytes) {
+            warnings.push(
+              `配套文件「${file.name}」超过单文件上限（${isText ? '10 MB' : '7.5 MB'}，当前 ${formatBytes(file.size)}）`,
+            );
+            continue;
+          }
+
+          if (isText) {
+            const text = await file.text();
+            incomingMap.set(file.name, {
+              name: file.name,
+              content: text,
+              encoding: 'utf8',
+              mimeType: file.type || (isJs ? 'text/javascript; charset=utf-8' : 'text/plain; charset=utf-8'),
+              byteSize: file.size,
+              isJs,
+            });
+          } else {
+            const b64 = await readFileAsBase64(file);
+            incomingMap.set(file.name, {
+              name: file.name,
+              content: b64,
+              encoding: 'base64',
+              mimeType: file.type || 'application/octet-stream',
+              byteSize: file.size,
+              isJs: false,
+            });
+          }
         }
-        companionsTotalBytes = companionsTotalBytes - replacedBytes + file.size;
       }
-    }
 
-    if (skippedOverflowCount > 0) {
-      warnings.push(`配套文件最多支持 ${MAX_COMPANIONS} 个，已忽略超出的 ${skippedOverflowCount} 个文件`);
-    }
+      if (!mountedRef.current) return;
 
-    setFilename(nextFilename);
-    setTitle(nextTitle);
-    setSource(nextSource);
-    setCompanions(Array.from(existingMap.values()));
+      if (entryUpdate) {
+        const currentCompBytes = companionsRef.current.reduce((sum, c) => sum + c.byteSize, 0);
+        if (entryUpdate.byteSize + currentCompBytes > MAX_TOTAL_BUNDLE_BYTES) {
+          warnings.push(`脚本包总大小超过 12 MB 上限，无法载入「${entryUpdate.filename}」`);
+        } else {
+          setFilename(entryUpdate.filename);
+          filenameRef.current = entryUpdate.filename;
+          if (entryUpdate.title && !titleRef.current) {
+            setTitle(entryUpdate.title);
+            titleRef.current = entryUpdate.title;
+          }
+          setSource(entryUpdate.source);
+          sourceRef.current = entryUpdate.source;
+        }
+      }
 
-    if (warnings.length > 0) {
-      setError(warnings.join('；'));
+      const incomingList = Array.from(incomingMap.values());
+      let totalSkippedOverflow = preSkippedOverflowCount;
+      if (incomingList.length > 0) {
+        const effectiveEntryBytes = sourceRef.current ? getUtf8ByteSize(sourceRef.current) : 0;
+        const previewMerge = mergeCompanionBatch(
+          companionsRef.current,
+          incomingList,
+          effectiveEntryBytes,
+        );
+        companionsRef.current = previewMerge.next;
+        totalSkippedOverflow += previewMerge.skippedOverflowCount;
+        warnings.push(...previewMerge.warnings);
+        setCompanions((prev) => {
+          const merged = mergeCompanionBatch(prev, incomingList, effectiveEntryBytes);
+          companionsRef.current = merged.next;
+          return merged.next;
+        });
+      }
+
+      if (totalSkippedOverflow > 0) {
+        warnings.push(`配套文件最多支持 ${MAX_COMPANIONS} 个，已忽略超出的 ${totalSkippedOverflow} 个文件`);
+      }
+
+      if (warnings.length > 0) {
+        setError(warnings.join('；'));
+      }
+    } catch (err) {
+      if (mountedRef.current) {
+        setError(err instanceof Error ? err.message : '读取所选文件失败');
+      }
+    } finally {
+      importingCountRef.current = Math.max(0, importingCountRef.current - 1);
+      if (mountedRef.current) {
+        setImportingCompanions(importingCountRef.current > 0);
+      }
     }
   };
 
   const removeCompanion = (name: string) => {
-    setCompanions((prev) => prev.filter((c) => c.name !== name));
+    companionsRef.current = companionsRef.current.filter((c) => c.name !== name);
+    setCompanions((prev) => {
+      const next = prev.filter((c) => c.name !== name);
+      companionsRef.current = next;
+      return next;
+    });
   };
 
   const handleSubmit = async (e: React.FormEvent) => {
@@ -263,10 +353,14 @@ export const UploadModal: React.FC<UploadModalProps> = ({
 
       onUploaded(data.script, data.manageToken);
       setTitle('');
+      titleRef.current = '';
       setAuthor('');
       setDescription('');
       setFilename('MyScript.jsx');
+      filenameRef.current = 'MyScript.jsx';
       setSource('');
+      sourceRef.current = '';
+      companionsRef.current = [];
       setCompanions([]);
       onClose();
     } catch (err) {
@@ -489,14 +583,16 @@ export const UploadModal: React.FC<UploadModalProps> = ({
             </button>
             <button
               type="submit"
-              disabled={submitting}
+              disabled={submitting || importingCompanions}
               className="px-4 py-2 rounded-md bg-[#4f7cff] hover:bg-[#3f6ef7] text-white font-medium disabled:opacity-50 cursor-pointer"
             >
               {submitting
                 ? '正在打包入库并联合 AI 审毒...'
-                : companions.length > 0
-                  ? `保存脚本包 (${companions.length + 1} 个文件)`
-                  : '保存并提交审核'}
+                : importingCompanions
+                  ? '正在读取所选文件...'
+                  : companions.length > 0
+                    ? `保存脚本包 (${companions.length + 1} 个文件)`
+                    : '保存并提交审核'}
             </button>
           </div>
         </form>

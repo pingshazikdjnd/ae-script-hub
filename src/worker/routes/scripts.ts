@@ -32,6 +32,7 @@ import {
   InvalidContentLengthError,
   PayloadTooLargeError,
   readJsonWithLimit,
+  resolveExpectedTurnstileHostnames,
   sha256Hex,
   validateContentLengthHeader,
   verifyTurnstileToken,
@@ -114,6 +115,47 @@ export function isAuditableCompanionFile(
       (f.role === 'companion_js' ||
         (f.role !== 'entry' && AUDITABLE_COMPANION_EXT_RE.test(f.name))),
   );
+}
+
+export function isMaliciousScript(
+  row: Pick<DbScriptRow, 'risk_level'>,
+  record: Pick<ScriptRecord, 'staticReport' | 'aiAudit'>,
+): boolean {
+  return (
+    row.risk_level === 'critical' ||
+    record.staticReport.classification === 'malicious' ||
+    record.aiAudit?.verdict === 'malicious'
+  );
+}
+
+async function syncCurrentVersionAuditVerdict(
+  db: D1Database,
+  scriptId: string,
+  r2Key: string,
+  riskLevel: ScriptRecord['riskLevel'],
+  auditVerdict: string,
+): Promise<void> {
+  const matchingVer =
+    (await db
+      .prepare('SELECT id FROM script_versions WHERE script_id = ? AND r2_key = ? LIMIT 1')
+      .bind(scriptId, r2Key)
+      .first<{ id: string }>()) ??
+    (r2Key.startsWith(`scripts/${scriptId}/bundle/`)
+      ? await db
+          .prepare(
+            'SELECT id FROM script_versions WHERE script_id = ? AND version_number = 1 LIMIT 1',
+          )
+          .bind(scriptId)
+          .first<{ id: string }>()
+      : null);
+  await db
+    .prepare(
+      `UPDATE script_versions
+       SET risk_level = ?, audit_verdict = ?
+       WHERE script_id = ? AND (id = ? OR r2_key = ?)`,
+    )
+    .bind(riskLevel, auditVerdict, scriptId, matchingVer?.id ?? '', r2Key)
+    .run();
 }
 
 function detectBlockedCompanionPayload(bytes: Uint8Array): string | null {
@@ -316,11 +358,7 @@ scriptsRoutes.get('/:id/download', async (c) => {
   if (!row || row.status === 'rejected') return c.json({ error: '脚本不存在或已被下架' }, 404);
 
   const record = rowToRecord(row);
-  if (
-    row.risk_level === 'critical' ||
-    record.staticReport.classification === 'malicious' ||
-    record.aiAudit?.verdict === 'malicious'
-  ) {
+  if (isMaliciousScript(row, record)) {
     const adminAuth = await checkAdminAuth(c.req.raw, c.env);
     if (!adminAuth.ok) {
       return c.json({ error: '该脚本已被判定为高危恶意代码，已禁止公开下载' }, 403);
@@ -429,6 +467,16 @@ scriptsRoutes.get('/:id/files/:filename', async (c) => {
   const target = (record.files ?? []).find((f) => f.name === requestedName);
   if (!target || !target.r2Key) return c.json({ error: '附件不存在' }, 404);
 
+  const requiresMaliciousGate =
+    (target.role === 'entry' || isAuditableCompanionFile(target)) &&
+    isMaliciousScript(row, record);
+  if (requiresMaliciousGate) {
+    const adminAuth = await checkAdminAuth(c.req.raw, c.env);
+    if (!adminAuth.ok) {
+      return c.json({ error: '该脚本已被判定为高危恶意代码，已禁止公开下载' }, 403);
+    }
+  }
+
   const obj = await c.env.SCRIPTS_BUCKET.get(target.r2Key);
   if (!obj) return c.json({ error: 'R2 附件对象丢失' }, 404);
 
@@ -437,7 +485,7 @@ scriptsRoutes.get('/:id/files/:filename', async (c) => {
     'Content-Type': safeMeta.contentType,
     'X-Content-Type-Options': 'nosniff',
     'Content-Security-Policy': "default-src 'none'; sandbox",
-    'Cache-Control': 'public, max-age=3600',
+    'Cache-Control': requiresMaliciousGate ? 'private, no-store' : 'public, max-age=3600',
   };
   if (!safeMeta.inline) {
     headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(target.name)}`;
@@ -550,6 +598,13 @@ scriptsRoutes.post('/:id/reaudit', async (c) => {
     if (persistedRow.r2_key !== row.r2_key) {
       return c.json({ error: '审计期间脚本已更新，请刷新后重试' }, 409);
     }
+    await syncCurrentVersionAuditVerdict(
+      c.env.DB,
+      id,
+      row.r2_key,
+      staticReport.riskLevel,
+      aiAudit.verdict,
+    );
     const persistedRecord = rowToRecord(persistedRow);
     const updated: ScriptDetail = {
       ...persistedRecord,
@@ -590,6 +645,14 @@ scriptsRoutes.post('/:id/reaudit', async (c) => {
     }
     return c.json({ error: '脚本状态已变更，请刷新后重试' }, 409);
   }
+
+  await syncCurrentVersionAuditVerdict(
+    c.env.DB,
+    id,
+    row.r2_key,
+    staticReport.riskLevel,
+    aiAudit.verdict,
+  );
 
   const updated: ScriptDetail = {
     ...record,
@@ -656,7 +719,10 @@ scriptsRoutes.post('/', async (c) => {
   }
 
   const { title, description, author, source, companions, turnstileToken } = parsed.data;
-  const tsCheck = await verifyTurnstileToken(c.env.TURNSTILE_SECRET_KEY, turnstileToken, ip);
+  const tsCheck = await verifyTurnstileToken(c.env.TURNSTILE_SECRET_KEY, turnstileToken, ip, {
+    siteKey: c.env.TURNSTILE_SITE_KEY,
+    ...resolveExpectedTurnstileHostnames(c.req.url, c.env.TURNSTILE_ALLOWED_HOSTNAMES),
+  });
   if (!tsCheck.ok) {
     return c.json({ error: tsCheck.error || '人机验证失败' }, 400);
   }
@@ -816,8 +882,8 @@ scriptsRoutes.post('/', async (c) => {
       ),
       c.env.DB.prepare(
         `INSERT INTO script_versions (
-          id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, audit_verdict, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       ).bind(
         v1Id,
         id,
@@ -828,6 +894,7 @@ scriptsRoutes.post('/', async (c) => {
         v1Key,
         entryBytes,
         staticReport.riskLevel,
+        staticReport.classification,
         now,
       ),
     ]);
@@ -906,6 +973,14 @@ scriptsRoutes.post('/', async (c) => {
           id,
           entryR2Key,
         )
+        .run();
+
+      await c.env.DB.prepare(
+        `UPDATE script_versions
+         SET audit_verdict = ?
+         WHERE script_id = ? AND (id = ? OR r2_key = ?)`,
+      )
+        .bind(aiAudit.verdict, id, v1Id, v1Key)
         .run();
     } catch (err) {
       console.error(`[auditTask] failed for script ${id}:`, err);
@@ -1060,8 +1135,8 @@ scriptsRoutes.patch('/:id', async (c) => {
         try {
           await c.env.DB.prepare(
             `INSERT INTO script_versions (
-              id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, audit_verdict, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
             .bind(
               v1Id,
@@ -1073,6 +1148,7 @@ scriptsRoutes.patch('/:id', async (c) => {
               v1Key,
               new TextEncoder().encode(prevText).byteLength,
               row.risk_level,
+              record.aiAudit?.verdict || record.staticReport.classification,
               row.created_at,
             )
             .run();
@@ -1117,8 +1193,8 @@ scriptsRoutes.patch('/:id', async (c) => {
         try {
           await c.env.DB.prepare(
             `INSERT INTO script_versions (
-              id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+              id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, audit_verdict, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
             .bind(
               nextVerId,
@@ -1130,6 +1206,7 @@ scriptsRoutes.patch('/:id', async (c) => {
               verKey,
               entryBytes,
               staticReport.riskLevel,
+              aiAudit?.verdict || staticReport.classification,
               now,
             )
             .run();
@@ -1312,22 +1389,6 @@ scriptsRoutes.delete('/:id', async (c) => {
     return c.json({ error: '该脚本已被管理员拦截，仅管理员可清理' }, 403);
   }
 
-  const delScript = await c.env.DB.prepare(
-    `DELETE FROM scripts WHERE id = ? AND status != 'rejected'`,
-  )
-    .bind(id)
-    .run();
-  if (Number(delScript.meta?.changes ?? 0) === 0) {
-    const latest = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
-      .bind(id)
-      .first<{ status: string }>();
-    if (!latest) return c.json({ error: '脚本不存在' }, 404);
-    if (latest.status === 'rejected') {
-      return c.json({ error: '该脚本已被管理员拦截，仅管理员可清理' }, 403);
-    }
-    return c.json({ error: '脚本状态已变更，请刷新后重试' }, 409);
-  }
-
   const record = rowToRecord(row);
   const keys = new Set<string>([row.r2_key, `scripts/${row.id}/bundle/${row.filename}`]);
   for (const f of record.files ?? []) {
@@ -1344,10 +1405,35 @@ scriptsRoutes.delete('/:id', async (c) => {
     // Non-fatal if versions table empty
   }
 
-  await c.env.DB.batch([
-    c.env.DB.prepare('DELETE FROM script_versions WHERE script_id = ?').bind(row.id),
-    c.env.DB.prepare('DELETE FROM script_feedback WHERE script_id = ?').bind(row.id),
+  const batchResults = await c.env.DB.batch([
+    c.env.DB.prepare(
+      `DELETE FROM script_versions
+       WHERE script_id = ?
+         AND EXISTS (SELECT 1 FROM scripts WHERE id = ? AND status != 'rejected')`,
+    ).bind(id, id),
+    c.env.DB.prepare(
+      `DELETE FROM script_feedback
+       WHERE script_id = ?
+         AND EXISTS (SELECT 1 FROM scripts WHERE id = ? AND status != 'rejected')`,
+    ).bind(id, id),
+    c.env.DB.prepare(`DELETE FROM scripts WHERE id = ? AND status != 'rejected'`).bind(id),
   ]);
+  for (const r of batchResults) {
+    if ((r as { success?: unknown } | null | undefined)?.success === false) {
+      throw new Error(`Failed to delete script ${id} records from D1`);
+    }
+  }
+  const delScript = batchResults[2];
+  if (Number(delScript?.meta?.changes ?? 0) === 0) {
+    const latest = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ status: string }>();
+    if (!latest) return c.json({ error: '脚本不存在' }, 404);
+    if (latest.status === 'rejected') {
+      return c.json({ error: '该脚本已被管理员拦截，仅管理员可清理' }, 403);
+    }
+    return c.json({ error: '脚本状态已变更，请刷新后重试' }, 409);
+  }
 
   await deleteBundleZipCache(c.env.SCRIPTS_BUCKET, row.id, row.r2_key);
   await Promise.all(

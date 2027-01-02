@@ -302,11 +302,15 @@ function sanitizeAnimatedVec2Prop(prop: unknown): AnimatedPropIR<[number, number
 function sanitizeLayerTransform(raw: unknown): LayerTransformIR | null {
   if (!isRecordObject(raw)) return null;
   const anchorPoint = sanitizeAnimatedVec2Prop(raw.anchorPoint);
+  if (!anchorPoint) return null;
   const position = sanitizeAnimatedVec2Prop(raw.position);
+  if (!position) return null;
   const scale = sanitizeAnimatedVec2Prop(raw.scale);
+  if (!scale) return null;
   const rotation = sanitizeAnimatedNumberProp(raw.rotation);
+  if (!rotation) return null;
   const opacity = sanitizeAnimatedNumberProp(raw.opacity);
-  if (!anchorPoint || !position || !scale || !rotation || !opacity) return null;
+  if (!opacity) return null;
   return { anchorPoint, position, scale, rotation, opacity };
 }
 
@@ -662,7 +666,8 @@ export function sanitizeSnapshotAssets(
           const safeDuration = clampFiniteNumber(comp.duration, 0.5, 360, 10);
           const safeLayers: LayerIR[] = [];
           if (Array.isArray(comp.layers)) {
-            for (let li = 0; li < comp.layers.length && safeLayers.length < MAX_COMP_LAYERS; li++) {
+            const inspectedLimit = Math.min(comp.layers.length, MAX_COMP_LAYERS);
+            for (let li = 0; li < inspectedLimit; li++) {
               const layer = comp.layers[li];
               if (!isRecordObject(layer)) continue;
               const safeTransform = sanitizeLayerTransform(layer.transform);
@@ -1048,17 +1053,17 @@ export class AeSandboxClient {
     return this.readyPromise;
   }
 
-  private resetSandbox(): void {
+  private resetSandbox(terminalSnapshot?: SandboxSnapshot): void {
     this.sandboxEpoch += 1;
     if (this.readyTimer) {
       clearTimeout(this.readyTimer);
       this.readyTimer = null;
     }
     if (this.pending.size > 0) {
-      const cancelled = makeCancelledSnapshot();
+      const settlement = terminalSnapshot ?? makeCancelledSnapshot();
       for (const [, p] of this.pending) {
         clearTimeout(p.timer);
-        p.resolve(cancelled);
+        p.resolve(settlement);
       }
       this.pending.clear();
     }
@@ -1117,13 +1122,12 @@ export class AeSandboxClient {
           resolve(makeCancelledSnapshot());
           return;
         }
-        this.resetSandbox();
-        resolve(
-          makeTimeoutSnapshot(
-            `双层强隔离沙箱执行超过 ${EXECUTION_TIMEOUT_MS}ms（疑似死循环或重度阻塞），已自动强制销毁隔离容器。`,
-            '执行超时，沙箱已强制终止',
-          ),
+        const timeoutSnapshot = makeTimeoutSnapshot(
+          `双层强隔离沙箱执行超过 ${EXECUTION_TIMEOUT_MS}ms（疑似死循环或重度阻塞），已自动强制销毁隔离容器。`,
+          '执行超时，沙箱已强制终止',
         );
+        this.resetSandbox(timeoutSnapshot);
+        resolve(timeoutSnapshot);
       }, EXECUTION_TIMEOUT_MS);
 
       this.pending.set(requestId, { resolve, timer });

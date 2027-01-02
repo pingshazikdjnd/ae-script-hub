@@ -22,6 +22,7 @@ import {
   InvalidContentLengthError,
   PayloadTooLargeError,
   readMultipartFormDataWithLimit,
+  resolveExpectedTurnstileHostnames,
   sha256Hex,
   validateContentLengthHeader,
   verifyTurnstileToken,
@@ -38,6 +39,140 @@ function getSafeVideoMime(raw: string | null | undefined): string {
   return ALLOWED_VIDEO_MIMES.has(normalized) ? normalized : 'video/mp4';
 }
 
+const EBML_HEADER_ID = 0x1a45dfa3;
+const EBML_DOCTYPE_ID = 0x4282;
+const EBML_MAX_CHILD_ELEMENTS = 64;
+
+function readEbmlVintId(bytes: Uint8Array, offset: number): { id: number; length: number } | null {
+  if (offset >= bytes.length) return null;
+  const first = bytes[offset];
+  if (first === 0) return null;
+  let length = 1;
+  let mask = 0x80;
+  while (length <= 4 && (first & mask) === 0) {
+    mask >>= 1;
+    length++;
+  }
+  if (length > 4 || offset + length > bytes.length) return null;
+  let id = 0;
+  const firstData = first & (mask - 1);
+  let allOnes = firstData === mask - 1;
+  let allZeros = firstData === 0;
+  for (let i = 0; i < length; i++) {
+    const b = bytes[offset + i];
+    id = id * 256 + b;
+    if (i > 0) {
+      if (b !== 0xff) allOnes = false;
+      if (b !== 0x00) allZeros = false;
+    }
+  }
+  if (allOnes || allZeros) return null;
+  return { id, length };
+}
+
+function readEbmlVintSize(bytes: Uint8Array, offset: number): { size: number; length: number } | null {
+  if (offset >= bytes.length) return null;
+  const first = bytes[offset];
+  if (first === 0) return null;
+  let length = 1;
+  let mask = 0x80;
+  while (length <= 8 && (first & mask) === 0) {
+    mask >>= 1;
+    length++;
+  }
+  if (length > 8 || offset + length > bytes.length) return null;
+  const firstData = first & (mask - 1);
+  let size = firstData;
+  let allOnes = firstData === mask - 1;
+  for (let i = 1; i < length; i++) {
+    const b = bytes[offset + i];
+    if (b !== 0xff) allOnes = false;
+    size = size * 256 + b;
+    if (!Number.isSafeInteger(size)) return null;
+  }
+  if (allOnes) return null;
+  return { size, length };
+}
+
+function isWebmDocType(docBytes: Uint8Array): boolean {
+  let end = docBytes.length;
+  while (end > 0 && docBytes[end - 1] === 0x00) {
+    end--;
+  }
+  return (
+    end === 4 &&
+    docBytes[0] === 0x77 &&
+    docBytes[1] === 0x65 &&
+    docBytes[2] === 0x62 &&
+    docBytes[3] === 0x6d
+  );
+}
+
+function parseWebmEbmlHeaderSync(bytes: Uint8Array, fileByteSize: number): boolean {
+  const limit = Math.min(bytes.byteLength, fileByteSize);
+  if (limit < 12) return false;
+  const rootId = readEbmlVintId(bytes, 0);
+  if (!rootId || rootId.id !== EBML_HEADER_ID) return false;
+  const rootSize = readEbmlVintSize(bytes, rootId.length);
+  if (!rootSize || rootSize.size <= 0) return false;
+
+  const headerStart = rootId.length + rootSize.length;
+  const headerEnd = headerStart + rootSize.size;
+  if (headerEnd > fileByteSize || headerEnd > bytes.byteLength) return false;
+
+  let pos = headerStart;
+  for (let elemCount = 0; pos < headerEnd && elemCount < EBML_MAX_CHILD_ELEMENTS; elemCount++) {
+    const idVint = readEbmlVintId(bytes, pos);
+    if (!idVint) return false;
+    const sizeVint = readEbmlVintSize(bytes, pos + idVint.length);
+    if (!sizeVint) return false;
+    const payloadStart = pos + idVint.length + sizeVint.length;
+    const payloadEnd = payloadStart + sizeVint.size;
+    if (payloadEnd > headerEnd) return false;
+    if (idVint.id === EBML_DOCTYPE_ID) {
+      if (sizeVint.size < 4 || sizeVint.size > 16) return false;
+      return isWebmDocType(bytes.subarray(payloadStart, payloadEnd));
+    }
+    pos = payloadEnd;
+  }
+  return false;
+}
+
+async function parseWebmEbmlHeaderAsync(
+  readSlice: (start: number, end: number) => Promise<Uint8Array>,
+  fileByteSize: number,
+): Promise<boolean> {
+  if (fileByteSize < 12) return false;
+  const rootHead = await readSlice(0, Math.min(16, fileByteSize));
+  const rootId = readEbmlVintId(rootHead, 0);
+  if (!rootId || rootId.id !== EBML_HEADER_ID) return false;
+  const rootSize = readEbmlVintSize(rootHead, rootId.length);
+  if (!rootSize || rootSize.size <= 0) return false;
+
+  const headerStart = rootId.length + rootSize.length;
+  const headerEnd = headerStart + rootSize.size;
+  if (headerEnd > fileByteSize) return false;
+
+  let pos = headerStart;
+  for (let elemCount = 0; pos < headerEnd && elemCount < EBML_MAX_CHILD_ELEMENTS; elemCount++) {
+    const chunk = await readSlice(pos, Math.min(pos + 16, headerEnd));
+    const idVint = readEbmlVintId(chunk, 0);
+    if (!idVint) return false;
+    const sizeVint = readEbmlVintSize(chunk, idVint.length);
+    if (!sizeVint) return false;
+    const payloadStart = pos + idVint.length + sizeVint.length;
+    const payloadEnd = payloadStart + sizeVint.size;
+    if (payloadEnd > headerEnd) return false;
+    if (idVint.id === EBML_DOCTYPE_ID) {
+      if (sizeVint.size < 4 || sizeVint.size > 16) return false;
+      const docBytes = await readSlice(payloadStart, payloadEnd);
+      return isWebmDocType(docBytes);
+    }
+    pos = payloadEnd;
+  }
+  return false;
+}
+
 function detectVideoContainer(
   bytes: Uint8Array,
   fileByteSize: number,
@@ -49,22 +184,7 @@ function detectVideoContainer(
     bytes[2] === 0xdf &&
     bytes[3] === 0xa3
   ) {
-    if (bytes.byteLength >= 16) {
-      let hasWebmToken = false;
-      for (let i = 4; i + 4 <= bytes.byteLength; i++) {
-        if (
-          bytes[i] === 0x77 &&
-          bytes[i + 1] === 0x65 &&
-          bytes[i + 2] === 0x62 &&
-          bytes[i + 3] === 0x6d
-        ) {
-          hasWebmToken = true;
-          break;
-        }
-      }
-      if (!hasWebmToken) return null;
-    }
-    return 'webm';
+    return parseWebmEbmlHeaderSync(bytes, fileByteSize) ? 'webm' : null;
   }
   if (bytes.length >= 8 && fileByteSize >= 8) {
     const atomSize =
@@ -107,6 +227,46 @@ function detectVideoContainer(
     return 'mp4_mov';
   }
   return null;
+}
+
+async function detectVideoContainerFromBlob(
+  video: Pick<Blob, 'size' | 'slice' | 'arrayBuffer'>,
+): Promise<'mp4_mov' | 'webm' | null> {
+  const fileByteSize = video.size;
+  if (!Number.isFinite(fileByteSize) || fileByteSize < 8) return null;
+
+  let fullFallback: Uint8Array | null = null;
+  const readSlice = async (start: number, end: number): Promise<Uint8Array> => {
+    const clampedStart = Math.max(0, Math.min(fileByteSize, start));
+    const clampedEnd = Math.max(clampedStart, Math.min(fileByteSize, end));
+    if (clampedEnd <= clampedStart) return new Uint8Array(0);
+    if (typeof video.slice === 'function') {
+      return new Uint8Array(await video.slice(clampedStart, clampedEnd).arrayBuffer());
+    }
+    if (!fullFallback) {
+      fullFallback = new Uint8Array(await video.arrayBuffer());
+    }
+    return fullFallback.subarray(clampedStart, clampedEnd);
+  };
+
+  const headSlice = await readSlice(0, Math.min(64, fileByteSize));
+  if (
+    headSlice.length >= 4 &&
+    headSlice[0] === 0x1a &&
+    headSlice[1] === 0x45 &&
+    headSlice[2] === 0xdf &&
+    headSlice[3] === 0xa3
+  ) {
+    const cachedReadSlice = async (start: number, end: number): Promise<Uint8Array> => {
+      if (end <= headSlice.byteLength) {
+        return headSlice.subarray(start, end);
+      }
+      return readSlice(start, end);
+    };
+    return (await parseWebmEbmlHeaderAsync(cachedReadSlice, fileByteSize)) ? 'webm' : null;
+  }
+
+  return detectVideoContainer(headSlice, fileByteSize);
 }
 
 function detectPosterMime(bytes: Uint8Array): 'image/jpeg' | 'image/png' | 'image/webp' | null {
@@ -222,7 +382,10 @@ vfxRoutes.post('/', async (c) => {
   }
 
   const turnstileToken = String(form.get('turnstileToken') || '');
-  const tsCheck = await verifyTurnstileToken(c.env.TURNSTILE_SECRET_KEY, turnstileToken, ip);
+  const tsCheck = await verifyTurnstileToken(c.env.TURNSTILE_SECRET_KEY, turnstileToken, ip, {
+    siteKey: c.env.TURNSTILE_SITE_KEY,
+    ...resolveExpectedTurnstileHostnames(c.req.url, c.env.TURNSTILE_ALLOWED_HOSTNAMES),
+  });
   if (!tsCheck.ok) {
     return c.json({ error: tsCheck.error || '人机验证失败' }, 400);
   }
@@ -284,11 +447,7 @@ vfxRoutes.post('/', async (c) => {
   const id = crypto.randomUUID();
   const safeName = sanitizeFilename(videoEntry.name, false);
 
-  const headSlice =
-    typeof videoEntry.slice === 'function'
-      ? new Uint8Array(await videoEntry.slice(0, 64).arrayBuffer())
-      : new Uint8Array(await videoEntry.arrayBuffer()).subarray(0, 64);
-  const detectedContainer = detectVideoContainer(headSlice, videoEntry.size);
+  const detectedContainer = await detectVideoContainerFromBlob(videoEntry);
   const expectsWebm = /\.webm$/i.test(safeName) || /\.webm$/i.test(videoEntry.name.trim());
   if (!detectedContainer || (expectsWebm ? detectedContainer !== 'webm' : detectedContainer !== 'mp4_mov')) {
     return c.json({ error: '视频文件头魔数校验失败，请上传有效的 MP4 / MOV / WebM 视频文件' }, 400);

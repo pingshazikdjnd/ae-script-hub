@@ -30,6 +30,7 @@ export interface Bindings {
   PUBLIC_UPLOAD_ENABLED?: string;
   TURNSTILE_SITE_KEY?: string;
   TURNSTILE_SECRET_KEY?: string;
+  TURNSTILE_ALLOWED_HOSTNAMES?: string;
   ADMIN_SECRET?: string;
   ALLOW_LOCAL_ADMIN?: string;
   CF_ACCESS_TEAM_DOMAIN?: string;
@@ -70,6 +71,7 @@ export interface DbScriptVersionRow {
   r2_key: string;
   byte_size: number;
   risk_level: ScriptRecord['riskLevel'];
+  audit_verdict?: string;
   created_at: string;
 }
 
@@ -239,10 +241,16 @@ async function runSchemaMigrations(db: D1Database): Promise<void> {
         r2_key TEXT NOT NULL,
         byte_size INTEGER NOT NULL DEFAULT 0,
         risk_level TEXT NOT NULL DEFAULT 'low',
+        audit_verdict TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL
       )`,
     )
     .run();
+
+  await tryAddColumn(
+    db,
+    `ALTER TABLE script_versions ADD COLUMN audit_verdict TEXT NOT NULL DEFAULT ''`,
+  );
 
   await db
     .prepare(

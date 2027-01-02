@@ -28,14 +28,19 @@ const adminVfxStatusSchema = z.object({
 const VALID_SCRIPT_STATUSES = new Set(['published', 'flagged', 'auditing', 'rejected']);
 const VALID_VFX_STATUSES = new Set(['published', 'hidden']);
 
+const MAX_PAGINATION_OFFSET = 1_000_000;
+
 function parsePagination(
   rawLimit: string | undefined,
   rawOffset: string | undefined,
 ): { limit: number; offset: number } {
   const parsedLimit = rawLimit !== undefined ? Number.parseInt(rawLimit, 10) : Number.NaN;
-  const limit = Number.isFinite(parsedLimit) ? Math.max(1, Math.min(500, parsedLimit)) : 200;
+  const limit = Number.isFinite(parsedLimit) ? Math.max(1, Math.min(500, Math.floor(parsedLimit))) : 200;
   const parsedOffset = rawOffset !== undefined ? Number.parseInt(rawOffset, 10) : Number.NaN;
-  const offset = Number.isFinite(parsedOffset) ? Math.max(0, parsedOffset) : 0;
+  const offset =
+    Number.isFinite(parsedOffset) && parsedOffset >= 0
+      ? Math.min(MAX_PAGINATION_OFFSET, Math.floor(parsedOffset))
+      : 0;
   return { limit, offset };
 }
 
@@ -163,9 +168,12 @@ adminRoutes.patch('/scripts/:id/status', async (c) => {
   if (!row) return c.json({ error: '脚本不存在' }, 404);
 
   const now = new Date().toISOString();
-  await c.env.DB.prepare('UPDATE scripts SET status = ?, updated_at = ? WHERE id = ?')
+  const updateRes = await c.env.DB.prepare('UPDATE scripts SET status = ?, updated_at = ? WHERE id = ?')
     .bind(parsed.data.status, now, id)
     .run();
+  if (Number(updateRes.meta?.changes ?? 0) === 0) {
+    return c.json({ error: '脚本不存在' }, 404);
+  }
 
   logAdminAudit(c.get('adminAuth'), {
     action: 'update_status',
@@ -260,9 +268,12 @@ adminRoutes.patch('/vfx/:id/status', async (c) => {
   if (!existing) return c.json({ error: '特效短片不存在' }, 404);
 
   const now = new Date().toISOString();
-  await c.env.DB.prepare('UPDATE vfx_clips SET status = ?, updated_at = ? WHERE id = ?')
+  const updateRes = await c.env.DB.prepare('UPDATE vfx_clips SET status = ?, updated_at = ? WHERE id = ?')
     .bind(parsed.data.status, now, id)
     .run();
+  if (Number(updateRes.meta?.changes ?? 0) === 0) {
+    return c.json({ error: '特效短片不存在' }, 404);
+  }
 
   logAdminAudit(c.get('adminAuth'), {
     action: 'update_status',

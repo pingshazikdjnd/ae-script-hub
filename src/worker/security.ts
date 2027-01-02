@@ -86,6 +86,32 @@ export async function checkRateLimit(
 export interface VerifyTurnstileOptions {
   siteKey?: string;
   expectedHostname?: string;
+  allowedHostnames?: string[];
+}
+
+export function resolveExpectedTurnstileHostnames(
+  reqUrl: string,
+  allowedList?: string,
+): { expectedHostname?: string; allowedHostnames: string[] } {
+  let expectedHostname: string | undefined;
+  try {
+    const host = new URL(reqUrl).hostname.trim().toLowerCase();
+    if (host) expectedHostname = host;
+  } catch {
+    // Ignore malformed URL
+  }
+  const allowed = new Set<string>();
+  if (expectedHostname) allowed.add(expectedHostname);
+  if (allowedList) {
+    for (const raw of allowedList.split(',')) {
+      const host = raw.trim().toLowerCase();
+      if (host) allowed.add(host);
+    }
+  }
+  return {
+    expectedHostname,
+    allowedHostnames: Array.from(allowed),
+  };
 }
 
 export async function verifyTurnstileToken(
@@ -146,6 +172,12 @@ export async function verifyTurnstileToken(
     }
 
     const expectedHost = opts?.expectedHostname?.trim().toLowerCase();
+    const allowedHosts = new Set<string>();
+    if (expectedHost) allowedHosts.add(expectedHost);
+    for (const rawHost of opts?.allowedHostnames ?? []) {
+      const h = rawHost.trim().toLowerCase();
+      if (h) allowedHosts.add(h);
+    }
     const returnedHost = typeof data.hostname === 'string' ? data.hostname.trim().toLowerCase() : '';
     const isLocalExpected =
       expectedHost === 'localhost' ||
@@ -153,11 +185,11 @@ export async function verifyTurnstileToken(
       expectedHost === '::1' ||
       expectedHost === '[::1]';
     if (
-      expectedHost &&
+      allowedHosts.size > 0 &&
       !isLocalExpected &&
       returnedHost &&
       returnedHost !== 'example.com' &&
-      returnedHost !== expectedHost
+      !allowedHosts.has(returnedHost)
     ) {
       return {
         ok: false,

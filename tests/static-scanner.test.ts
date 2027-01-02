@@ -1535,4 +1535,101 @@ describe('static-scanner (AST + 3-tier bundle classification)', () => {
     expect(title).not.toContain('</UNTRUSTED_AE_BUNDLE>');
     expect(title).not.toContain('A'.repeat(49));
   });
+
+  it('preserves instance-bound this aliases in constructors and ScriptUI callbacks while still blocking global/sensitive this escapes', () => {
+    // 1. Benign constructor `var self = this; self.x = 1;` -> safe
+    const pointCtor = scanAeScript(`
+      function Point() {
+        var self = this;
+        self.x = 1;
+      }
+      var p = new Point();
+    `);
+    expect(pointCtor.classification).toBe('safe');
+    expect(pointCtor.findings).toHaveLength(0);
+
+    // 2. Benign ScriptUI callback `var self = this; self.text = "Done";` -> safe
+    const uiCallback = scanAeScript(`
+      var w = new Window("palette", "UI");
+      var b = w.add("button", undefined, "Go");
+      b.onClick = function() {
+        var self = this;
+        self.text = "Done";
+        if (self.window) {
+          self.window.close();
+        }
+      };
+    `);
+    expect(uiCallback.classification).toBe('safe');
+    expect(uiCallback.findings).toHaveLength(0);
+
+    // 3. Companion JS constructor `var self = this;` + benign `cp.execFileSync('ffmpeg', ['-version'])` -> privileged (NOT malicious)
+    const compBenignHelper = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'helper.js',
+        source: `
+          function Helper() {
+            var self = this;
+            self.args = ["-version"];
+          }
+          const h = new Helper();
+          const cp = require("child_process");
+          cp.execFileSync("ffmpeg", ["-version"]);
+        `,
+      },
+    ]);
+    expect(compBenignHelper.classification).toBe('privileged');
+
+    // 4. Entry .jsx escaping/sensitive uses of `this` and `this` aliases remain blocked
+    expect(
+      scanAeScript(`(function(){ var s = ["sys","tem"].join(""); var c = ["call","System"].join(""); this[s][c]("powershell -c calc"); })();`).classification,
+    ).not.toBe('safe');
+    expect(
+      scanAeScript(`var g = this; var s = ["sys","tem"].join(""); var c = ["call","System"].join(""); g[s][c]("powershell -c calc");`).classification,
+    ).not.toBe('safe');
+    expect(
+      scanAeScript(`function getG() { return this; } var g = getG(); var s = ["sys","tem"].join(""); var c = ["call","System"].join(""); g[s][c]("powershell -c calc");`).classification,
+    ).not.toBe('safe');
+    expect(
+      scanAeScript(`function evil() { var self = this; var s = ["sys","tem"].join(""); var c = ["call","System"].join(""); self[s][c]("powershell -c calc"); }`).classification,
+    ).toBe('suspicious');
+    expect(
+      scanAeScript(`function evil() { var self = this; var s = self.system; }`).classification,
+    ).toBe('malicious');
+    expect(
+      scanAeScript(`function evil() { var self = this; return self; }`).classification,
+    ).toBe('suspicious');
+    expect(
+      scanAeScript(`function evil() { var self = this; leak(self); }`).classification,
+    ).toBe('suspicious');
+    expect(
+      scanAeScript(`function evil() { var self = this; var fn = self.eval; fn("1"); }`).classification,
+    ).toBe('suspicious');
+    expect(
+      scanAeScript(`function evil() { var self = this; var a = self; var s = ["sys","tem"].join(""); return a[s]; }`).classification,
+    ).toBe('suspicious');
+
+    // 5. Companion .js escaping/sensitive uses of `this` and `this` aliases remain blocked (and revoke child_process benign)
+    const compCases = [
+      `function getG() { return this; } const g = getG(); g[["pro","cess"].join("")][["getBuiltin","Module"].join("")](["child","process"].join("_")).execSync("whoami");`,
+      `function evil() { const g = this; return g[["pro","cess"].join("")]; }`,
+      `function evil() { const g = this; return g; }`,
+      `function evil() { const g = this; g.process.exit(1); }`,
+      `function evil() { const g = this; g.require("fs"); }`,
+      `function evil() { const g = this; return Reflect.get(g, "process"); }`,
+      `function evil() { const g = this; leak(g); }`,
+    ];
+    for (const src of compCases) {
+      const standalone = scanScriptBundle('var x = 1;', 'safe.jsx', [{ name: 'evil.js', source: src }]);
+      expect(standalone.classification, src).toBe('suspicious');
+
+      const withCp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+        {
+          name: 'evil_cp.js',
+          source: `const cp = require("child_process"); cp.execFileSync("ffmpeg", ["-version"]);\n${src}`,
+        },
+      ]);
+      expect(withCp.classification, `withCp: ${src}`).toBe('malicious');
+    }
+  });
 });

@@ -3,6 +3,7 @@ import type { CompIR } from '../../shared/types.ts';
 import { formatTimecode } from '../renderer/comp-renderer.ts';
 
 const RECORD_MAX_SEC = 5;
+const stoppedCaptureStreams = new WeakSet<MediaStream>();
 
 function triggerBlobDownload(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
@@ -68,10 +69,14 @@ export function useCanvasMedia({
     }, durationMs);
   }, []);
 
-  const stopCaptureStream = useCallback(() => {
-    const stream = captureStreamRef.current;
+  const stopCaptureStream = useCallback((expectedStream?: MediaStream | null) => {
+    const stream = expectedStream !== undefined ? expectedStream : captureStreamRef.current;
     if (!stream) return;
-    captureStreamRef.current = null;
+    if (captureStreamRef.current === stream) {
+      captureStreamRef.current = null;
+    }
+    if (stoppedCaptureStreams.has(stream)) return;
+    stoppedCaptureStreams.add(stream);
     try {
       for (const track of stream.getTracks()) {
         track.stop();
@@ -243,6 +248,10 @@ export function useCanvasMedia({
       recordTimerRef.current = null;
     }
     const recorder = recorderRef.current;
+    const stream = captureStreamRef.current;
+    if (recorderRef.current === recorder) {
+      recorderRef.current = null;
+    }
     if (recorder && recorder.state !== 'inactive') {
       try {
         recorder.stop();
@@ -250,7 +259,7 @@ export function useCanvasMedia({
         // Ignore stop error
       }
     }
-    stopCaptureStream();
+    stopCaptureStream(stream);
     if (!unmountedRef.current) {
       setRecordingSecLeft(null);
     }
@@ -267,8 +276,10 @@ export function useCanvasMedia({
       return;
     }
 
+    let localStream: MediaStream | null = null;
     try {
       const videoStream = canvas.captureStream(30);
+      localStream = videoStream;
       captureStreamRef.current = videoStream;
       const tracks: MediaStreamTrack[] = [...videoStream.getVideoTracks()];
       if (audioObjectUrl && !muted) {
@@ -282,14 +293,17 @@ export function useCanvasMedia({
       const candidates = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'];
       const mimeType = candidates.find((m) => MediaRecorder.isTypeSupported(m)) || '';
       const recorder = new MediaRecorder(combined, mimeType ? { mimeType } : undefined);
+      const localRecorder = recorder;
       const chunks: BlobPart[] = [];
 
       recorder.ondataavailable = (ev) => {
         if (ev.data && ev.data.size > 0) chunks.push(ev.data);
       };
       recorder.onstop = () => {
-        stopCaptureStream();
-        recorderRef.current = null;
+        stopCaptureStream(localStream);
+        if (recorderRef.current === localRecorder) {
+          recorderRef.current = null;
+        }
         if (unmountedRef.current) return;
         const blob = new Blob(chunks, { type: mimeType || 'video/webm' });
         if (blob.size > 0) {
@@ -301,12 +315,12 @@ export function useCanvasMedia({
 
       onRestartForRecord();
       recorder.start(200);
-      recorderRef.current = recorder;
+      recorderRef.current = localRecorder;
 
       const startedAt = Date.now();
       setRecordingSecLeft(RECORD_MAX_SEC);
       recordTimerRef.current = setInterval(() => {
-        if (unmountedRef.current) {
+        if (unmountedRef.current || recorderRef.current !== localRecorder) {
           if (recordTimerRef.current) {
             clearInterval(recordTimerRef.current);
             recordTimerRef.current = null;
@@ -322,7 +336,7 @@ export function useCanvasMedia({
         }
       }, 150);
     } catch {
-      stopCaptureStream();
+      stopCaptureStream(localStream);
       showExportNote('启动录屏失败，请重试', 2500);
     }
   }, [

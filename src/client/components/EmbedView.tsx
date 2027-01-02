@@ -29,7 +29,9 @@ export const EmbedView: React.FC<EmbedViewProps> = ({ scriptId }) => {
 
   const sandboxRef = useRef<AeSandboxClient | null>(null);
   const mountedRef = useRef(true);
+  const sandboxRunEpochRef = useRef(0);
   const runSeqRef = useRef(0);
+  const lastAppliedSeqRef = useRef(0);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -65,9 +67,16 @@ export const EmbedView: React.FC<EmbedViewProps> = ({ scriptId }) => {
         setScript(detail);
         const assets = await loadBundledPreviewAssets(detail);
         if (cancelled || !mountedRef.current || !sandboxRef.current) return;
+        const runEpoch = ++sandboxRunEpochRef.current;
         const seq = ++runSeqRef.current;
         const snap = await sandboxRef.current.run(detail.source, assets);
-        if (cancelled || !mountedRef.current || seq !== runSeqRef.current || snap.cancelled) return;
+        if (cancelled || !mountedRef.current || snap.cancelled) return;
+        const isTerminalSessionError =
+          Boolean(snap.error) &&
+          runEpoch === sandboxRunEpochRef.current &&
+          seq > lastAppliedSeqRef.current;
+        if (seq !== runSeqRef.current && !isTerminalSessionError) return;
+        lastAppliedSeqRef.current = seq;
         setSnapshot(snap);
       } catch (err) {
         if (!cancelled && mountedRef.current && !controller.signal.aborted) {
@@ -80,6 +89,7 @@ export const EmbedView: React.FC<EmbedViewProps> = ({ scriptId }) => {
     void boot();
     return () => {
       cancelled = true;
+      sandboxRunEpochRef.current++;
       runSeqRef.current++;
       controller.abort();
     };
@@ -87,9 +97,16 @@ export const EmbedView: React.FC<EmbedViewProps> = ({ scriptId }) => {
 
   const handleUiEvent = useCallback(async (ev: UIEventPayload) => {
     if (!sandboxRef.current) return;
+    const runEpoch = sandboxRunEpochRef.current;
     const seq = ++runSeqRef.current;
     const snap = await sandboxRef.current.sendUiEvent(ev);
-    if (!mountedRef.current || seq !== runSeqRef.current || snap.cancelled) return;
+    if (!mountedRef.current || snap.cancelled) return;
+    const isTerminalSessionError =
+      Boolean(snap.error) &&
+      runEpoch === sandboxRunEpochRef.current &&
+      seq > lastAppliedSeqRef.current;
+    if (seq !== runSeqRef.current && !isTerminalSessionError) return;
+    lastAppliedSeqRef.current = seq;
     setSnapshot(snap);
   }, []);
 

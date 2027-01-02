@@ -266,21 +266,31 @@ function makeMp4Bytes(extraLen = 16): Uint8Array {
 }
 
 function makeWebmBytes(extraLen = 16): Uint8Array {
-  const bytes = new Uint8Array(4 + extraLen);
-  bytes[0] = 0x1a;
-  bytes[1] = 0x45;
-  bytes[2] = 0xdf;
-  bytes[3] = 0xa3;
-  if (bytes.length >= 11) {
-    bytes[4] = 0x42;
-    bytes[5] = 0x82;
-    bytes[6] = 0x84;
-    bytes[7] = 0x77; // w
-    bytes[8] = 0x65; // e
-    bytes[9] = 0x62; // b
-    bytes[10] = 0x6d; // m
-  }
+  // Spec-compliant minimal EBML header (12 bytes):
+  // ID 0x1A45DFA3, VINT size 0x87 (7 bytes), child DocType 0x4282, VINT size 0x84 (4 bytes), "webm"
+  const header = [0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84, 0x77, 0x65, 0x62, 0x6d];
+  const bytes = new Uint8Array(Math.max(header.length, 4 + extraLen));
+  bytes.set(header, 0);
   return bytes;
+}
+
+function makeWebmWithVoidPadding(voidBytesLen: number, docType = 'webm'): Uint8Array {
+  const docBytes = new TextEncoder().encode(docType);
+  // Void element: ID 0xEC (1B) + 2-byte VINT size (0x4000 | voidBytesLen) + zero padding
+  const voidHeader = [0xec, 0x40 | ((voidBytesLen >> 8) & 0x3f), voidBytesLen & 0xff];
+  // DocType element: ID 0x4282 (2B) + 1-byte VINT size (0x80 | docBytes.length) + docBytes
+  const docElem = [0x42, 0x82, 0x80 | docBytes.length, ...docBytes];
+  const payloadLen = voidHeader.length + voidBytesLen + docElem.length;
+  // EBML Header: ID 0x1A45DFA3 (4B) + 2-byte VINT size (0x4000 | payloadLen)
+  const ebmlHeader = [0x1a, 0x45, 0xdf, 0xa3, 0x40 | ((payloadLen >> 8) & 0x3f), payloadLen & 0xff];
+  const out = new Uint8Array(ebmlHeader.length + payloadLen);
+  let pos = 0;
+  out.set(ebmlHeader, pos);
+  pos += ebmlHeader.length;
+  out.set(voidHeader, pos);
+  pos += voidHeader.length + voidBytesLen;
+  out.set(docElem, pos);
+  return out;
 }
 
 function makeJpegBytes(): Uint8Array {
@@ -2126,7 +2136,7 @@ describe('backend security & data consistency regression suite', () => {
     expect(sanitizedLong.length).toBeLessThanOrEqual(80);
     expect(sanitizedLong.endsWith('.webm')).toBe(true);
 
-    const webmHead = new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    const webmHead = makeWebmBytes(8);
     const longWebmForm = new FormData();
     longWebmForm.set('title', 'Long WebM Name');
     longWebmForm.set('author', 'Tester');
@@ -3823,5 +3833,514 @@ describe('backend security & data consistency regression suite', () => {
     expect(adminVfx.stats.published).toBe(1);
     expect(adminVfx.stats.totalBytes).toBe(validVfxBytes.byteLength);
     expect(adminVfx.pagination).toEqual({ total: 1, limit: 1, offset: 0 });
+  });
+
+  it('enforces CodeRabbit PR #7 fixes: per-version AI malicious persistence, /files gate, atomic DELETE batch, admin offset/0-row guards, EBML Void WebM, and Turnstile hostname checks', async () => {
+    // 1. AI-malicious v1 stays 403 on historical version download even after a safe v2 PATCH
+    let aiMode: 'malicious' | 'safe' = 'malicious';
+    const h = createTestHarness({
+      AI: {
+        run: async () => ({
+          response: JSON.stringify({
+            verdict: aiMode,
+            confidence: 0.96,
+            summary: aiMode === 'malicious' ? 'AI detected hidden malicious payload' : 'Safe v2 script',
+            tags: [aiMode === 'malicious' ? 'MAL' : 'SAFE'],
+            reasons: [aiMode === 'malicious' ? 'obfuscated exfiltration' : 'clean'],
+          }),
+        }),
+      },
+    });
+    const pendingWaitUntil: Promise<unknown>[] = [];
+    const execCtx = {
+      waitUntil(p: Promise<unknown>) {
+        pendingWaitUntil.push(p);
+      },
+      passThroughOnException() {},
+    } as unknown as ExecutionContext;
+
+    const upRes = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.1' },
+        body: JSON.stringify({
+          title: 'AI Malicious v1 Target',
+          filename: 'stealth.jsx',
+          source: 'var benignLooking = "stealth payload v1";',
+          companions: [
+            { name: 'helper.js', content: 'var helper = 1;' },
+            { name: 'lyrics.lrc', content: '[00:01.00]Lyrics', mimeType: 'text/plain; charset=utf-8' },
+            {
+              name: 'cover.png',
+              content: Buffer.from(makePngBytes()).toString('base64'),
+              encoding: 'base64',
+              mimeType: 'image/png',
+            },
+          ],
+        }),
+      }),
+      h.env,
+      execCtx,
+    );
+    expect(upRes.status).toBe(201);
+    const { script: stealthScript, manageToken } = (await upRes.json()) as {
+      script: { id: string; riskLevel: string };
+      manageToken: string;
+    };
+    expect(stealthScript.riskLevel).toBe('low'); // static risk is low; AI flags it malicious
+    await Promise.all(pendingWaitUntil);
+
+    const v1VerRow = h.rawDb
+      .prepare('SELECT id, risk_level, audit_verdict FROM script_versions WHERE script_id = ? AND version_number = 1')
+      .get(stealthScript.id) as { id: string; risk_level: string; audit_verdict: string };
+    expect(v1VerRow.risk_level).toBe('low');
+    expect(v1VerRow.audit_verdict).toBe('malicious');
+
+    // 2. /files/:filename blocks entry and companion_js on malicious scripts (403) while keeping image/lyric assets 200
+    const entryFilePublic = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}/files/stealth.jsx`),
+      h.env,
+    );
+    expect(entryFilePublic.status).toBe(403);
+
+    const compJsPublic = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}/files/helper.js`),
+      h.env,
+    );
+    expect(compJsPublic.status).toBe(403);
+
+    const compJsAdmin = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}/files/helper.js`, {
+        headers: { 'X-Admin-Key': 'test-admin-secret' },
+      }),
+      h.env,
+    );
+    expect(compJsAdmin.status).toBe(200);
+    expect(compJsAdmin.headers.get('cache-control')).toBe('private, no-store');
+
+    const lrcPublic = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}/files/lyrics.lrc`),
+      h.env,
+    );
+    expect(lrcPublic.status).toBe(200);
+
+    const coverPublic = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}/files/cover.png`),
+      h.env,
+    );
+    expect(coverPublic.status).toBe(200);
+
+    // Now author PATCHes a safe v2 -> live script & v2 become safe, but historical v1 MUST STAY 403!
+    aiMode = 'safe';
+    const safePatchRes = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Manage-Token': manageToken,
+          'CF-Connecting-IP': '198.51.100.1',
+        },
+        body: JSON.stringify({ source: 'var safeV2 = 2;', versionLabel: 'v2.0' }),
+      }),
+      h.env,
+    );
+    expect(safePatchRes.status).toBe(200);
+
+    const v2VerRow = h.rawDb
+      .prepare('SELECT id, audit_verdict FROM script_versions WHERE script_id = ? AND version_number = 2')
+      .get(stealthScript.id) as { id: string; audit_verdict: string };
+    expect(v2VerRow.audit_verdict).toBe('safe');
+
+    // Public download of safe v2 succeeds
+    const v2DlPublic = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}/versions/${v2VerRow.id}/download`),
+      h.env,
+    );
+    expect(v2DlPublic.status).toBe(200);
+
+    // Public download of historical AI-malicious v1 MUST still return 403!
+    const v1DlPublic = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}/versions/${v1VerRow.id}/download`),
+      h.env,
+    );
+    expect(v1DlPublic.status).toBe(403);
+
+    // Admin can still download historical AI-malicious v1 (200)
+    const v1DlAdmin = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}/versions/${v1VerRow.id}/download`, {
+        headers: { 'X-Admin-Key': 'test-admin-secret' },
+      }),
+      h.env,
+    );
+    expect(v1DlAdmin.status).toBe(200);
+
+    // Reaudit updating AI verdict to malicious also updates current script_versions.audit_verdict
+    aiMode = 'malicious';
+    const reauditMalRes = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}/reaudit`, {
+        method: 'POST',
+        headers: { 'X-Admin-Key': 'test-admin-secret' },
+      }),
+      h.env,
+    );
+    expect(reauditMalRes.status).toBe(200);
+    const v2AfterReaudit = h.rawDb
+      .prepare('SELECT audit_verdict FROM script_versions WHERE id = ?')
+      .get(v2VerRow.id) as { audit_verdict: string };
+    expect(v2AfterReaudit.audit_verdict).toBe('malicious');
+    const v2DlAfterReaudit = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}/versions/${v2VerRow.id}/download`),
+      h.env,
+    );
+    expect(v2DlAfterReaudit.status).toBe(403);
+    aiMode = 'safe';
+
+    // Legacy historical row with empty audit_verdict re-scans R2 source and blocks malicious code
+    const legacyKey = `scripts/${stealthScript.id}/versions/legacy-mal/stealth.jsx`;
+    await h.env.SCRIPTS_BUCKET.put(legacyKey, 'system.callSystem("powershell -c whoami");');
+    h.rawDb
+      .prepare(
+        `INSERT INTO script_versions (id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, audit_verdict, created_at)
+         VALUES ('legacy-mal', ?, 0, 'v0.1', 'legacy', 'stealth.jsx', ?, 42, 'low', '', '2025-01-01T00:00:00Z')`,
+      )
+      .run(stealthScript.id, legacyKey);
+    const legacyMalDl = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}/versions/legacy-mal/download`),
+      h.env,
+    );
+    expect(legacyMalDl.status).toBe(403);
+
+    // Migration 0008 runs cleanly on legacy pre-0008 DB
+    const mig0008 = fs.readFileSync(
+      path.resolve(process.cwd(), 'migrations/0008_version_audit_verdict.sql'),
+      'utf8',
+    );
+    const hMig = createTestHarness();
+    hMig.rawDb.exec(`
+      CREATE TABLE script_versions (
+        id TEXT PRIMARY KEY,
+        script_id TEXT NOT NULL,
+        version_number INTEGER NOT NULL,
+        version_label TEXT NOT NULL DEFAULT '',
+        changelog TEXT NOT NULL DEFAULT '',
+        filename TEXT NOT NULL,
+        r2_key TEXT NOT NULL,
+        byte_size INTEGER NOT NULL DEFAULT 0,
+        risk_level TEXT NOT NULL DEFAULT 'low',
+        created_at TEXT NOT NULL
+      );
+    `);
+    hMig.rawDb.exec(mig0008);
+    resetSchemaForTest();
+    await expect(ensureSchema(hMig.env.DB)).resolves.toBeUndefined();
+
+    // 3. DELETE /api/scripts/:id atomic batch failure leaves parent, children, and R2 intact so retry succeeds
+    await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.2' },
+        body: JSON.stringify({ content: '测试反馈用于验证原子删除' }),
+      }),
+      h.env,
+    );
+    const r2BeforeAtomicFail = Array.from(h.r2Store.keys()).sort();
+    const versionsBeforeAtomicFail = (
+      h.rawDb
+        .prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?')
+        .get(stealthScript.id) as { c: number }
+    ).c;
+    const feedbackBeforeAtomicFail = (
+      h.rawDb
+        .prepare('SELECT COUNT(*) as c FROM script_feedback WHERE script_id = ?')
+        .get(stealthScript.id) as { c: number }
+    ).c;
+    expect(versionsBeforeAtomicFail).toBeGreaterThanOrEqual(2);
+    expect(feedbackBeforeAtomicFail).toBe(1);
+
+    const transactionalFailEnv: Bindings = {
+      ...h.env,
+      DB: {
+        ...h.env.DB,
+        async batch(stmts: D1PreparedStatement[]) {
+          h.rawDb.exec('BEGIN');
+          try {
+            const out = [];
+            for (const s of stmts) out.push(await s.run());
+            h.rawDb.exec('COMMIT');
+            return out;
+          } catch (err) {
+            h.rawDb.exec('ROLLBACK');
+            throw err;
+          }
+        },
+      } as unknown as D1Database,
+    };
+    h.setSqlHook((sql) => {
+      if (sql.includes("DELETE FROM scripts WHERE id = ? AND status != 'rejected'")) {
+        throw new Error('simulated atomic batch failure on parent delete');
+      }
+    });
+    const failedDel = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Manage-Token': manageToken, 'CF-Connecting-IP': '198.51.100.3' },
+      }),
+      transactionalFailEnv,
+    );
+    h.setSqlHook(null);
+    expect(failedDel.status).toBe(500);
+    // Parent, children, and R2 objects all survived rollback!
+    expect(h.rawDb.prepare('SELECT id FROM scripts WHERE id = ?').get(stealthScript.id)).toBeDefined();
+    expect(
+      (
+        h.rawDb
+          .prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?')
+          .get(stealthScript.id) as { c: number }
+      ).c,
+    ).toBe(versionsBeforeAtomicFail);
+    expect(
+      (
+        h.rawDb
+          .prepare('SELECT COUNT(*) as c FROM script_feedback WHERE script_id = ?')
+          .get(stealthScript.id) as { c: number }
+      ).c,
+    ).toBe(feedbackBeforeAtomicFail);
+    expect(Array.from(h.r2Store.keys()).sort()).toEqual(r2BeforeAtomicFail);
+
+    // Retry DELETE now succeeds cleanly and removes DB + R2
+    const retryDel = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${stealthScript.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Manage-Token': manageToken, 'CF-Connecting-IP': '198.51.100.3' },
+      }),
+      h.env,
+    );
+    expect(retryDel.status).toBe(200);
+    expect(h.rawDb.prepare('SELECT id FROM scripts WHERE id = ?').get(stealthScript.id)).toBeUndefined();
+    expect(
+      (
+        h.rawDb
+          .prepare('SELECT COUNT(*) as c FROM script_versions WHERE script_id = ?')
+          .get(stealthScript.id) as { c: number }
+      ).c,
+    ).toBe(0);
+    expect(
+      (
+        h.rawDb
+          .prepare('SELECT COUNT(*) as c FROM script_feedback WHERE script_id = ?')
+          .get(stealthScript.id) as { c: number }
+      ).c,
+    ).toBe(0);
+
+    // 4. Admin offset bounds (?offset=100000000000000000000) & zero-row update 404 without audit log
+    const hugeOffsetScripts = await app.fetch(
+      new Request('https://ae.example.com/api/admin/scripts?offset=100000000000000000000', {
+        headers: { 'X-Admin-Key': 'test-admin-secret' },
+      }),
+      h.env,
+    );
+    expect(hugeOffsetScripts.status).toBe(200);
+    const hugeOffsetScriptsBody = (await hugeOffsetScripts.json()) as {
+      pagination: { offset: number };
+    };
+    expect(hugeOffsetScriptsBody.pagination.offset).toBe(1_000_000);
+
+    const negOffsetVfx = await app.fetch(
+      new Request('https://ae.example.com/api/admin/vfx?offset=-50', {
+        headers: { 'X-Admin-Key': 'test-admin-secret' },
+      }),
+      h.env,
+    );
+    expect(negOffsetVfx.status).toBe(200);
+    expect(((await negOffsetVfx.json()) as { pagination: { offset: number } }).pagination.offset).toBe(0);
+
+    // Seed script & VFX clip, then delete concurrently right before admin status UPDATE
+    const seedScriptRes = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.4' },
+        body: JSON.stringify({ title: 'Race Status Script', filename: 'r.jsx', source: 'var x = 1;' }),
+      }),
+      h.env,
+    );
+    const { script: raceScript } = (await seedScriptRes.json()) as { script: { id: string } };
+
+    const auditLogSpy = vi.spyOn(console, 'info').mockImplementation(() => {});
+    h.setSqlHook((sql) => {
+      if (sql.startsWith('UPDATE scripts SET status = ?')) {
+        h.rawDb.prepare('DELETE FROM scripts WHERE id = ?').run(raceScript.id);
+      }
+    });
+    const ghostScriptStatus = await app.fetch(
+      new Request(`https://ae.example.com/api/admin/scripts/${raceScript.id}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-admin-secret' },
+        body: JSON.stringify({ status: 'rejected' }),
+      }),
+      h.env,
+    );
+    h.setSqlHook(null);
+    expect(ghostScriptStatus.status).toBe(404);
+    expect(auditLogSpy).not.toHaveBeenCalled();
+
+    // 5. Valid WebM with 128 bytes of leading EBML Void (0xEC) padding before DocType=webm succeeds (201)
+    //    without calling File.prototype.arrayBuffer() on the full video prior to R2 put
+    const paddedWebmBytes = makeWebmWithVoidPadding(128, 'webm');
+    const origVfxPut = h.env.SCRIPTS_BUCKET.put.bind(h.env.SCRIPTS_BUCKET);
+    let webmArrayBufferCallsBeforePut = -1;
+    const fileArrayBufferSpy = vi.spyOn(File.prototype, 'arrayBuffer');
+    h.env.SCRIPTS_BUCKET.put = (async (
+      key: string,
+      value: ReadableStream | ArrayBuffer | ArrayBufferView | string | null | Blob,
+      options?: R2PutOptions,
+    ) => {
+      if (key.startsWith('vfx/') && key.endsWith('.webm')) {
+        webmArrayBufferCallsBeforePut = fileArrayBufferSpy.mock.calls.length;
+      }
+      return origVfxPut(key, value, options);
+    }) as typeof h.env.SCRIPTS_BUCKET.put;
+
+    const paddedFd = new FormData();
+    paddedFd.append('title', 'EBML Void Padded WebM');
+    paddedFd.append('tags', '光效');
+    paddedFd.append('durationSec', '3');
+    paddedFd.append('video', new File([paddedWebmBytes], 'padded.webm', { type: 'video/webm' }));
+    const paddedRes = await app.fetch(
+      new Request('https://ae.example.com/api/vfx', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '198.51.100.5' },
+        body: paddedFd,
+      }),
+      h.env,
+    );
+    h.env.SCRIPTS_BUCKET.put = origVfxPut;
+    fileArrayBufferSpy.mockRestore();
+    expect(paddedRes.status).toBe(201);
+    expect(webmArrayBufferCallsBeforePut).toBe(0);
+    const { clip: paddedClip } = (await paddedRes.json()) as { clip: { id: string; mimeType: string } };
+    expect(paddedClip.mimeType).toBe('video/webm');
+
+    const mkvFd = new FormData();
+    mkvFd.append('title', 'Disguised MKV');
+    mkvFd.append('tags', '光效');
+    mkvFd.append('durationSec', '3');
+    mkvFd.append(
+      'video',
+      new File([makeWebmWithVoidPadding(32, 'matroska')], 'fake_mkv.webm', { type: 'video/webm' }),
+    );
+    const mkvRes = await app.fetch(
+      new Request('https://ae.example.com/api/vfx', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '198.51.100.6' },
+        body: mkvFd,
+      }),
+      h.env,
+    );
+    expect(mkvRes.status).toBe(400);
+
+    // Concurrent delete before admin VFX status UPDATE -> 404 without audit log
+    auditLogSpy.mockClear();
+    h.setSqlHook((sql) => {
+      if (sql.startsWith('UPDATE vfx_clips SET status = ?')) {
+        h.rawDb.prepare('DELETE FROM vfx_clips WHERE id = ?').run(paddedClip.id);
+      }
+    });
+    const ghostVfxStatus = await app.fetch(
+      new Request(`https://ae.example.com/api/admin/vfx/${paddedClip.id}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Admin-Key': 'test-admin-secret' },
+        body: JSON.stringify({ status: 'hidden' }),
+      }),
+      h.env,
+    );
+    h.setSqlHook(null);
+    expect(ghostVfxStatus.status).toBe(404);
+    expect(auditLogSpy).not.toHaveBeenCalled();
+
+    // 6. Turnstile route calls enforce expectedHostname across scripts, feedback, and vfx
+    const tsEnv: Bindings = {
+      ...h.env,
+      TURNSTILE_SITE_KEY: '0x4AAAAAA_TEST',
+      TURNSTILE_SECRET_KEY: '0x4BBBBBB_SECRET',
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ success: true, hostname: 'attacker.evil.example' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    );
+
+    const tsMismatchScript = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.7' },
+        body: JSON.stringify({
+          title: 'TS Host Mismatch',
+          filename: 'ts.jsx',
+          source: 'var a = 1;',
+          turnstileToken: 'tok-mismatch',
+        }),
+      }),
+      tsEnv,
+    );
+    expect(tsMismatchScript.status).toBe(400);
+    expect(((await tsMismatchScript.json()) as { error: string }).error).toContain('域名不匹配');
+
+    const tsMismatchFeedback = await app.fetch(
+      new Request('https://ae.example.com/api/scripts/sample-kinetic-title/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.7' },
+        body: JSON.stringify({
+          content: '测试域名校验反馈',
+          turnstileToken: 'tok-mismatch',
+        }),
+      }),
+      tsEnv,
+    );
+    expect(tsMismatchFeedback.status).toBe(400);
+    expect(((await tsMismatchFeedback.json()) as { error: string }).error).toContain('域名不匹配');
+
+    const tsMismatchVfxFd = new FormData();
+    tsMismatchVfxFd.append('title', 'TS Host Mismatch VFX');
+    tsMismatchVfxFd.append('tags', '光效');
+    tsMismatchVfxFd.append('durationSec', '3');
+    tsMismatchVfxFd.append('turnstileToken', 'tok-mismatch');
+    tsMismatchVfxFd.append('video', new File([makeMp4Bytes()], 'ts.mp4', { type: 'video/mp4' }));
+    const tsMismatchVfx = await app.fetch(
+      new Request('https://ae.example.com/api/vfx', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '198.51.100.7' },
+        body: tsMismatchVfxFd,
+      }),
+      tsEnv,
+    );
+    expect(tsMismatchVfx.status).toBe(400);
+    expect(((await tsMismatchVfx.json()) as { error: string }).error).toContain('域名不匹配');
+
+    // Matching hostname succeeds cleanly
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ success: true, hostname: 'ae.example.com' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    );
+    const tsMatchFeedback = await app.fetch(
+      new Request('https://ae.example.com/api/scripts/sample-kinetic-title/feedback', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '198.51.100.8' },
+        body: JSON.stringify({
+          content: '域名匹配测试通过',
+          turnstileToken: 'tok-valid',
+        }),
+      }),
+      tsEnv,
+    );
+    expect(tsMatchFeedback.status).toBe(201);
   });
 });

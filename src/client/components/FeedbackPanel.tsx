@@ -65,6 +65,9 @@ export const FeedbackPanel: React.FC<FeedbackPanelProps> = ({
 
   const loadFeedback = useCallback(async () => {
     const targetScriptId = scriptId;
+    if (!mountedRef.current || activeScriptIdRef.current !== targetScriptId) {
+      return;
+    }
     const seq = ++loadSeqRef.current;
     loadAbortRef.current?.abort();
     const controller = new AbortController();

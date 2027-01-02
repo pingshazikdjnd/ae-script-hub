@@ -24,9 +24,10 @@ export const EmbedCodeModal: React.FC<EmbedCodeModalProps> = ({ open, script, on
 
   if (!open) return null;
 
-  const parsedHeight = Number.parseInt(heightInput, 10);
+  const trimmedHeight = heightInput.trim();
+  const parsedHeight = trimmedHeight === '' ? 520 : Number(trimmedHeight);
   const clampedHeight = Number.isFinite(parsedHeight)
-    ? Math.min(1200, Math.max(320, parsedHeight))
+    ? Math.min(1200, Math.max(320, Math.round(parsedHeight)))
     : 520;
 
   const origin = typeof window !== 'undefined' ? window.location.origin : 'https://ae-script-hub.example';

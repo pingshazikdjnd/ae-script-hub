@@ -134,6 +134,7 @@ const sandboxControl = {
     executionMs: 5,
     isolationMode: 'iframe-worker-csp',
   }),
+  uiEventImpl: undefined as (() => Promise<SandboxSnapshot>) | undefined,
 };
 
 vi.mock('../src/client/sandbox/sandbox-client.ts', () => ({
@@ -144,7 +145,9 @@ vi.mock('../src/client/sandbox/sandbox-client.ts', () => ({
         sandboxControl.runCalls.push({ source, assets });
         return sandboxControl.runImpl(source, assets);
       }),
-      sendUiEvent: vi.fn(async () => sandboxControl.runImpl('')),
+      sendUiEvent: vi.fn(async () =>
+        sandboxControl.uiEventImpl ? sandboxControl.uiEventImpl() : sandboxControl.runImpl(''),
+      ),
       dispose: vi.fn(() => {
         sandboxControl.disposeCount++;
       }),
@@ -177,6 +180,8 @@ import { EmbedCodeModal } from '../src/client/components/EmbedCodeModal.tsx';
 import { EmbedView } from '../src/client/components/EmbedView.tsx';
 import { FeedbackPanel } from '../src/client/components/FeedbackPanel.tsx';
 import { ScriptSidebar } from '../src/client/components/ScriptSidebar.tsx';
+import { ScriptUIRenderer } from '../src/client/components/ScriptUIRenderer.tsx';
+import { ScriptActionHeader, StudioTopBar } from '../src/client/components/StudioHeader.tsx';
 import { UploadModal } from '../src/client/components/UploadModal.tsx';
 import { VersionsPanel } from '../src/client/components/VersionsPanel.tsx';
 import { VfxGallery } from '../src/client/components/VfxGallery.tsx';
@@ -294,6 +299,7 @@ afterEach(() => {
     executionMs: 5,
     isolationMode: 'iframe-worker-csp',
   });
+  sandboxControl.uiEventImpl = undefined;
   bundleAssetsMock.loadBundledPreviewAssets.mockReset();
   bundleAssetsMock.loadBundledPreviewAssets.mockResolvedValue({});
 });
@@ -1040,6 +1046,708 @@ describe('P2 #6 — EmbedView error banner & App route gating + virtual assets i
     const lastRun = sandboxControl.runCalls[sandboxControl.runCalls.length - 1];
     expect(lastRun.assets?.videoUrl).toBe('/api/vfx/vfx-1/video');
     expect(lastRun.assets?.videos?.['user.mp4']).toBeUndefined();
+
+    h.unmount();
+  });
+});
+
+describe('CodeRabbit PR #7 — Frontend UI & concurrency regressions', () => {
+  it('App forces loadScriptById on explicit Admin preview request even when matching active script ID', async () => {
+    let serverStatus: 'flagged' | 'published' = 'flagged';
+    let detailFetchCount = 0;
+    const baseScript: ScriptDetail = {
+      ...SAMPLE_SCRIPTS[0],
+      id: 'script-admin-preview',
+      title: 'Admin Preview Script',
+      filename: 'preview.jsx',
+      source: 'var preview = 1;',
+      isSample: false,
+      files: [],
+    };
+
+    const mockWindow = {
+      location: { pathname: '/s/script-admin-preview', origin: 'https://hub.example.com' },
+      history: {
+        pushState: vi.fn((_state: unknown, _title: string, url: string) => {
+          mockWindow.location.pathname = url;
+        }),
+      },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    };
+    vi.stubGlobal('window', mockWindow);
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url === '/api/scripts/script-admin-preview') {
+          detailFetchCount++;
+          return new Response(
+            JSON.stringify({ script: { ...baseScript, status: serverStatus } }),
+            { status: 200 },
+          );
+        }
+        if (url === '/api/scripts') {
+          return new Response(JSON.stringify({ scripts: [{ ...baseScript, status: serverStatus }] }), {
+            status: 200,
+          });
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }),
+    );
+
+    const h = createHarness(App);
+    let tree = h.render({});
+    await flushMicrotasks();
+    tree = h.render({});
+
+    expect(detailFetchCount).toBe(1);
+    expect(
+      (findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.script as ScriptDetail | undefined)
+        ?.status,
+    ).toBe('flagged');
+
+    // Ordinary route switch to /vfx and back to Studio WITHOUT pendingId must NOT re-fetch script detail
+    const topBar = findVNode(tree, (n) => n.type === StudioTopBar);
+    expect(topBar).not.toBeNull();
+    (topBar!.props.onSwitchView as (v: 'studio' | 'vfx') => void)('vfx');
+    tree = h.render({});
+    (findVNode(tree, (n) => n.type === StudioTopBar)!.props.onSwitchView as (v: 'studio' | 'vfx') => void)(
+      'studio',
+    );
+    tree = h.render({});
+    await flushMicrotasks();
+    tree = h.render({});
+    expect(detailFetchCount).toBe(1);
+
+    // Open Admin, approve script on server, and return with explicit openScriptId matching active ID
+    (findVNode(tree, (n) => n.type === StudioTopBar)!.props.onOpenAdmin as () => void)();
+    tree = h.render({});
+    serverStatus = 'published';
+
+    const adminNode = findVNode(tree, (n) => n.type === AdminDashboard);
+    expect(adminNode).not.toBeNull();
+    (adminNode!.props.onBackToStudio as (openScriptId?: string) => void)('script-admin-preview');
+    tree = h.render({});
+    await flushMicrotasks();
+    tree = h.render({});
+
+    expect(detailFetchCount).toBe(2);
+    expect(
+      (findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.script as ScriptDetail | undefined)
+        ?.status,
+    ).toBe('published');
+
+    h.unmount();
+  });
+
+  it('App preserves terminal sandbox timeout error when an overlapping second UI event is cancelled', async () => {
+    let resolveEvent1!: (s: SandboxSnapshot) => void;
+    let resolveEvent2!: (s: SandboxSnapshot) => void;
+    let uiCall = 0;
+
+    sandboxControl.runImpl = async () => ({
+      uiRoot: {
+        id: 'win-1',
+        type: 'window',
+        text: 'UI',
+        orientation: 'column',
+        children: [{ id: 'btn-1', type: 'button', text: 'Go' }],
+      },
+      comps: [],
+      activeCompId: null,
+      logs: [],
+      executionMs: 5,
+      isolationMode: 'iframe-worker-csp',
+    });
+    sandboxControl.uiEventImpl = async () => {
+      uiCall++;
+      if (uiCall === 1) {
+        return new Promise<SandboxSnapshot>((r) => {
+          resolveEvent1 = r;
+        });
+      }
+      return new Promise<SandboxSnapshot>((r) => {
+        resolveEvent2 = r;
+      });
+    };
+
+    vi.stubGlobal('window', {
+      location: { pathname: '/', origin: 'https://hub.example.com' },
+      history: { pushState: vi.fn() },
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => new Response(JSON.stringify({ scripts: [] }), { status: 200 })),
+    );
+
+    const h = createHarness(App);
+    let tree = h.render({});
+    await flushMicrotasks();
+    tree = h.render({});
+
+    const uiRenderer = findVNode(tree, (n) => n.type === ScriptUIRenderer);
+    expect(uiRenderer).not.toBeNull();
+    const onEvent = uiRenderer!.props.onEvent as (ev: { nodeId: string; event: 'click' }) => Promise<void>;
+
+    // Overlapping UI events in the same sandbox session
+    const p1 = onEvent({ nodeId: 'btn-1', event: 'click' });
+    const p2 = onEvent({ nodeId: 'btn-1', event: 'click' });
+
+    // Event 2 is cancelled when Event 1 times out and destroys the sandbox
+    resolveEvent2({
+      uiRoot: null,
+      comps: [],
+      activeCompId: null,
+      logs: [],
+      executionMs: 0,
+      isolationMode: 'iframe-worker-csp',
+      cancelled: true,
+    });
+    resolveEvent1({
+      uiRoot: null,
+      comps: [],
+      activeCompId: null,
+      logs: [],
+      executionMs: 3000,
+      isolationMode: 'iframe-worker-csp',
+      error: '沙箱执行超时（3000ms），已强制终止',
+    });
+    await Promise.all([p1, p2]);
+    await flushMicrotasks();
+    tree = h.render({});
+
+    expect(collectText(tree)).toContain('沙箱执行超时（3000ms），已强制终止');
+    expect(findVNode(tree, (n) => n.type === ScriptActionHeader)?.props.running).toBe(false);
+
+    h.unmount();
+  });
+
+  it('EmbedView preserves terminal sandbox timeout error when an overlapping second UI event is cancelled', async () => {
+    let resolveEvent1!: (s: SandboxSnapshot) => void;
+    let resolveEvent2!: (s: SandboxSnapshot) => void;
+    let uiCall = 0;
+
+    sandboxControl.runImpl = async () => ({
+      uiRoot: {
+        id: 'win-embed',
+        type: 'window',
+        text: 'Embed UI',
+        orientation: 'column',
+        children: [{ id: 'btn-embed', type: 'button', text: 'Trigger' }],
+      },
+      comps: [],
+      activeCompId: null,
+      logs: [],
+      executionMs: 5,
+      isolationMode: 'iframe-worker-csp',
+    });
+    sandboxControl.uiEventImpl = async () => {
+      uiCall++;
+      if (uiCall === 1) {
+        return new Promise<SandboxSnapshot>((r) => {
+          resolveEvent1 = r;
+        });
+      }
+      return new Promise<SandboxSnapshot>((r) => {
+        resolveEvent2 = r;
+      });
+    };
+
+    vi.stubGlobal('window', { location: { search: '' } });
+
+    const h = createHarness(EmbedView);
+    h.render({ scriptId: SAMPLE_SCRIPTS[0].id });
+    await flushMicrotasks();
+    let tree = h.render({ scriptId: SAMPLE_SCRIPTS[0].id });
+
+    const uiRenderer = findVNode(tree, (n) => n.type === ScriptUIRenderer);
+    expect(uiRenderer).not.toBeNull();
+    const onEvent = uiRenderer!.props.onEvent as (ev: { nodeId: string; event: 'click' }) => Promise<void>;
+
+    const p1 = onEvent({ nodeId: 'btn-embed', event: 'click' });
+    const p2 = onEvent({ nodeId: 'btn-embed', event: 'click' });
+
+    resolveEvent2({
+      uiRoot: null,
+      comps: [],
+      activeCompId: null,
+      logs: [],
+      executionMs: 0,
+      isolationMode: 'iframe-worker-csp',
+      cancelled: true,
+    });
+    resolveEvent1({
+      uiRoot: null,
+      comps: [],
+      activeCompId: null,
+      logs: [],
+      executionMs: 3000,
+      isolationMode: 'iframe-worker-csp',
+      error: 'Embed 沙箱超时错误',
+    });
+    await Promise.all([p1, p2]);
+    await flushMicrotasks();
+    tree = h.render({ scriptId: SAMPLE_SCRIPTS[0].id });
+
+    expect(collectText(tree)).toContain('Embed 沙箱超时错误');
+
+    h.unmount();
+  });
+
+  it('AdminDashboard ignores pre-logout refresh completions and surfaces 429 rate-limit errors in unlock view', async () => {
+    const ss = makeFakeSessionStorage({ aesh_admin_key: 'valid-key' });
+    vi.stubGlobal('sessionStorage', ss);
+
+    let fetchPhase: 'initial' | 'refresh-deferred' | 'unlock-429' = 'initial';
+    let resolveScriptsRefresh!: (r: Response) => void;
+    let resolveVfxRefresh!: (r: Response) => void;
+
+    const okScriptsPayload = {
+      auth: { ok: true, actor: 'admin', method: 'admin-secret' },
+      stats: { total: 1, published: 1, flagged: 0, auditing: 0, rejected: 0, totalBytes: 100 },
+      scripts: [],
+    };
+    const okVfxPayload = {
+      clips: [],
+      stats: { total: 0, published: 0, hidden: 0, totalBytes: 0 },
+    };
+
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (fetchPhase === 'refresh-deferred') {
+          if (url === '/api/admin/scripts') {
+            return new Promise<Response>((r) => {
+              resolveScriptsRefresh = r;
+            });
+          }
+          return new Promise<Response>((r) => {
+            resolveVfxRefresh = r;
+          });
+        }
+        if (fetchPhase === 'unlock-429') {
+          return new Response(
+            JSON.stringify({ error: '管理员验证过于频繁，请 60 秒后再试' }),
+            { status: 429 },
+          );
+        }
+        if (url === '/api/admin/scripts') {
+          return new Response(JSON.stringify(okScriptsPayload), { status: 200 });
+        }
+        return new Response(JSON.stringify(okVfxPayload), { status: 200 });
+      }),
+    );
+
+    const h = createHarness(AdminDashboard);
+    h.render({ onBackToStudio: vi.fn() });
+    await flushMicrotasks();
+    let tree = h.render({ onBackToStudio: vi.fn() });
+    expect(collectText(tree)).toContain('总托管脚本');
+
+    // Start a slow refresh BEFORE clicking Logout
+    fetchPhase = 'refresh-deferred';
+    const refreshBtn = findVNode(tree, (n) => n.type === 'button' && collectText(n).includes('刷新'));
+    expect(refreshBtn).not.toBeNull();
+    (refreshBtn!.props.onClick as () => void)();
+    tree = h.render({ onBackToStudio: vi.fn() });
+
+    // Logout while refresh is still in flight
+    const logoutBtn = findVNode(tree, (n) => n.type === 'button' && collectText(n).includes('退出管理'));
+    expect(logoutBtn).not.toBeNull();
+    (logoutBtn!.props.onClick as () => void)();
+    tree = h.render({ onBackToStudio: vi.fn() });
+    expect(collectText(tree)).toContain('管理员身份验证');
+
+    // Pre-logout refresh resolves 200 OK — MUST NOT reopen dashboard
+    resolveScriptsRefresh(new Response(JSON.stringify(okScriptsPayload), { status: 200 }));
+    resolveVfxRefresh(new Response(JSON.stringify(okVfxPayload), { status: 200 }));
+    await flushMicrotasks();
+    tree = h.render({ onBackToStudio: vi.fn() });
+    expect(collectText(tree)).toContain('管理员身份验证');
+    expect(collectText(tree)).not.toContain('总托管脚本');
+
+    // Attempt unlock when server responds 429 -> error message must be displayed inside unlock view
+    fetchPhase = 'unlock-429';
+    const keyInput = findVNode(tree, (n) => n.type === 'input' && n.props.type === 'password');
+    expect(keyInput).not.toBeNull();
+    (keyInput!.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: 'another-key' },
+    });
+    tree = h.render({ onBackToStudio: vi.fn() });
+
+    const unlockForm = findVNode(tree, (n) => n.type === 'form');
+    expect(unlockForm).not.toBeNull();
+    (unlockForm!.props.onSubmit as (e: { preventDefault: () => void }) => void)({
+      preventDefault: vi.fn(),
+    });
+    await flushMicrotasks();
+    tree = h.render({ onBackToStudio: vi.fn() });
+
+    expect(collectText(tree)).toContain('管理员身份验证');
+    expect(collectText(tree)).toContain('管理员验证过于频繁，请 60 秒后再试');
+
+    h.unmount();
+  });
+
+  it('FeedbackPanel obsolete loader for Script A does NOT abort Script B in-flight load', async () => {
+    let resolvePostA!: (r: Response) => void;
+    let resolveGetB!: (r: Response) => void;
+    let signalB: AbortSignal | undefined;
+
+    vi.stubGlobal('localStorage', { getItem: () => null, setItem: vi.fn() });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/scripts/script-a/feedback' && init?.method === 'POST') {
+          return new Promise<Response>((r) => {
+            resolvePostA = r;
+          });
+        }
+        if (url === '/api/scripts/script-a/feedback') {
+          return new Response(
+            JSON.stringify({ feedback: [], summary: { total: 0, worksCount: 0, issueCount: 0 } }),
+            { status: 200 },
+          );
+        }
+        if (url === '/api/scripts/script-b/feedback') {
+          signalB = init?.signal ?? undefined;
+          return new Promise<Response>((r) => {
+            resolveGetB = r;
+          });
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      }),
+    );
+
+    const h = createHarness(FeedbackPanel);
+    let tree = h.render({ scriptId: 'script-a', isSample: false, turnstileSiteKey: '' });
+    await flushMicrotasks();
+    tree = h.render({ scriptId: 'script-a', isSample: false, turnstileSiteKey: '' });
+
+    // Submit feedback on script-a (in-flight POST)
+    const textarea = findVNode(tree, (n) => n.type === 'textarea');
+    (textarea!.props.onChange as (e: { target: { value: string } }) => void)({
+      target: { value: 'Script A feedback text' },
+    });
+    tree = h.render({ scriptId: 'script-a', isSample: false, turnstileSiteKey: '' });
+    const form = findVNode(tree, (n) => n.type === 'form');
+    const postPromise = (form!.props.onSubmit as (e: { preventDefault: () => void }) => Promise<void>)({
+      preventDefault: vi.fn(),
+    });
+
+    // Switch to script-b while script-a POST is still in flight
+    h.render({ scriptId: 'script-b', isSample: false, turnstileSiteKey: '' });
+    expect(signalB).toBeDefined();
+    expect(signalB!.aborted).toBe(false);
+
+    // Script A POST finishes and calls stale loadFeedback for script-a -> MUST NOT abort signalB
+    resolvePostA(
+      new Response(
+        JSON.stringify({
+          item: {
+            id: 'fb-a1',
+            scriptId: 'script-a',
+            authorName: 'Anon',
+            verdict: 'works',
+            content: 'Script A feedback text',
+            isPinned: false,
+            createdAt: new Date().toISOString(),
+          },
+        }),
+        { status: 201 },
+      ),
+    );
+    await postPromise;
+    await flushMicrotasks();
+    expect(signalB!.aborted).toBe(false);
+
+    // Script B GET resolves cleanly and renders its feedback
+    resolveGetB(
+      new Response(
+        JSON.stringify({
+          feedback: [
+            {
+              id: 'fb-b1',
+              scriptId: 'script-b',
+              authorName: 'Tester B',
+              verdict: 'works',
+              content: 'Script B works great',
+              isPinned: false,
+              createdAt: new Date().toISOString(),
+            },
+          ],
+          summary: { total: 1, worksCount: 1, issueCount: 0 },
+        }),
+        { status: 200 },
+      ),
+    );
+    await flushMicrotasks();
+    tree = h.render({ scriptId: 'script-b', isSample: false, turnstileSiteKey: '' });
+    expect(collectText(tree)).toContain('Script B works great');
+
+    h.unmount();
+  });
+
+  it('VersionsPanel obsolete loader for Script A does NOT abort Script B in-flight load', async () => {
+    let resolveRollbackA!: (r: Response) => void;
+    let resolveVersionsB!: (r: Response) => void;
+    let signalB: AbortSignal | undefined;
+
+    const scriptA: ScriptDetail = { ...SAMPLE_SCRIPTS[0], id: 'script-a', isSample: false };
+    const scriptB: ScriptDetail = { ...SAMPLE_SCRIPTS[1], id: 'script-b', isSample: false };
+
+    vi.stubGlobal('localStorage', {
+      getItem: (k: string) => (k === 'aesh_manage_tokens' ? JSON.stringify({ 'script-a': 'aesh_tok' }) : null),
+      setItem: vi.fn(),
+    });
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url === '/api/scripts/script-a/versions') {
+          return new Response(
+            JSON.stringify({
+              versions: [
+                {
+                  id: 'ver-a2',
+                  scriptId: 'script-a',
+                  versionNumber: 2,
+                  versionLabel: 'v2',
+                  changelog: 'latest',
+                  filename: 'a.jsx',
+                  byteSize: 100,
+                  riskLevel: 'low',
+                  createdAt: new Date().toISOString(),
+                  isCurrent: true,
+                },
+                {
+                  id: 'ver-a1',
+                  scriptId: 'script-a',
+                  versionNumber: 1,
+                  versionLabel: 'v1',
+                  changelog: 'old',
+                  filename: 'a.jsx',
+                  byteSize: 90,
+                  riskLevel: 'low',
+                  createdAt: new Date().toISOString(),
+                  isCurrent: false,
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url === '/api/scripts/script-a/versions/ver-a1/rollback') {
+          return new Promise<Response>((r) => {
+            resolveRollbackA = r;
+          });
+        }
+        if (url === '/api/scripts/script-b/versions') {
+          signalB = init?.signal ?? undefined;
+          return new Promise<Response>((r) => {
+            resolveVersionsB = r;
+          });
+        }
+        return new Response(JSON.stringify({ source: '// src' }), { status: 200 });
+      }),
+    );
+
+    const h = createHarness(VersionsPanel);
+    let tree = h.render({
+      script: scriptA,
+      currentEditorSource: 'var a = 2;',
+      isDirty: false,
+      onRolledBack: vi.fn(),
+    });
+    await flushMicrotasks();
+    tree = h.render({
+      script: scriptA,
+      currentEditorSource: 'var a = 2;',
+      isDirty: false,
+      onRolledBack: vi.fn(),
+    });
+
+    // Trigger rollback on script-a (in-flight POST)
+    const rollbackBtn = findVNode(tree, (n) => n.type === 'button' && collectText(n).includes('回滚到此版'));
+    expect(rollbackBtn).not.toBeNull();
+    const rollbackPromise = (rollbackBtn!.props.onClick as () => Promise<void>)();
+
+    // Switch to script-b while script-a rollback is in flight
+    h.render({
+      script: scriptB,
+      currentEditorSource: 'var b = 1;',
+      isDirty: false,
+      onRolledBack: vi.fn(),
+    });
+    expect(signalB).toBeDefined();
+    expect(signalB!.aborted).toBe(false);
+
+    // Script A rollback resolves and calls stale loadVersions for script-a -> MUST NOT abort signalB
+    resolveRollbackA(new Response(JSON.stringify({ script: scriptA }), { status: 200 }));
+    await rollbackPromise;
+    await flushMicrotasks();
+    expect(signalB!.aborted).toBe(false);
+
+    // Script B versions fetch resolves cleanly
+    resolveVersionsB(
+      new Response(
+        JSON.stringify({
+          versions: [
+            {
+              id: 'ver-b1',
+              scriptId: 'script-b',
+              versionNumber: 1,
+              versionLabel: 'v1-script-b',
+              changelog: 'script b init',
+              filename: 'b.jsx',
+              byteSize: 120,
+              riskLevel: 'low',
+              createdAt: new Date().toISOString(),
+              isCurrent: true,
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+    await flushMicrotasks();
+    tree = h.render({
+      script: scriptB,
+      currentEditorSource: 'var b = 1;',
+      isDirty: false,
+      onRolledBack: vi.fn(),
+    });
+    expect(collectText(tree)).toContain('v1-script-b');
+
+    h.unmount();
+  });
+
+  it('UploadModal preserves concurrent companion imports and respects removals during pending reads', async () => {
+    let resolveSlow!: (text: string) => void;
+    let resolveThird!: (text: string) => void;
+
+    const slowFile = {
+      name: 'slow.txt',
+      size: 20,
+      type: 'text/plain',
+      text: () =>
+        new Promise<string>((r) => {
+          resolveSlow = r;
+        }),
+    } as unknown as File;
+    const fastFile = {
+      name: 'fast.txt',
+      size: 20,
+      type: 'text/plain',
+      text: async () => 'fast body',
+    } as unknown as File;
+    const thirdFile = {
+      name: 'third.txt',
+      size: 20,
+      type: 'text/plain',
+      text: () =>
+        new Promise<string>((r) => {
+          resolveThird = r;
+        }),
+    } as unknown as File;
+
+    const h = createHarness(UploadModal);
+    const props = {
+      open: true,
+      turnstileSiteKey: '',
+      onClose: vi.fn(),
+      onUploaded: vi.fn(),
+    };
+    let tree = h.render(props);
+
+    const getCompanionInput = (t: unknown) =>
+      findAllVNodes(t, (n) => n.type === 'input' && n.props.type === 'file')[1];
+
+    // Pick slow.txt, then concurrently pick fast.txt before slow.txt finishes reading
+    (getCompanionInput(tree).props.onChange as (e: unknown) => void)({
+      target: { files: [slowFile], value: 'slow.txt' },
+    });
+    (getCompanionInput(tree).props.onChange as (e: unknown) => void)({
+      target: { files: [fastFile], value: 'fast.txt' },
+    });
+    await flushMicrotasks();
+    tree = h.render(props);
+    expect(collectText(tree)).toContain('fast.txt');
+
+    // Now slow.txt resolves -> BOTH fast.txt and slow.txt must remain
+    resolveSlow('slow body');
+    await flushMicrotasks();
+    tree = h.render(props);
+    expect(collectText(tree)).toContain('fast.txt');
+    expect(collectText(tree)).toContain('slow.txt');
+    expect(collectText(tree)).toContain('2/10');
+
+    // Start importing third.txt, and REMOVE fast.txt while third.txt is still reading
+    (getCompanionInput(tree).props.onChange as (e: unknown) => void)({
+      target: { files: [thirdFile], value: 'third.txt' },
+    });
+    tree = h.render(props);
+
+    const removeButtons = findAllVNodes(tree, (n) => n.type === 'button' && n.props.title === '移除');
+    expect(removeButtons.length).toBe(2);
+    // fast.txt was added first so it is index 0
+    (removeButtons[0].props.onClick as () => void)();
+    tree = h.render(props);
+    expect(collectText(tree)).not.toContain('fast.txt');
+
+    // Resolve third.txt -> third.txt and slow.txt present, fast.txt MUST NOT be resurrected
+    resolveThird('third body');
+    await flushMicrotasks();
+    tree = h.render(props);
+    expect(collectText(tree)).toContain('slow.txt');
+    expect(collectText(tree)).toContain('third.txt');
+    expect(collectText(tree)).not.toContain('fast.txt');
+    expect(collectText(tree)).toContain('2/10');
+
+    h.unmount();
+  });
+
+  it('EmbedCodeModal converts scientific notation 6e2 to 600 and falls back empty string to 520', () => {
+    vi.stubGlobal('window', { location: { origin: 'https://hub.example.com' } });
+    const h = createHarness(EmbedCodeModal);
+    const script = SAMPLE_SCRIPTS[0];
+    let tree = h.render({ open: true, script, onClose: vi.fn() });
+
+    const setHeight = (val: string) => {
+      const input = findVNode(tree, (n) => n.type === 'input' && n.props.type === 'number');
+      expect(input).not.toBeNull();
+      (input!.props.onChange as (e: { target: { value: string } }) => void)({
+        target: { value: val },
+      });
+      tree = h.render({ open: true, script, onClose: vi.fn() });
+    };
+
+    // Scientific notation 6e2 -> 600
+    setHeight('6e2');
+    expect(collectText(findVNode(tree, (n) => n.type === 'pre'))).toContain('height="600"');
+    (
+      findVNode(tree, (n) => n.type === 'input' && n.props.type === 'number')!.props
+        .onBlur as () => void
+    )();
+    tree = h.render({ open: true, script, onClose: vi.fn() });
+    expect(findVNode(tree, (n) => n.type === 'input' && n.props.type === 'number')?.props.value).toBe('600');
+
+    // Empty string -> default 520
+    setHeight('');
+    expect(collectText(findVNode(tree, (n) => n.type === 'pre'))).toContain('height="520"');
+    (
+      findVNode(tree, (n) => n.type === 'input' && n.props.type === 'number')!.props
+        .onBlur as () => void
+    )();
+    tree = h.render({ open: true, script, onClose: vi.fn() });
+    expect(findVNode(tree, (n) => n.type === 'input' && n.props.type === 'number')?.props.value).toBe('520');
 
     h.unmount();
   });

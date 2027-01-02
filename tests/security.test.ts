@@ -10,6 +10,7 @@ import {
   clearJwksCacheForTest,
   generateManageToken,
   readMultipartFormDataWithLimit,
+  resolveExpectedTurnstileHostnames,
   sha256Hex,
   verifyCloudflareAccessJwt,
   verifyTurnstileToken,
@@ -552,6 +553,30 @@ describe('worker security primitives', () => {
       await verifyTurnstileToken('sec-key', 'tok-4', '127.0.0.1', {
         expectedHostname: 'localhost',
       }),
+    ).toEqual({ ok: true });
+
+    // 6. resolveExpectedTurnstileHostnames supports comma-separated TURNSTILE_ALLOWED_HOSTNAMES
+    const resolved = resolveExpectedTurnstileHostnames(
+      'https://ae.example.com/api/scripts',
+      'custom.domain.dev,  AE.Example.COM , preview.domain.dev',
+    );
+    expect(resolved.expectedHostname).toBe('ae.example.com');
+    expect(resolved.allowedHostnames).toEqual([
+      'ae.example.com',
+      'custom.domain.dev',
+      'preview.domain.dev',
+    ]);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () =>
+        new Response(JSON.stringify({ success: true, hostname: 'custom.domain.dev' }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      ),
+    );
+    expect(
+      await verifyTurnstileToken('sec-key', 'tok-5', '203.0.113.5', resolved),
     ).toEqual({ ok: true });
   });
 

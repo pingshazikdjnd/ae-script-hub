@@ -16,6 +16,7 @@ import {
   InvalidContentLengthError,
   PayloadTooLargeError,
   readJsonWithLimit,
+  resolveExpectedTurnstileHostnames,
   sha256Hex,
   validateContentLengthHeader,
   verifyTurnstileToken,
@@ -167,7 +168,10 @@ feedbackRoutes.post('/:id/feedback', async (c) => {
     return c.json({ error: parsed.error.issues[0]?.message || '反馈参数不合法' }, 400);
   }
 
-  const tsCheck = await verifyTurnstileToken(c.env.TURNSTILE_SECRET_KEY, parsed.data.turnstileToken, ip);
+  const tsCheck = await verifyTurnstileToken(c.env.TURNSTILE_SECRET_KEY, parsed.data.turnstileToken, ip, {
+    siteKey: c.env.TURNSTILE_SITE_KEY,
+    ...resolveExpectedTurnstileHostnames(c.req.url, c.env.TURNSTILE_ALLOWED_HOSTNAMES),
+  });
   if (!tsCheck.ok) {
     return c.json({ error: tsCheck.error || '人机验证失败' }, 400);
   }

@@ -15,7 +15,7 @@ import {
   type DbScriptVersionRow,
 } from '../db.ts';
 import { checkAdminAuth, checkRateLimit, constantTimeEqual, getClientIp, sha256Hex } from '../security.ts';
-import { isAuditableCompanionFile } from './scripts.ts';
+import { isAuditableCompanionFile, isMaliciousScript } from './scripts.ts';
 
 export const versionsRoutes = new Hono<{ Bindings: Bindings }>();
 
@@ -135,10 +135,15 @@ versionsRoutes.get('/:id/versions/:versionId/download', async (c) => {
     return c.json({ error: '脚本不存在' }, 404);
   }
 
+  const scriptRecord = rowToRecord(scriptRow);
   let r2Key = scriptRow.r2_key;
   let filename = scriptRow.filename;
-  let versionRiskLevel: DbScriptVersionRow['risk_level'] | null = null;
-  if (versionId !== 'current') {
+  let versionMalicious = false;
+  let preloadedSource: string | null = null;
+
+  if (versionId === 'current') {
+    versionMalicious = isMaliciousScript(scriptRow, scriptRecord);
+  } else {
     const vRow = await c.env.DB.prepare(
       'SELECT * FROM script_versions WHERE id = ? AND script_id = ?',
     )
@@ -146,28 +151,59 @@ versionsRoutes.get('/:id/versions/:versionId/download', async (c) => {
       .first<DbScriptVersionRow>();
     if (!vRow) return c.json({ error: '版本记录不存在' }, 404);
     r2Key = vRow.r2_key;
-    versionRiskLevel = vRow.risk_level;
     const label = (vRow.version_label || `v${vRow.version_number}`).replace(/[^a-zA-Z0-9._-]/g, '_');
     filename = vRow.filename.replace(/(\.[^.]+)$/, `_${label}$1`);
+
+    const storedVerdict = (vRow.audit_verdict || '').trim();
+    const isCurrentVersionRow =
+      vRow.r2_key === scriptRow.r2_key ||
+      (vRow.version_number === 1 && scriptRow.r2_key.startsWith(`scripts/${id}/bundle/`));
+
+    if (storedVerdict === 'malicious' || vRow.risk_level === 'critical') {
+      versionMalicious = true;
+    } else if (storedVerdict === '') {
+      if (isCurrentVersionRow) {
+        versionMalicious = isMaliciousScript(scriptRow, scriptRecord);
+      } else {
+        const snapObj = await c.env.SCRIPTS_BUCKET.get(r2Key);
+        if (!snapObj) return c.json({ error: '版本文件丢失' }, 404);
+        preloadedSource = await snapObj.text();
+        const companionJsFiles: CompanionJsInput[] = [];
+        for (const f of scriptRecord.files ?? []) {
+          if (isAuditableCompanionFile(f)) {
+            const compObj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
+            if (compObj) {
+              companionJsFiles.push({ name: f.name, source: await compObj.text() });
+            }
+          }
+        }
+        const scan = scanScriptBundle(preloadedSource, vRow.filename, companionJsFiles);
+        if (scan.classification === 'malicious') {
+          versionMalicious = true;
+        }
+      }
+    } else if (isCurrentVersionRow && isMaliciousScript(scriptRow, scriptRecord)) {
+      versionMalicious = true;
+    }
   }
 
-  const scriptRecord = rowToRecord(scriptRow);
-  const isMalicious =
-    scriptRow.risk_level === 'critical' ||
-    versionRiskLevel === 'critical' ||
-    scriptRecord.staticReport.classification === 'malicious' ||
-    scriptRecord.aiAudit?.verdict === 'malicious';
-  if (isMalicious) {
+  if (versionMalicious) {
     const adminAuth = await checkAdminAuth(c.req.raw, c.env);
     if (!adminAuth.ok) {
       return c.json({ error: '该脚本已被判定为高危恶意代码，已禁止公开下载' }, 403);
     }
   }
 
-  const obj = await c.env.SCRIPTS_BUCKET.get(r2Key);
-  if (!obj) return c.json({ error: '版本文件丢失' }, 404);
+  let responseBody: BodyInit;
+  if (preloadedSource !== null) {
+    responseBody = preloadedSource;
+  } else {
+    const obj = await c.env.SCRIPTS_BUCKET.get(r2Key);
+    if (!obj) return c.json({ error: '版本文件丢失' }, 404);
+    responseBody = obj.body;
+  }
 
-  return new Response(obj.body, {
+  return new Response(responseBody, {
     headers: {
       'Content-Type': 'text/plain; charset=utf-8',
       'X-Content-Type-Options': 'nosniff',
@@ -266,8 +302,8 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
       try {
         await c.env.DB.prepare(
           `INSERT INTO script_versions (
-            id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, created_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+            id, script_id, version_number, version_label, changelog, filename, r2_key, byte_size, risk_level, audit_verdict, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
           .bind(
             nextVerId,
@@ -279,6 +315,7 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
             nextVerKey,
             entryBytes,
             staticReport.riskLevel,
+            aiAudit.verdict || staticReport.classification,
             now,
           )
           .run();
