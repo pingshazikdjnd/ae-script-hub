@@ -41,6 +41,7 @@ import { createZipArchive } from '../zip.ts';
 
 const SCRIPT_MAX_SOURCE_BYTES = 1024 * 1024;
 const SCRIPTS_MAX_BODY_BYTES = 18 * 1024 * 1024;
+const SCRIPT_PATCH_MAX_BODY_BYTES = 2 * 1024 * 1024;
 const utf8Encoder = new TextEncoder();
 const utf8ByteLength = (str: string) => utf8Encoder.encode(str).byteLength;
 
@@ -825,6 +826,18 @@ scriptsRoutes.post('/', async (c) => {
 });
 
 scriptsRoutes.patch('/:id', async (c) => {
+  try {
+    validateContentLengthHeader(c.req.raw, SCRIPT_PATCH_MAX_BODY_BYTES);
+  } catch (err) {
+    if (err instanceof PayloadTooLargeError) {
+      return c.json({ error: '请求体过大，更新内容不能超过 2MB' }, 413);
+    }
+    if (err instanceof InvalidContentLengthError) {
+      return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
+    }
+    throw err;
+  }
+
   const id = c.req.param('id');
   const token = c.req.header('x-manage-token')?.trim();
   if (!token) return c.json({ error: '缺少作者管理口令 (X-Manage-Token)' }, 401);
@@ -844,12 +857,22 @@ scriptsRoutes.patch('/:id', async (c) => {
     return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
   }
 
+  const ip = getClientIp(c.req.raw);
+  const rl = await checkRateLimit(c.env.DB, ip, 'script_update', 12, 600);
+  if (!rl.allowed) {
+    return c.json(
+      { error: `更新脚本过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
+      429,
+      { 'Retry-After': String(rl.retryAfterSec) },
+    );
+  }
+
   let rawBody: unknown;
   try {
-    rawBody = await readJsonWithLimit(c.req.raw, SCRIPTS_MAX_BODY_BYTES);
+    rawBody = await readJsonWithLimit(c.req.raw, SCRIPT_PATCH_MAX_BODY_BYTES);
   } catch (err) {
     if (err instanceof PayloadTooLargeError) {
-      return c.json({ error: '请求体过大，更新内容不能超过 18MB' }, 413);
+      return c.json({ error: '请求体过大，更新内容不能超过 2MB' }, 413);
     }
     if (err instanceof InvalidContentLengthError) {
       return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
@@ -1032,14 +1055,15 @@ scriptsRoutes.patch('/:id', async (c) => {
     if (assignedVerNum !== null) {
       updateResult = await c.env.DB.prepare(
         `UPDATE scripts
-         SET title = ?, description = ?, r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
+         SET title = COALESCE(?, title), description = COALESCE(?, description),
+             r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
              static_report_json = ?, ai_audit_json = ?, files_json = ?,
              has_script_ui = ?, has_comp_preview = ?, updated_at = ?
          WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
       )
         .bind(
-          nextTitle,
-          nextDesc,
+          parsed.data.title ?? null,
+          parsed.data.description ?? null,
           nextR2Key,
           nextByteSize,
           nextStatus,
@@ -1067,12 +1091,12 @@ scriptsRoutes.patch('/:id', async (c) => {
         .run();
     }
   } catch (err) {
-    await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey);
+    await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey, id);
     throw err;
   }
 
   if (Number(updateResult.meta?.changes ?? 0) === 0) {
-    await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey);
+    await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey, id);
     const latestRow = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
       .bind(id)
       .first<{ status: string }>();
@@ -1113,10 +1137,14 @@ scriptsRoutes.patch('/:id', async (c) => {
 
   await deleteBundleZipCache(c.env.SCRIPTS_BUCKET, id, row.r2_key);
 
+  const persistedMeta = await c.env.DB.prepare('SELECT title, description FROM scripts WHERE id = ?')
+    .bind(id)
+    .first<{ title: string; description: string }>();
+
   const updated: ScriptDetail = {
     ...record,
-    title: nextTitle,
-    description: nextDesc,
+    title: persistedMeta?.title ?? nextTitle,
+    description: persistedMeta?.description ?? nextDesc,
     byteSize: nextByteSize,
     status: nextStatus,
     riskLevel: staticReport.riskLevel,

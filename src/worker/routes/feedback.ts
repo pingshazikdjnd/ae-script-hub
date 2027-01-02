@@ -43,7 +43,7 @@ async function canModerateFeedback(
   scriptRow: DbScriptRow | null,
 ): Promise<boolean> {
   const manageToken = req.headers.get('x-manage-token')?.trim();
-  if (manageToken && scriptRow?.manage_token_hash) {
+  if (manageToken && scriptRow?.manage_token_hash && scriptRow.status !== 'rejected') {
     if (await constantTimeEqual(await sha256Hex(manageToken), scriptRow.manage_token_hash)) {
       return true;
     }
@@ -57,6 +57,16 @@ export const feedbackRoutes = new Hono<{ Bindings: Bindings }>();
 feedbackRoutes.get('/:id/feedback', async (c) => {
   const id = c.req.param('id');
   await ensureSchema(c.env.DB);
+
+  const isSample = SAMPLE_SCRIPTS.some((s) => s.id === id);
+  if (!isSample) {
+    const scriptRow = await c.env.DB.prepare('SELECT id, status FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ id: string; status: string }>();
+    if (!scriptRow || scriptRow.status === 'rejected') {
+      return c.json({ error: '脚本不存在或已被下架' }, 404);
+    }
+  }
 
   const { results } = await c.env.DB.prepare(
     `SELECT * FROM script_feedback

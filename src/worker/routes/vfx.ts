@@ -30,7 +30,13 @@ import {
 const VFX_MAX_BODY_BYTES = 17 * 1024 * 1024;
 const VALID_BLEND_HINTS = new Set<VfxBlendHint>(['screen_add', 'luma_matte', 'alpha', 'normal']);
 const ALLOWED_POSTER_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp']);
+const ALLOWED_VIDEO_MIMES = new Set(['video/mp4', 'video/webm', 'video/quicktime']);
 const MP4_MOV_ATOM_TYPES = new Set(['ftyp', 'wide', 'free', 'moov', 'mdat']);
+
+function getSafeVideoMime(raw: string | null | undefined): string {
+  const normalized = (raw || '').split(';')[0].trim().toLowerCase();
+  return ALLOWED_VIDEO_MIMES.has(normalized) ? normalized : 'video/mp4';
+}
 
 function detectVideoContainer(
   bytes: Uint8Array,
@@ -246,6 +252,7 @@ vfxRoutes.post('/', async (c) => {
 
   const writtenKeys: string[] = [];
   let posterR2Key: string | null = null;
+  let dbAttempted = false;
   try {
     const putVideoOptions: R2PutOptions = {
       httpMetadata: { contentType: mimeType },
@@ -264,6 +271,7 @@ vfxRoutes.post('/', async (c) => {
       writtenKeys.push(posterR2Key);
     }
 
+    dbAttempted = true;
     await c.env.DB.prepare(
       `INSERT INTO vfx_clips (
         id, title, description, author, filename, mime_type, r2_key, poster_r2_key,
@@ -292,7 +300,20 @@ vfxRoutes.post('/', async (c) => {
       )
       .run();
   } catch (err) {
-    await Promise.all(writtenKeys.map((k) => c.env.SCRIPTS_BUCKET.delete(k).catch(() => {})));
+    let canCleanupR2 = true;
+    if (dbAttempted) {
+      try {
+        const delRes = await c.env.DB.prepare('DELETE FROM vfx_clips WHERE id = ?').bind(id).run();
+        if ((delRes as { success?: unknown } | null | undefined)?.success === false) {
+          canCleanupR2 = false;
+        }
+      } catch {
+        canCleanupR2 = false;
+      }
+    }
+    if (canCleanupR2) {
+      await Promise.all(writtenKeys.map((k) => c.env.SCRIPTS_BUCKET.delete(k).catch(() => {})));
+    }
     throw err;
   }
 
@@ -332,6 +353,7 @@ vfxRoutes.get('/:id/video', async (c) => {
     return c.json({ error: '特效短片不存在或已隐藏' }, 404);
   }
 
+  const safeVideoMime = getSafeVideoMime(row.mime_type);
   const rangeHeader = c.req.header('range') ?? null;
   const totalSize = Number(row.byte_size ?? 0);
 
@@ -354,7 +376,9 @@ vfxRoutes.get('/:id/video', async (c) => {
     return new Response(obj.body, {
       status: 206,
       headers: {
-        'Content-Type': row.mime_type || 'video/mp4',
+        'Content-Type': safeVideoMime,
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
         'Accept-Ranges': 'bytes',
         'Content-Range': `bytes ${parsedRange.start}-${parsedRange.end}/${totalSize}`,
         'Content-Length': String(length),
@@ -367,7 +391,9 @@ vfxRoutes.get('/:id/video', async (c) => {
   if (!obj) return c.json({ error: 'R2 视频文件丢失' }, 404);
   return new Response(obj.body, {
     headers: {
-      'Content-Type': row.mime_type || 'video/mp4',
+      'Content-Type': safeVideoMime,
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
       'Accept-Ranges': 'bytes',
       'Content-Length': String(obj.size),
       'Cache-Control': 'public, max-age=86400',
@@ -433,7 +459,8 @@ vfxRoutes.get('/:id/download', async (c) => {
 
   return new Response(obj.body, {
     headers: {
-      'Content-Type': row.mime_type || 'video/mp4',
+      'Content-Type': getSafeVideoMime(row.mime_type),
+      'X-Content-Type-Options': 'nosniff',
       'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(row.filename)}`,
     },
   });

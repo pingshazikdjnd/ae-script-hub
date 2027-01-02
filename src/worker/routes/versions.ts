@@ -14,7 +14,7 @@ import {
   type DbScriptRow,
   type DbScriptVersionRow,
 } from '../db.ts';
-import { constantTimeEqual, sha256Hex } from '../security.ts';
+import { checkRateLimit, constantTimeEqual, getClientIp, sha256Hex } from '../security.ts';
 
 export const versionsRoutes = new Hono<{ Bindings: Bindings }>();
 
@@ -172,6 +172,16 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
     return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
   }
 
+  const ip = getClientIp(c.req.raw);
+  const rl = await checkRateLimit(c.env.DB, ip, 'script_rollback', 12, 600);
+  if (!rl.allowed) {
+    return c.json(
+      { error: `版本回滚过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
+      429,
+      { 'Retry-After': String(rl.retryAfterSec) },
+    );
+  }
+
   const vRow = await c.env.DB.prepare(
     'SELECT * FROM script_versions WHERE id = ? AND script_id = ?',
   )
@@ -310,12 +320,12 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
       )
       .run();
   } catch (err) {
-    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
+    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey, id);
     throw err;
   }
 
   if (Number(updateResult.meta?.changes ?? 0) === 0) {
-    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
+    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey, id);
     const latestRow = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
       .bind(id)
       .first<{ status: string }>();

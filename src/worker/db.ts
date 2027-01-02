@@ -531,7 +531,21 @@ export async function cleanupPendingVersionSnapshot(
   env: Pick<Bindings, 'DB' | 'SCRIPTS_BUCKET'>,
   versionId: string | null | undefined,
   versionKey: string | null | undefined,
+  scriptId?: string | null,
 ): Promise<void> {
+  if (scriptId && versionKey) {
+    try {
+      const liveRow = await env.DB.prepare('SELECT r2_key FROM scripts WHERE id = ?')
+        .bind(scriptId)
+        .first<{ r2_key: string | null }>();
+      if (liveRow?.r2_key === versionKey) {
+        return;
+      }
+    } catch {
+      // Cannot verify whether scripts.r2_key points to this snapshot; preserve both DB & R2
+      return;
+    }
+  }
   let dbDeleteSucceeded = true;
   if (versionId) {
     try {

@@ -2480,4 +2480,239 @@ describe('backend security & data consistency regression suite', () => {
       (h.rawDb.prepare('SELECT COUNT(*) as c FROM script_feedback WHERE script_id = ?').get(scriptRow.id) as { c: number }).c,
     ).toBe(0);
   });
+
+  it('enforces PATCH/rollback rate limits, 2MB PATCH cap, COALESCE title/desc on source PATCH, rejected feedback blocks, ambiguous D1 R2 safety, and VFX video MIME/headers', async () => {
+    const h = createTestHarness();
+
+    // Create a script
+    const createRes = await app.fetch(
+      new Request('https://ae.example.com/api/scripts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.70' },
+        body: JSON.stringify({
+          title: 'Initial Title',
+          description: 'Initial Desc',
+          filename: 'audit_v1.jsx',
+          source: 'var v = 1;',
+        }),
+      }),
+      h.env,
+    );
+    expect(createRes.status).toBe(201);
+    const { script, manageToken } = (await createRes.json()) as {
+      script: { id: string };
+      manageToken: string;
+    };
+
+    // 1. PATCH > 2MB body rejected with 413
+    const oversizePatch = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': String(2 * 1024 * 1024 + 10),
+          'X-Manage-Token': manageToken,
+          'CF-Connecting-IP': '203.0.113.70',
+        },
+        body: '{}',
+      }),
+      h.env,
+    );
+    expect(oversizePatch.status).toBe(413);
+
+    // 2. Source-only PATCH preserves concurrent title/description via COALESCE
+    h.rawDb.prepare('UPDATE scripts SET title = ?, description = ? WHERE id = ?').run('Concurrent Title', 'AI Summary', script.id);
+    const srcOnlyPatch = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Manage-Token': manageToken,
+          'CF-Connecting-IP': '203.0.113.70',
+        },
+        body: JSON.stringify({ source: 'var v = 2;' }),
+      }),
+      h.env,
+    );
+    expect(srcOnlyPatch.status).toBe(200);
+    const srcOnlyJson = (await srcOnlyPatch.json()) as { script: { title: string; description: string } };
+    expect(srcOnlyJson.script.title).toBe('Concurrent Title');
+    expect(srcOnlyJson.script.description).toBe('AI Summary');
+
+    // 3. Ambiguous D1 failure on PATCH UPDATE must NOT delete live R2 object when scripts.r2_key was already committed
+    const r2Before = h.r2Store.size;
+    h.setSqlHook((sql) => {
+      if (sql.includes('UPDATE scripts') && sql.includes('SET title = COALESCE')) {
+        // Simulate D1 committing the update and then throwing a transport error
+        const latestVer = h.rawDb
+          .prepare('SELECT r2_key FROM script_versions WHERE script_id = ? ORDER BY version_number DESC LIMIT 1')
+          .get(script.id) as { r2_key: string };
+        h.rawDb.prepare('UPDATE scripts SET r2_key = ? WHERE id = ?').run(latestVer.r2_key, script.id);
+        throw new Error('simulated ambiguous transport timeout after commit');
+      }
+    });
+    await expect(
+      app.fetch(
+        new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Manage-Token': manageToken,
+            'CF-Connecting-IP': '203.0.113.70',
+          },
+          body: JSON.stringify({ source: 'var v = 3;' }),
+        }),
+        h.env,
+      ),
+    ).resolves.toMatchObject({ status: 500 });
+    h.setSqlHook(null);
+    const liveRowAfterAmbiguous = h.rawDb
+      .prepare('SELECT r2_key FROM scripts WHERE id = ?')
+      .get(script.id) as { r2_key: string };
+    expect(h.r2Store.has(liveRowAfterAmbiguous.r2_key)).toBe(true);
+    expect(h.r2Store.size).toBeGreaterThan(r2Before);
+
+    // 4. PATCH & rollback rate limits kick in after 12 calls per 600s
+    for (let i = 0; i < 11; i++) {
+      const r = await app.fetch(
+        new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Manage-Token': manageToken,
+            'CF-Connecting-IP': '203.0.113.71',
+          },
+          body: JSON.stringify({ title: `Title ${i}` }),
+        }),
+        h.env,
+      );
+      expect(r.status).toBe(200);
+    }
+    const r12 = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Manage-Token': manageToken,
+          'CF-Connecting-IP': '203.0.113.71',
+        },
+        body: JSON.stringify({ title: 'Title 12' }),
+      }),
+      h.env,
+    );
+    expect(r12.status).toBe(200);
+    const r13 = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}`, {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Manage-Token': manageToken,
+          'CF-Connecting-IP': '203.0.113.71',
+        },
+        body: JSON.stringify({ title: 'Title 13' }),
+      }),
+      h.env,
+    );
+    expect(r13.status).toBe(429);
+
+    // Rollback rate limit
+    const v1 = h.rawDb
+      .prepare('SELECT id FROM script_versions WHERE script_id = ? ORDER BY version_number ASC LIMIT 1')
+      .get(script.id) as { id: string };
+    for (let i = 0; i < 12; i++) {
+      const rb = await app.fetch(
+        new Request(`https://ae.example.com/api/scripts/${script.id}/versions/${v1.id}/rollback`, {
+          method: 'POST',
+          headers: { 'X-Manage-Token': manageToken, 'CF-Connecting-IP': '203.0.113.72' },
+        }),
+        h.env,
+      );
+      expect(rb.status).toBe(200);
+    }
+    const rb13 = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/versions/${v1.id}/rollback`, {
+        method: 'POST',
+        headers: { 'X-Manage-Token': manageToken, 'CF-Connecting-IP': '203.0.113.72' },
+      }),
+      h.env,
+    );
+    expect(rb13.status).toBe(429);
+
+    // 5. Rejected script blocks GET /:id/feedback (404) and author moderation (403), while admin can still moderate
+    const fbPost = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.73' },
+        body: JSON.stringify({ content: '测试反馈内容' }),
+      }),
+      h.env,
+    );
+    expect(fbPost.status).toBe(201);
+    const { item: fbItem } = (await fbPost.json()) as { item: { id: string } };
+    h.rawDb.prepare("UPDATE scripts SET status = 'rejected' WHERE id = ?").run(script.id);
+
+    const fbGetRejected = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/feedback`),
+      h.env,
+    );
+    expect(fbGetRejected.status).toBe(404);
+
+    const fbAuthorModRejected = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/feedback/${fbItem.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json', 'X-Manage-Token': manageToken },
+        body: JSON.stringify({ authorReply: '试图在封禁后回复' }),
+      }),
+      h.env,
+    );
+    expect(fbAuthorModRejected.status).toBe(403);
+
+    const fbAdminDelRejected = await app.fetch(
+      new Request(`https://ae.example.com/api/scripts/${script.id}/feedback/${fbItem.id}`, {
+        method: 'DELETE',
+        headers: { 'X-Admin-Key': 'test-admin-secret' },
+      }),
+      h.env,
+    );
+    expect(fbAdminDelRejected.status).toBe(200);
+
+    // 6. VFX GET /:id/video and /:id/download enforce MIME allowlist + nosniff + CSP sandbox
+    const vfxFd = new FormData();
+    vfxFd.append('title', 'Legacy Mime VFX');
+    vfxFd.append('tags', '光效');
+    vfxFd.append('durationSec', '2');
+    vfxFd.append('video', new File([makeMp4Bytes()], 'v.mp4', { type: 'video/mp4' }));
+    const vfxCreateRes = await app.fetch(
+      new Request('https://ae.example.com/api/vfx', {
+        method: 'POST',
+        headers: { 'CF-Connecting-IP': '203.0.113.74' },
+        body: vfxFd,
+      }),
+      h.env,
+    );
+    expect(vfxCreateRes.status).toBe(201);
+    const { clip: vfxClip } = (await vfxCreateRes.json()) as { clip: { id: string } };
+    // Tamper stored legacy mime_type in D1 to a dangerous HTML MIME
+    h.rawDb.prepare("UPDATE vfx_clips SET mime_type = 'text/html' WHERE id = ?").run(vfxClip.id);
+
+    const vidRes = await app.fetch(new Request(`https://ae.example.com/api/vfx/${vfxClip.id}/video`), h.env);
+    expect(vidRes.status).toBe(200);
+    expect(vidRes.headers.get('content-type')).toBe('video/mp4');
+    expect(vidRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(vidRes.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+
+    const vidRangeRes = await app.fetch(
+      new Request(`https://ae.example.com/api/vfx/${vfxClip.id}/video`, { headers: { Range: 'bytes=0-3' } }),
+      h.env,
+    );
+    expect(vidRangeRes.status).toBe(206);
+    expect(vidRangeRes.headers.get('content-type')).toBe('video/mp4');
+    expect(vidRangeRes.headers.get('x-content-type-options')).toBe('nosniff');
+    expect(vidRangeRes.headers.get('content-security-policy')).toBe("default-src 'none'; sandbox");
+
+    const vidDlRes = await app.fetch(new Request(`https://ae.example.com/api/vfx/${vfxClip.id}/download`), h.env);
+    expect(vidDlRes.status).toBe(200);
+    expect(vidDlRes.headers.get('content-type')).toBe('video/mp4');
+    expect(vidDlRes.headers.get('x-content-type-options')).toBe('nosniff');
+  });
 });

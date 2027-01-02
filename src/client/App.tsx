@@ -288,27 +288,42 @@ export const App: React.FC = () => {
     let disposed = false;
     const targetId = activeScript.id;
     const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const timer = setInterval(async () => {
-      try {
-        const res = await fetch(`/api/scripts/${encodeURIComponent(targetId)}`, {
-          signal: controller.signal,
-        });
-        if (!res.ok || disposed || activeScriptIdRef.current !== targetId) return;
-        const data = (await res.json()) as { script: ScriptDetail };
-        if (disposed || activeScriptIdRef.current !== targetId) return;
-        if (data.script.status !== 'auditing') {
-          activeScriptIdRef.current = data.script.id;
-          setActiveScript(data.script);
-          void fetchScriptsList();
+    const scheduleNext = () => {
+      if (disposed) return;
+      timer = setTimeout(async () => {
+        try {
+          const res = await fetch(`/api/scripts/${encodeURIComponent(targetId)}`, {
+            signal: controller.signal,
+          });
+          if (disposed || activeScriptIdRef.current !== targetId) return;
+          if (res.status === 404 || res.status === 410) {
+            return;
+          }
+          if (!res.ok) {
+            scheduleNext();
+            return;
+          }
+          const data = (await res.json()) as { script: ScriptDetail };
+          if (disposed || activeScriptIdRef.current !== targetId) return;
+          if (data.script.status !== 'auditing') {
+            activeScriptIdRef.current = data.script.id;
+            setActiveScript(data.script);
+            void fetchScriptsList();
+            return;
+          }
+        } catch {
+          if (disposed) return;
         }
-      } catch {
-        // Retry next tick unless cancelled
-      }
-    }, 1500);
+        scheduleNext();
+      }, 1500);
+    };
+
+    scheduleNext();
     return () => {
       disposed = true;
-      clearInterval(timer);
+      if (timer !== null) clearTimeout(timer);
       controller.abort();
     };
   }, [activeScript.id, activeScript.status, activeScript.isSample, fetchScriptsList]);
@@ -489,11 +504,14 @@ export const App: React.FC = () => {
   };
 
   const handleAuthorUpdated = (updated: ScriptDetail) => {
-    activeScriptIdRef.current = updated.id;
+    setScripts((prev) => prev.map((s) => (s.id === updated.id ? { ...s, ...updated } : s)));
+    if (activeScriptIdRef.current !== updated.id) return;
+    reauditSeqRef.current++;
+    setReauditing(false);
+    setReauditError(null);
     setActiveScript(updated);
     setEditorSource(updated.source);
     setIsDirty(false);
-    setScripts((prev) => prev.map((s) => (s.id === updated.id ? { ...s, ...updated } : s)));
     void executeSource(updated.source);
   };
 

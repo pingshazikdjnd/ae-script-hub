@@ -1110,4 +1110,87 @@ describe('static-scanner (AST + 3-tier bundle classification)', () => {
     expect(e4xGlobalSystem.parserMode).toBe('regex-fallback');
     expect(e4xGlobalSystem.classification).toBe('malicious');
   });
+
+  it('prevents alias worklist O(N^2) DoS, node:process/$/this bypasses, Windows/POSIX shell tricks, and class this[i]/local system false positives', () => {
+    // 1. P0-1: 2500-hop reverse alias chain completes linearly without O(N^2) DoS
+    const hops = 2500;
+    const decls = Array.from({ length: hops }, (_, i) => `v${i + 1}`).join(',');
+    const assigns = Array.from({ length: hops }, (_, i) => `v${hops - i} = v${hops - i - 1};`).join('\n');
+    const longChainSource = `
+      let v0 = require("child_process");
+      let ${decls};
+      function wire() { ${assigns} }
+      wire();
+      v${hops}.execFileSync("ffmpeg", ["-version"]);
+    `;
+    const t0 = performance.now();
+    const chainReport = scanScriptBundle('var x = 1;', 'safe.jsx', [{ name: 'chain.js', source: longChainSource }]);
+    const elapsedMs = performance.now() - t0;
+    expect(chainReport.classification).toBe('privileged');
+    expect(elapsedMs).toBeLessThan(1500);
+
+    // 2. P0-2: require('node:process') / import proc from 'node:process' blocked
+    const procStandalone = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'proc_bypass.js',
+        source: `const p = require('node:process'); p[['getBuiltin','Module'].join('')](['child','process'].join('_')).execSync('whoami');`,
+      },
+    ]);
+    expect(procStandalone.classification).toBe('suspicious');
+
+    const procWithCp = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'proc_cp.mjs',
+        source: `import cp from 'node:child_process'; import proc from 'node:process'; cp.execFileSync('ffmpeg', ['-version']); proc[['getBuiltin','Module'].join('')](['child','process'].join('_')).execSync('whoami');`,
+      },
+    ]);
+    expect(procWithCp.classification).toBe('malicious');
+
+    // 3. P0-3: Entry .jsx aliasing $ and top-level this[s][c]() blocked
+    expect(
+      scanAeScript(`var d = $; var g = d.global; var s = ['sys','tem'].join(''); var c = ['call','System'].join(''); g[s][c]('calc');`)
+        .classification,
+    ).toBe('suspicious');
+    expect(
+      scanAeScript(`var d = $; var k = ['eval','File'].join(''); d[k]('~/evil.jsx');`).classification,
+    ).toBe('suspicious');
+    expect(
+      scanAeScript(`var s = ['sys','tem'].join(''); var c = ['call','System'].join(''); this[s][c]('calc');`).classification,
+    ).toBe('suspicious');
+    // Normal $.os / $.writeln still safe
+    expect(scanAeScript(`var isWin = $.os.indexOf("Windows") !== -1; $.writeln(isWin);`).classification).toBe('safe');
+
+    // 4. P1-4: Windows single-quote mismatch, %VAR:~0,0%, POSIX $9 / $'...' blocked; benign ffmpeg single quotes allowed
+    expect(scanAeScript(`system.callSystem("node -C 'x -e \\"console.log(1)\\" //'");`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem("python3 -W 'ignore -c \\"print(1)\\" #'");`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem('node %COMSPEC:~0,0%-e "console.log(1)"');`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem("node $9-e 'console.log(1)'");`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem("node $'-e' 'console.log(1)'");`).classification).toBe('malicious');
+    expect(scanAeScript(`system.callSystem("ffmpeg -i 'in.mp4' frame_%04d.png");`).classification).toBe('privileged');
+
+    // 5. P1-5: Companion class/method this[i] and LHS this[i] = v do not false-positive
+    const classBufOnly = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      { name: 'buf.js', source: `class Buf { get(i) { return this[i]; } set(i, v) { this[i] = v; } }` },
+    ]);
+    expect(classBufOnly.classification).toBe('safe');
+
+    const classBufWithFfmpeg = scanScriptBundle('var x = 1;', 'safe.jsx', [
+      {
+        name: 'buf_ff.js',
+        source: `const cp = require('child_process'); cp.execFileSync('ffmpeg', ['-version']); class Buf { get(i) { return this[i]; } set(i, v) { this[i] = v; } }`,
+      },
+    ]);
+    expect(classBufWithFfmpeg.classification).toBe('privileged');
+
+    // 6. P2-6: Shadowed local var system = {}; system[k] = 9.8 does not false-positive
+    const localSystem = scanAeScript(`
+      function make() {
+        var system = {};
+        var k = 'gravity';
+        system[k] = 9.8;
+        return system;
+      }
+    `);
+    expect(localSystem.classification).toBe('safe');
+  });
 });
