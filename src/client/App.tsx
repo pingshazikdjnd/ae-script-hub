@@ -10,6 +10,7 @@ import type {
   UIEventPayload,
   VfxClipRecord,
   VirtualAssetsInput,
+  VirtualVideoAssetMeta,
 } from '../shared/types.ts';
 import { AeSandboxClient } from './sandbox/sandbox-client.ts';
 import { ScriptUIRenderer } from './components/ScriptUIRenderer.tsx';
@@ -51,6 +52,41 @@ import {
 
 type InspectorTab = 'code' | 'security' | 'versions' | 'feedback' | 'console';
 
+function mergeVirtualAssets(
+  bundled: VirtualAssetsInput,
+  user: VirtualAssetsInput,
+): VirtualAssetsInput {
+  const merged: VirtualAssetsInput = { ...bundled };
+  if (user.coverDataUrl) {
+    merged.coverDataUrl = user.coverDataUrl;
+    merged.coverName = user.coverName;
+    merged.coverWidth = user.coverWidth;
+    merged.coverHeight = user.coverHeight;
+  }
+  if (user.lrcText) {
+    merged.lrcText = user.lrcText;
+    merged.lrcName = user.lrcName;
+  }
+  if (user.audioName) {
+    merged.audioName = user.audioName;
+    merged.audioDuration = user.audioDuration;
+  }
+  if (user.videoUrl) {
+    merged.videoUrl = user.videoUrl;
+    merged.videoName = user.videoName;
+    merged.videoWidth = user.videoWidth;
+    merged.videoHeight = user.videoHeight;
+    merged.videoDuration = user.videoDuration;
+  }
+  if (bundled.videos || user.videos) {
+    merged.videos = {
+      ...(bundled.videos ?? {}),
+      ...(user.videos ?? {}),
+    };
+  }
+  return merged;
+}
+
 export const App: React.FC = () => {
   const [scripts, setScripts] = useState<ScriptRecord[]>(
     SAMPLE_SCRIPTS.map(({ source: _s, ...rest }) => rest),
@@ -65,6 +101,7 @@ export const App: React.FC = () => {
   const [running, setRunning] = useState(false);
   const [reauditing, setReauditing] = useState(false);
   const [reauditError, setReauditError] = useState<string | null>(null);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>('code');
   const [searchQuery, setSearchQuery] = useState('');
   const [sidebarFilter, setSidebarFilter] = useState<SidebarFilter>('all');
@@ -100,44 +137,83 @@ export const App: React.FC = () => {
   const [jumpRequest, setJumpRequest] = useState<JumpRequest | null>(null);
   const [copiedLink, setCopiedLink] = useState(false);
 
-  const [virtualAssets, setVirtualAssets] = useState<VirtualAssetsInput>({});
+  const [userAssets, setUserAssets] = useState<VirtualAssetsInput>({});
+  const [bundledAssets, setBundledAssets] = useState<VirtualAssetsInput>({});
   const [audioObjectUrl, setAudioObjectUrl] = useState<string | null>(null);
-  const virtualAssetsRef = useRef<VirtualAssetsInput>({});
-  virtualAssetsRef.current = virtualAssets;
+  const userAssetsRef = useRef<VirtualAssetsInput>({});
+  userAssetsRef.current = userAssets;
+  const bundledAssetsRef = useRef<VirtualAssetsInput>({});
+  bundledAssetsRef.current = bundledAssets;
+  const effectiveVirtualAssets = useMemo(
+    () => mergeVirtualAssets(bundledAssets, userAssets),
+    [bundledAssets, userAssets],
+  );
+  const effectiveVirtualAssetsRef = useRef<VirtualAssetsInput>(effectiveVirtualAssets);
+  effectiveVirtualAssetsRef.current = effectiveVirtualAssets;
+  const ownedBlobUrlsRef = useRef<Set<string>>(new Set());
+  const audioObjectUrlRef = useRef<string | null>(null);
+  audioObjectUrlRef.current = audioObjectUrl;
+
+  const isStudioActive = !embedScriptId && !isAdminRoute && !isVfxRoute;
+  const isStudioActiveRef = useRef(isStudioActive);
+  isStudioActiveRef.current = isStudioActive;
+  const editorSourceRef = useRef(editorSource);
+  editorSourceRef.current = editorSource;
+  const pendingOpenScriptIdRef = useRef<string | null>(null);
 
   const sandboxRef = useRef<AeSandboxClient | null>(null);
   const mountedRef = useRef(true);
   const activeScriptIdRef = useRef<string>(SAMPLE_SCRIPTS[0].id);
   const reauditSeqRef = useRef(0);
+  const loadSeqRef = useRef(0);
+  const loadAbortRef = useRef<AbortController | null>(null);
+  const runSeqRef = useRef(0);
+  const hasSnapshotRef = useRef(false);
+
+  const revokeOwnedVideoBlobs = useCallback((keepUrls?: Set<string>): Set<string> => {
+    const revoked = new Set<string>();
+    for (const url of Array.from(ownedBlobUrlsRef.current)) {
+      if (!keepUrls || !keepUrls.has(url)) {
+        URL.revokeObjectURL(url);
+        ownedBlobUrlsRef.current.delete(url);
+        revoked.add(url);
+      }
+    }
+    return revoked;
+  }, []);
 
   useEffect(() => {
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+      for (const url of Array.from(ownedBlobUrlsRef.current)) {
+        URL.revokeObjectURL(url);
+      }
+      ownedBlobUrlsRef.current.clear();
+      if (audioObjectUrlRef.current) {
+        URL.revokeObjectURL(audioObjectUrlRef.current);
+        audioObjectUrlRef.current = null;
+      }
     };
   }, []);
 
   useEffect(() => {
-    if (embedScriptId) return;
+    if (!isStudioActive) return;
     const client = new AeSandboxClient();
     sandboxRef.current = client;
     return () => {
       client.dispose();
       sandboxRef.current = null;
     };
-  }, [embedScriptId]);
-
-  useEffect(() => {
-    return () => {
-      if (audioObjectUrl) URL.revokeObjectURL(audioObjectUrl);
-    };
-  }, [audioObjectUrl]);
+  }, [isStudioActive]);
 
   const fetchScriptsList = useCallback(async () => {
     try {
       const res = await fetch('/api/scripts');
       if (!res.ok) return;
-      const data = (await res.json()) as { scripts: ScriptRecord[] };
+      const data = (await res.json().catch(() => ({}))) as { scripts?: ScriptRecord[] };
       if (Array.isArray(data.scripts) && data.scripts.length > 0) setScripts(data.scripts);
     } catch {
       // Keep built-in samples if API is unavailable
@@ -145,8 +221,12 @@ export const App: React.FC = () => {
   }, []);
 
   useEffect(() => {
-    if (embedScriptId) return;
+    if (!isStudioActive) return;
     void fetchScriptsList();
+  }, [isStudioActive, fetchScriptsList]);
+
+  useEffect(() => {
+    if (embedScriptId || isAdminRoute) return;
     fetch('/api/health')
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
@@ -160,22 +240,38 @@ export const App: React.FC = () => {
         if (cfg?.turnstileSiteKey) setTurnstileSiteKey(cfg.turnstileSiteKey);
       })
       .catch(() => {});
-  }, [embedScriptId, fetchScriptsList]);
+  }, [embedScriptId, isAdminRoute]);
 
   const executeSource = useCallback(async (source: string, assetsOverride?: VirtualAssetsInput) => {
     if (!sandboxRef.current) return;
+    const runSeq = ++runSeqRef.current;
     setRunning(true);
-    const snap = await sandboxRef.current.run(source, assetsOverride ?? virtualAssetsRef.current);
-    setSnapshot(snap);
-    setRunning(false);
+    try {
+      const snap = await sandboxRef.current.run(
+        source,
+        assetsOverride ?? effectiveVirtualAssetsRef.current,
+      );
+      if (!mountedRef.current || runSeq !== runSeqRef.current || snap.cancelled) return;
+      hasSnapshotRef.current = true;
+      setSnapshot(snap);
+    } finally {
+      if (mountedRef.current && runSeq === runSeqRef.current) {
+        setRunning(false);
+      }
+    }
   }, []);
 
   const loadScriptById = useCallback(
     async (id: string, syncUrl = true) => {
+      const seq = ++loadSeqRef.current;
+      loadAbortRef.current?.abort();
+      loadAbortRef.current = null;
+
       reauditSeqRef.current++;
       setReauditing(false);
       setSelectedId(id);
       setReauditError(null);
+      setLoadError(null);
       if (syncUrl && typeof window !== 'undefined') {
         const targetPath = `/s/${encodeURIComponent(id)}`;
         if (window.location.pathname !== targetPath) {
@@ -186,79 +282,126 @@ export const App: React.FC = () => {
       const localSample = SAMPLE_SCRIPTS.find((s) => s.id === id);
       if (localSample) {
         activeScriptIdRef.current = localSample.id;
+        bundledAssetsRef.current = {};
+        setBundledAssets({});
+        const nextEffective = mergeVirtualAssets({}, userAssetsRef.current);
+        effectiveVirtualAssetsRef.current = nextEffective;
         setActiveScript(localSample);
         setEditorSource(localSample.source);
+        editorSourceRef.current = localSample.source;
         setActiveCodeFile(localSample.filename);
         setIsDirty(false);
-        void executeSource(localSample.source);
+        void executeSource(localSample.source, nextEffective);
         return;
       }
 
+      const controller = new AbortController();
+      loadAbortRef.current = controller;
+
       try {
-        const res = await fetch(`/api/scripts/${encodeURIComponent(id)}`);
-        if (!res.ok) return;
-        const data = (await res.json()) as { script: ScriptDetail };
+        const res = await fetch(`/api/scripts/${encodeURIComponent(id)}`, {
+          signal: controller.signal,
+        });
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        if (!res.ok) {
+          const errBody = (await res.json().catch(() => ({}))) as { error?: string };
+          if (!mountedRef.current || seq !== loadSeqRef.current) return;
+          setLoadError(
+            res.status === 404
+              ? '请求的脚本不存在或已被下架，已为您回退至默认示例脚本。'
+              : errBody.error || `加载脚本失败 (${res.status})`,
+          );
+          if (!hasSnapshotRef.current) {
+            const fallback =
+              SAMPLE_SCRIPTS.find((s) => s.id === activeScriptIdRef.current) ?? SAMPLE_SCRIPTS[0];
+            activeScriptIdRef.current = fallback.id;
+            bundledAssetsRef.current = {};
+            setBundledAssets({});
+            const nextEffective = mergeVirtualAssets({}, userAssetsRef.current);
+            effectiveVirtualAssetsRef.current = nextEffective;
+            setSelectedId(fallback.id);
+            setActiveScript(fallback);
+            setEditorSource(fallback.source);
+            editorSourceRef.current = fallback.source;
+            setActiveCodeFile(fallback.filename);
+            setIsDirty(false);
+            void executeSource(fallback.source, nextEffective);
+          } else {
+            setSelectedId(activeScriptIdRef.current);
+          }
+          return;
+        }
+        const data = (await res.json().catch(() => ({}))) as { script?: ScriptDetail };
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        if (!data.script) {
+          setLoadError('脚本响应数据无效，请稍后重试。');
+          setSelectedId(activeScriptIdRef.current);
+          return;
+        }
         activeScriptIdRef.current = data.script.id;
+        bundledAssetsRef.current = {};
+        setBundledAssets({});
         setActiveScript(data.script);
         setEditorSource(data.script.source);
+        editorSourceRef.current = data.script.source;
         setActiveCodeFile(data.script.filename);
         setIsDirty(false);
 
         const bundled = await loadBundledPreviewAssets(data.script);
-        const mergedAssets: VirtualAssetsInput = {
-          ...bundled,
-          ...(virtualAssetsRef.current.coverDataUrl
-            ? {
-                coverDataUrl: virtualAssetsRef.current.coverDataUrl,
-                coverName: virtualAssetsRef.current.coverName,
-                coverWidth: virtualAssetsRef.current.coverWidth,
-                coverHeight: virtualAssetsRef.current.coverHeight,
-              }
-            : {}),
-          ...(virtualAssetsRef.current.lrcText
-            ? {
-                lrcText: virtualAssetsRef.current.lrcText,
-                lrcName: virtualAssetsRef.current.lrcName,
-              }
-            : {}),
-          ...(virtualAssetsRef.current.audioName
-            ? {
-                audioName: virtualAssetsRef.current.audioName,
-                audioDuration: virtualAssetsRef.current.audioDuration,
-              }
-            : {}),
-          ...(virtualAssetsRef.current.videoUrl?.startsWith('blob:')
-            ? {
-                videoUrl: virtualAssetsRef.current.videoUrl,
-                videoName: virtualAssetsRef.current.videoName,
-                videoWidth: virtualAssetsRef.current.videoWidth,
-                videoHeight: virtualAssetsRef.current.videoHeight,
-                videoDuration: virtualAssetsRef.current.videoDuration,
-                videos: {
-                  ...(bundled.videos ?? {}),
-                  ...(virtualAssetsRef.current.videos ?? {}),
-                },
-              }
-            : {}),
-        };
-        if (bundled.coverDataUrl || bundled.lrcText || bundled.videoUrl) setVirtualAssets(mergedAssets);
+        if (!mountedRef.current || seq !== loadSeqRef.current) return;
+        bundledAssetsRef.current = bundled;
+        setBundledAssets(bundled);
+        const mergedAssets = mergeVirtualAssets(bundled, userAssetsRef.current);
+        effectiveVirtualAssetsRef.current = mergedAssets;
         void executeSource(data.script.source, mergedAssets);
-      } catch {
-        // Ignore transient fetch errors
+      } catch (err) {
+        if (
+          controller.signal.aborted ||
+          (err instanceof Error && err.name === 'AbortError') ||
+          !mountedRef.current ||
+          seq !== loadSeqRef.current
+        ) {
+          return;
+        }
+        setLoadError('加载脚本时发生网络异常，请稍后重试。');
+        if (!hasSnapshotRef.current) {
+          const fallback =
+            SAMPLE_SCRIPTS.find((s) => s.id === activeScriptIdRef.current) ?? SAMPLE_SCRIPTS[0];
+          activeScriptIdRef.current = fallback.id;
+          bundledAssetsRef.current = {};
+          setBundledAssets({});
+          const nextEffective = mergeVirtualAssets({}, userAssetsRef.current);
+          effectiveVirtualAssetsRef.current = nextEffective;
+          setSelectedId(fallback.id);
+          setActiveScript(fallback);
+          setEditorSource(fallback.source);
+          editorSourceRef.current = fallback.source;
+          setActiveCodeFile(fallback.filename);
+          setIsDirty(false);
+          void executeSource(fallback.source, nextEffective);
+        } else {
+          setSelectedId(activeScriptIdRef.current);
+        }
+      } finally {
+        if (loadAbortRef.current === controller) {
+          loadAbortRef.current = null;
+        }
       }
     },
     [executeSource],
   );
 
   useEffect(() => {
-    if (embedScriptId) return;
-    const deepId = parseScriptIdFromPath(window.location.pathname);
-    if (deepId) {
+    if (!isStudioActive) return;
+    const pendingId = pendingOpenScriptIdRef.current;
+    pendingOpenScriptIdRef.current = null;
+    const deepId = pendingId ?? parseScriptIdFromPath(window.location.pathname);
+    if (deepId && (deepId !== activeScriptIdRef.current || !hasSnapshotRef.current)) {
       void loadScriptById(deepId, false);
     } else {
-      void executeSource(SAMPLE_SCRIPTS[0].source);
+      void executeSource(editorSourceRef.current, effectiveVirtualAssetsRef.current);
     }
-  }, [embedScriptId, executeSource, loadScriptById]);
+  }, [isStudioActive, executeSource, loadScriptById]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -276,8 +419,10 @@ export const App: React.FC = () => {
         return;
       }
       setIsVfxRoute(false);
-      const id = parseScriptIdFromPath(window.location.pathname);
-      void loadScriptById(id || SAMPLE_SCRIPTS[0].id, false);
+      if (isStudioActiveRef.current) {
+        const id = parseScriptIdFromPath(window.location.pathname);
+        void loadScriptById(id || SAMPLE_SCRIPTS[0].id, false);
+      }
     };
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
@@ -332,7 +477,17 @@ export const App: React.FC = () => {
 
   const handleUiEvent = useCallback(async (event: UIEventPayload) => {
     if (!sandboxRef.current) return;
-    setSnapshot(await sandboxRef.current.sendUiEvent(event));
+    const runSeq = ++runSeqRef.current;
+    try {
+      const snap = await sandboxRef.current.sendUiEvent(event);
+      if (!mountedRef.current || runSeq !== runSeqRef.current || snap.cancelled) return;
+      hasSnapshotRef.current = true;
+      setSnapshot(snap);
+    } finally {
+      if (mountedRef.current && runSeq === runSeqRef.current) {
+        setRunning(false);
+      }
+    }
   }, []);
 
   const handleReaudit = useCallback(async () => {
@@ -479,6 +634,9 @@ export const App: React.FC = () => {
   }, [activeScript.id]);
 
   const handleUploaded = async (created: ScriptDetail, manageToken?: string) => {
+    const seq = ++loadSeqRef.current;
+    loadAbortRef.current?.abort();
+    loadAbortRef.current = null;
     reauditSeqRef.current++;
     setReauditing(false);
     setScripts((prev) => [created, ...prev.filter((x) => x.id !== created.id)]);
@@ -486,10 +644,14 @@ export const App: React.FC = () => {
     activeScriptIdRef.current = created.id;
     setActiveScript(created);
     setEditorSource(created.source);
+    editorSourceRef.current = created.source;
     setActiveCodeFile(created.filename);
     setIsDirty(false);
     setReauditError(null);
+    setLoadError(null);
     setInspectorTab('security');
+    bundledAssetsRef.current = {};
+    setBundledAssets({});
     if (manageToken) {
       saveLocalManageToken(created.id, manageToken);
       setFreshManageToken({ scriptId: created.id, title: created.title, token: manageToken });
@@ -497,12 +659,12 @@ export const App: React.FC = () => {
     }
     window.history.pushState(null, '', `/s/${encodeURIComponent(created.id)}`);
     const bundled = await loadBundledPreviewAssets(created);
-    if (bundled.coverDataUrl || bundled.lrcText || bundled.videoUrl) {
-      setVirtualAssets(bundled);
-      void executeSource(created.source, bundled);
-    } else {
-      void executeSource(created.source);
-    }
+    if (!mountedRef.current || seq !== loadSeqRef.current) return;
+    bundledAssetsRef.current = bundled;
+    setBundledAssets(bundled);
+    const mergedAssets = mergeVirtualAssets(bundled, userAssetsRef.current);
+    effectiveVirtualAssetsRef.current = mergedAssets;
+    void executeSource(created.source, mergedAssets);
   };
 
   const handleAuthorUpdated = (updated: ScriptDetail) => {
@@ -547,58 +709,96 @@ export const App: React.FC = () => {
     [activeScript.filename, activeScript.companionSources],
   );
 
-  const handleVirtualAssetsChange = (next: VirtualAssetsInput, nextAudioUrl?: string | null) => {
-    const prevVideoUrl = virtualAssetsRef.current.videoUrl;
-    if (prevVideoUrl && prevVideoUrl.startsWith('blob:') && prevVideoUrl !== next.videoUrl) {
-      URL.revokeObjectURL(prevVideoUrl);
+  const handleVirtualAssetsChange = (
+    patch: Partial<VirtualAssetsInput>,
+    nextAudioUrl?: string | null,
+  ) => {
+    const prev = userAssetsRef.current;
+    const nextUser: VirtualAssetsInput = { ...prev, ...patch };
+
+    if (patch.videoUrl !== undefined || patch.videos !== undefined) {
+      const keepBlobs = new Set<string>();
+      if (patch.videoUrl?.startsWith('blob:')) keepBlobs.add(patch.videoUrl);
+      if (patch.videos) {
+        for (const v of Object.values(patch.videos)) {
+          if (v.url.startsWith('blob:')) keepBlobs.add(v.url);
+        }
+      }
+      for (const u of keepBlobs) ownedBlobUrlsRef.current.add(u);
+      const revoked = revokeOwnedVideoBlobs(keepBlobs);
+      const nextVideos: Record<string, VirtualVideoAssetMeta> = {};
+      for (const [k, v] of Object.entries(prev.videos ?? {})) {
+        if (!revoked.has(v.url)) nextVideos[k] = v;
+      }
+      for (const [k, v] of Object.entries(patch.videos ?? {})) {
+        if (!revoked.has(v.url)) nextVideos[k] = v;
+      }
+      nextUser.videos = Object.keys(nextVideos).length > 0 ? nextVideos : undefined;
     }
-    setVirtualAssets(next);
+
+    userAssetsRef.current = nextUser;
+    setUserAssets(nextUser);
+    const nextEffective = mergeVirtualAssets(bundledAssetsRef.current, nextUser);
+    effectiveVirtualAssetsRef.current = nextEffective;
+
     if (nextAudioUrl !== undefined) {
-      setAudioObjectUrl((prev) => {
-        if (prev && prev !== nextAudioUrl) URL.revokeObjectURL(prev);
-        return nextAudioUrl;
-      });
+      if (audioObjectUrlRef.current && audioObjectUrlRef.current !== nextAudioUrl) {
+        URL.revokeObjectURL(audioObjectUrlRef.current);
+      }
+      audioObjectUrlRef.current = nextAudioUrl;
+      setAudioObjectUrl(nextAudioUrl);
     }
-    void executeSource(editorSource, next);
+    void executeSource(editorSource, nextEffective);
   };
 
   const handleVirtualAssetsReset = () => {
-    const prevVideoUrl = virtualAssetsRef.current.videoUrl;
-    if (prevVideoUrl && prevVideoUrl.startsWith('blob:')) {
-      URL.revokeObjectURL(prevVideoUrl);
+    revokeOwnedVideoBlobs();
+    userAssetsRef.current = {};
+    setUserAssets({});
+    if (audioObjectUrlRef.current) {
+      URL.revokeObjectURL(audioObjectUrlRef.current);
+      audioObjectUrlRef.current = null;
     }
-    setVirtualAssets({});
-    setAudioObjectUrl((prev) => {
-      if (prev) URL.revokeObjectURL(prev);
-      return null;
-    });
-    void executeSource(editorSource, {});
+    setAudioObjectUrl(null);
+    const nextEffective = mergeVirtualAssets(bundledAssetsRef.current, {});
+    effectiveVirtualAssetsRef.current = nextEffective;
+    void executeSource(editorSource, nextEffective);
   };
 
   const handleUseVfxInSandbox = (clip: VfxClipRecord) => {
     const videoUrl = `/api/vfx/${encodeURIComponent(clip.id)}/video`;
-    const nextAssets: VirtualAssetsInput = {
-      ...virtualAssetsRef.current,
+    const revoked = revokeOwnedVideoBlobs();
+    const prev = userAssetsRef.current;
+    const nextVideos: Record<string, VirtualVideoAssetMeta> = {};
+    for (const [k, v] of Object.entries(prev.videos ?? {})) {
+      if (!revoked.has(v.url)) nextVideos[k] = v;
+    }
+    nextVideos[clip.filename] = {
+      url: videoUrl,
+      name: clip.title,
+      width: clip.width,
+      height: clip.height,
+      duration: clip.durationSec,
+    };
+    const nextUser: VirtualAssetsInput = {
+      ...prev,
       videoUrl,
       videoName: `${clip.title} (短片库)`,
       videoWidth: clip.width,
       videoHeight: clip.height,
       videoDuration: clip.durationSec,
-      videos: {
-        ...(virtualAssetsRef.current.videos ?? {}),
-        [clip.filename]: {
-          url: videoUrl,
-          name: clip.title,
-          width: clip.width,
-          height: clip.height,
-          duration: clip.durationSec,
-        },
-      },
+      videos: nextVideos,
     };
-    setVirtualAssets(nextAssets);
-    setIsVfxRoute(false);
+    userAssetsRef.current = nextUser;
+    setUserAssets(nextUser);
+    const nextEffective = mergeVirtualAssets(bundledAssetsRef.current, nextUser);
+    effectiveVirtualAssetsRef.current = nextEffective;
     window.history.pushState(null, '', `/s/${encodeURIComponent(activeScript.id)}`);
-    void executeSource(editorSource, nextAssets);
+    if (isVfxRoute) {
+      setIsVfxRoute(false);
+    } else {
+      void executeSource(editorSource, nextEffective);
+    }
   };
 
   const highlightedLinesForActiveFile = useMemo<HighlightedLine[]>(() => {
@@ -620,13 +820,18 @@ export const App: React.FC = () => {
     return (
       <AdminDashboard
         onBackToStudio={(openScriptId) => {
-          setIsAdminRoute(false);
-          void fetchScriptsList();
           if (openScriptId) {
-            void loadScriptById(openScriptId, true);
-          } else {
-            window.history.pushState(null, '', `/s/${encodeURIComponent(activeScript.id)}`);
+            pendingOpenScriptIdRef.current = openScriptId;
           }
+          if (typeof window !== 'undefined') {
+            const nextPath = openScriptId
+              ? `/s/${encodeURIComponent(openScriptId)}`
+              : hasSnapshotRef.current
+                ? `/s/${encodeURIComponent(activeScript.id)}`
+                : '/';
+            window.history.pushState(null, '', nextPath);
+          }
+          setIsAdminRoute(false);
         }}
       />
     );
@@ -688,6 +893,19 @@ export const App: React.FC = () => {
             />
           )}
 
+          {loadError && (
+            <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 flex items-center justify-between gap-2">
+              <span>{loadError}</span>
+              <button
+                type="button"
+                onClick={() => setLoadError(null)}
+                className="text-rose-200/80 hover:text-rose-100 underline shrink-0 cursor-pointer"
+              >
+                关闭
+              </button>
+            </div>
+          )}
+
           <ScriptActionHeader
             script={activeScript}
             activeTier={activeTier}
@@ -737,7 +955,13 @@ export const App: React.FC = () => {
                 )}
               </div>
               <VirtualAssetsBar
-                assets={virtualAssets}
+                assets={effectiveVirtualAssets}
+                hasCustom={Boolean(
+                  userAssets.coverDataUrl ||
+                    userAssets.lrcText ||
+                    userAssets.audioName ||
+                    userAssets.videoUrl,
+                )}
                 onChange={handleVirtualAssetsChange}
                 onReset={handleVirtualAssetsReset}
               />
@@ -876,16 +1100,18 @@ export const App: React.FC = () => {
 
                   {isViewingEntryFile ? (
                     <CodeEditor
+                      key={`${activeScript.id}:${activeCodeFile}`}
                       value={editorSource}
                       onChange={(next) => {
                         setEditorSource(next);
-                        setIsDirty(true);
+                        setIsDirty(next !== activeScript.source);
                       }}
                       highlightedLines={highlightedLinesForActiveFile}
                       jumpRequest={jumpRequest}
                     />
                   ) : (
                     <CodeEditor
+                      key={`${activeScript.id}:${activeCodeFile}`}
                       value={activeScript.companionSources?.[activeCodeFile] ?? ''}
                       readOnly
                       highlightedLines={highlightedLinesForActiveFile}

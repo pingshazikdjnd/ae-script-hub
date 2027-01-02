@@ -28,15 +28,60 @@ function crc32(bytes: Uint8Array): number {
   return (c ^ 0xffffffff) >>> 0;
 }
 
+const MAX_UINT16 = 0xffff;
+const MAX_UINT32 = 0xffffffff;
+// Valid DOS minimum date: 1980-01-01 ((0 << 9) | (1 << 5) | 1)
+const DOS_MIN_DATE = 0x0021;
+
+function validateZipEntryName(name: string): void {
+  if (!name) {
+    throw new Error('ZIP entry name must not be empty');
+  }
+  if (name.includes('\0')) {
+    throw new Error('ZIP entry name must not contain NUL bytes');
+  }
+  if (name.includes('\\')) {
+    throw new Error('ZIP entry name must not contain backslashes');
+  }
+  if (name.startsWith('/')) {
+    throw new Error('ZIP entry name must not start with "/"');
+  }
+  const segments = name.split('/');
+  if (segments.some((seg) => seg === '..')) {
+    throw new Error('ZIP entry name must not contain ".." path traversal segments');
+  }
+}
+
 export function createZipArchive(entries: ZipEntryInput[]): Uint8Array {
+  if (entries.length > MAX_UINT16) {
+    throw new Error(`ZIP archive entry count (${entries.length}) exceeds 16-bit limit (${MAX_UINT16})`);
+  }
+
   const encoder = new TextEncoder();
   const localParts: Uint8Array[] = [];
   const centralParts: Uint8Array[] = [];
+  const seenNames = new Set<string>();
   let offset = 0;
 
   for (const entry of entries) {
+    validateZipEntryName(entry.name);
+    const lowerName = entry.name.toLowerCase();
+    if (seenNames.has(lowerName)) {
+      throw new Error(`Duplicate ZIP entry name (case-insensitive): ${entry.name}`);
+    }
+    seenNames.add(lowerName);
+
     const nameBytes = encoder.encode(entry.name);
+    if (nameBytes.length > MAX_UINT16) {
+      throw new Error(`ZIP entry name exceeds 16-bit UTF-8 byte limit (${MAX_UINT16}): ${entry.name}`);
+    }
     const data = entry.data;
+    if (data.length > MAX_UINT32) {
+      throw new Error(`ZIP entry data exceeds 32-bit size limit (${MAX_UINT32}): ${entry.name}`);
+    }
+    if (offset > MAX_UINT32) {
+      throw new Error(`ZIP local header offset exceeds 32-bit limit (${MAX_UINT32})`);
+    }
     const crc = crc32(data);
 
     // Local file header (30 bytes + filename)
@@ -46,8 +91,8 @@ export function createZipArchive(entries: ZipEntryInput[]): Uint8Array {
     lv.setUint16(4, 20, true); // version needed
     lv.setUint16(6, 0x0800, true); // UTF-8 filename flag
     lv.setUint16(8, 0, true); // compression: store
-    lv.setUint16(10, 0, true); // mod time
-    lv.setUint16(12, 0, true); // mod date
+    lv.setUint16(10, 0, true); // mod time (00:00:00)
+    lv.setUint16(12, DOS_MIN_DATE, true); // mod date (1980-01-01)
     lv.setUint32(14, crc, true);
     lv.setUint32(18, data.length, true);
     lv.setUint32(22, data.length, true);
@@ -65,8 +110,8 @@ export function createZipArchive(entries: ZipEntryInput[]): Uint8Array {
     cv.setUint16(6, 20, true); // version needed
     cv.setUint16(8, 0x0800, true); // UTF-8 flag
     cv.setUint16(10, 0, true); // store
-    cv.setUint16(12, 0, true);
-    cv.setUint16(14, 0, true);
+    cv.setUint16(12, 0, true); // mod time (00:00:00)
+    cv.setUint16(14, DOS_MIN_DATE, true); // mod date (1980-01-01)
     cv.setUint32(16, crc, true);
     cv.setUint32(20, data.length, true);
     cv.setUint32(24, data.length, true);
@@ -84,6 +129,12 @@ export function createZipArchive(entries: ZipEntryInput[]): Uint8Array {
   }
 
   const centralSize = centralParts.reduce((acc, p) => acc + p.length, 0);
+  if (offset > MAX_UINT32) {
+    throw new Error(`ZIP central directory offset exceeds 32-bit limit (${MAX_UINT32})`);
+  }
+  if (centralSize > MAX_UINT32) {
+    throw new Error(`ZIP central directory size exceeds 32-bit limit (${MAX_UINT32})`);
+  }
   const eocd = new Uint8Array(22);
   const ev = new DataView(eocd.buffer);
   ev.setUint32(0, 0x06054b50, true);

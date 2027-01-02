@@ -658,7 +658,9 @@ function renderShapeGroup(ctx: CanvasRenderingContext2D, group: ShapeGroupIR) {
   }
 }
 
-function estimateLayerBounds(
+const MAX_RENDER_TEXT_LINES = 200;
+
+export function estimateLayerBounds(
   layer: LayerIR,
   time: number,
   compCtx: ExprContext,
@@ -674,10 +676,14 @@ function estimateLayerBounds(
   if (layer.kind === 'text') {
     const td = sampleTextData(layer, time);
     const fs = td?.fontSize ?? 42;
-    const lines = (td?.text || 'Text').split(/\r?\n/);
-    const maxChars = Math.max(2, ...lines.map((l) => l.length));
+    const lines = (td?.text || 'Text').split(/\r?\n/, MAX_RENDER_TEXT_LINES);
+    const lineCount = Math.min(lines.length, MAX_RENDER_TEXT_LINES);
+    let maxChars = 2;
+    for (let i = 0; i < lineCount; i++) {
+      if (lines[i].length > maxChars) maxChars = lines[i].length;
+    }
     const estW = Math.min(compCtx.width, maxChars * fs * 0.65);
-    const estH = Math.max(fs * 1.2, lines.length * fs * 1.25);
+    const estH = Math.max(fs * 1.2, lineCount * fs * 1.25);
     if (td?.justification === 'left') return { x: 0, y: -fs, w: estW, h: estH };
     if (td?.justification === 'right') return { x: -estW, y: -estH / 2, w: estW, h: estH };
     return { x: -estW / 2, y: -estH / 2, w: estW, h: estH };
@@ -816,10 +822,12 @@ function drawLayerGeometry(
       ctx.font = `${weight} ${td.fontSize}px ${fontStack}`;
       ctx.textAlign = td.justification ?? 'center';
       ctx.textBaseline = td.justification === 'left' ? 'alphabetic' : 'middle';
-      const lines = td.text.split(/\r?\n/);
+      const lines = td.text.split(/\r?\n/, MAX_RENDER_TEXT_LINES);
+      const lineCount = Math.min(lines.length, MAX_RENDER_TEXT_LINES);
       const lineHeight = td.fontSize * 1.25;
-      const offsetY = td.justification === 'left' ? 0 : ((lines.length - 1) * lineHeight) / 2;
-      lines.forEach((line, idx) => {
+      const offsetY = td.justification === 'left' ? 0 : ((lineCount - 1) * lineHeight) / 2;
+      for (let idx = 0; idx < lineCount; idx++) {
+        const line = lines[idx];
         const y = idx * lineHeight - offsetY;
         ctx.fillText(line, 0, y);
         if (td.applyStroke && td.strokeWidth && td.strokeWidth > 0) {
@@ -827,7 +835,7 @@ function drawLayerGeometry(
           ctx.lineWidth = td.strokeWidth;
           ctx.strokeText(line, 0, y);
         }
-      });
+      }
     }
   } else if (layer.kind === 'null') {
     ctx.strokeStyle = 'rgba(255, 110, 110, 0.7)';

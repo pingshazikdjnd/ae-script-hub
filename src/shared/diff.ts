@@ -34,22 +34,27 @@ export function computeLineDiff(oldText: string, newText: string): DiffResult {
   const m = midA.length;
   const n = midB.length;
 
-  // Fallback linear diff if mid-section is huge (> 1200 x 1200 cells) to avoid O(m*n) memory spike
-  if (m * n > 1_440_000) {
+  // Short-circuit empty middle or huge (> 1200 x 1200 cells) mid-sections to avoid unbounded DP allocation
+  if (m === 0 || n === 0 || (m + 1) * (n + 1) > 1_440_000) {
     for (let i = 0; i < m; i++) {
       lines.push({ type: 'remove', oldLine: prefix + i + 1, text: midA[i] });
     }
     for (let j = 0; j < n; j++) {
       lines.push({ type: 'add', newLine: prefix + j + 1, text: midB[j] });
     }
-  } else if (m > 0 || n > 0) {
-    const dp: Int32Array[] = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+  } else {
+    const cols = n + 1;
+    const dp = new Int32Array((m + 1) * cols);
     for (let i = m - 1; i >= 0; i--) {
+      const rowOffset = i * cols;
+      const nextRowOffset = (i + 1) * cols;
       for (let j = n - 1; j >= 0; j--) {
         if (midA[i] === midB[j]) {
-          dp[i][j] = dp[i + 1][j + 1] + 1;
+          dp[rowOffset + j] = dp[nextRowOffset + j + 1] + 1;
         } else {
-          dp[i][j] = dp[i + 1][j] >= dp[i][j + 1] ? dp[i + 1][j] : dp[i][j + 1];
+          const down = dp[nextRowOffset + j];
+          const right = dp[rowOffset + j + 1];
+          dp[rowOffset + j] = down >= right ? down : right;
         }
       }
     }
@@ -66,7 +71,7 @@ export function computeLineDiff(oldText: string, newText: string): DiffResult {
         });
         i++;
         j++;
-      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+      } else if (dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
         lines.push({ type: 'remove', oldLine: prefix + i + 1, text: midA[i] });
         i++;
       } else {

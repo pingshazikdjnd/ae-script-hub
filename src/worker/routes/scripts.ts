@@ -13,7 +13,6 @@ import {
   base64ToUint8Array,
   cleanupPendingVersionSnapshot,
   deleteBundleZipCache,
-  deleteScriptAndFiles,
   ensureSchema,
   getBundleZipCacheKey,
   isUniqueConstraintError,
@@ -102,7 +101,91 @@ const SAFE_INLINE_ASSET_MIMES = new Set([
   'audio/flac',
   'audio/webm',
 ]);
-const DANGEROUS_INLINE_EXT_RE = /\.(html?|xhtml|svg|xml|js|mjs|cjs|jsx)$/i;
+const DANGEROUS_INLINE_EXT_RE = /\.(html?|xhtml|svg|xml|js|mjs|cjs|jsx|jsxinc|es)$/i;
+export const AUDITABLE_COMPANION_EXT_RE = /\.(js|mjs|cjs|jsx|jsxinc|es)$/i;
+const BLOCKED_COMPANION_EXT_RE =
+  /\.(jsxbin|py|pyw|sh|bash|zsh|ksh|csh|ps1|psm1|psd1|bat|cmd|vbs|vbe|wsf|wsh|hta|ts|mts|cts|rb|pl|php|exe|dll|so|dylib|msi|com|scr|pif|jar|wasm|command|app|reg|lnk)$/i;
+
+export function isAuditableCompanionFile(
+  f: BundleFileMeta,
+): f is BundleFileMeta & { r2Key: string } {
+  return Boolean(
+    f.r2Key &&
+      (f.role === 'companion_js' ||
+        (f.role !== 'entry' && AUDITABLE_COMPANION_EXT_RE.test(f.name))),
+  );
+}
+
+function detectBlockedCompanionPayload(bytes: Uint8Array): string | null {
+  // Windows PE (MZ)
+  if (bytes.length >= 2 && bytes[0] === 0x4d && bytes[1] === 0x5a) {
+    return 'Windows PE 可执行文件';
+  }
+  // ELF (\x7fELF)
+  if (
+    bytes.length >= 4 &&
+    bytes[0] === 0x7f &&
+    bytes[1] === 0x45 &&
+    bytes[2] === 0x4c &&
+    bytes[3] === 0x46
+  ) {
+    return 'ELF 可执行文件';
+  }
+  // Mach-O / Universal binary / Java class magic
+  if (bytes.length >= 4) {
+    const b0 = bytes[0];
+    const b1 = bytes[1];
+    const b2 = bytes[2];
+    const b3 = bytes[3];
+    const isMachO =
+      (b0 === 0xfe && b1 === 0xed && b2 === 0xfa && (b3 === 0xce || b3 === 0xcf)) ||
+      ((b0 === 0xce || b0 === 0xcf) && b1 === 0xfa && b2 === 0xed && b3 === 0xfe) ||
+      (b0 === 0xca && b1 === 0xfe && b2 === 0xba && b3 === 0xbe);
+    if (isMachO) {
+      return 'Mach-O 二进制可执行文件';
+    }
+  }
+
+  // Skip optional UTF-8 BOM
+  let offset = 0;
+  if (bytes.length >= 3 && bytes[0] === 0xef && bytes[1] === 0xbb && bytes[2] === 0xbf) {
+    offset = 3;
+  }
+  // Shebang (#!)
+  if (bytes.length - offset >= 2 && bytes[offset] === 0x23 && bytes[offset + 1] === 0x21) {
+    return '含 Shebang (#!) 的脚本文件';
+  }
+
+  // Skip optional ASCII whitespace before @JSXBIN@
+  let wsOffset = offset;
+  while (
+    wsOffset < bytes.length &&
+    (bytes[wsOffset] === 0x20 ||
+      bytes[wsOffset] === 0x09 ||
+      bytes[wsOffset] === 0x0a ||
+      bytes[wsOffset] === 0x0d ||
+      bytes[wsOffset] === 0x0b ||
+      bytes[wsOffset] === 0x0c)
+  ) {
+    wsOffset++;
+  }
+  // @JSXBIN@ = 0x40 0x4a 0x53 0x58 0x42 0x49 0x4e 0x40
+  if (
+    bytes.length - wsOffset >= 8 &&
+    bytes[wsOffset] === 0x40 &&
+    bytes[wsOffset + 1] === 0x4a &&
+    bytes[wsOffset + 2] === 0x53 &&
+    bytes[wsOffset + 3] === 0x58 &&
+    bytes[wsOffset + 4] === 0x42 &&
+    bytes[wsOffset + 5] === 0x49 &&
+    bytes[wsOffset + 6] === 0x4e &&
+    bytes[wsOffset + 7] === 0x40
+  ) {
+    return '未审计的加密 JSXBIN 文件';
+  }
+
+  return null;
+}
 
 function resolveSafeAssetServeMeta(
   mimeType: string | undefined,
@@ -169,7 +252,7 @@ scriptsRoutes.get('/:id', async (c) => {
 
   const companionSources: Record<string, string> = {};
   for (const f of record.files ?? []) {
-    if (f.role === 'companion_js' && f.r2Key) {
+    if (isAuditableCompanionFile(f)) {
       const compObj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
       if (compObj) companionSources[f.name] = await compObj.text();
     }
@@ -219,6 +302,8 @@ scriptsRoutes.get('/:id/download', async (c) => {
     return new Response(sample.source, {
       headers: {
         'Content-Type': 'text/plain; charset=utf-8',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
         'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(sample.filename)}`,
       },
     });
@@ -231,6 +316,17 @@ scriptsRoutes.get('/:id/download', async (c) => {
   if (!row || row.status === 'rejected') return c.json({ error: '脚本不存在或已被下架' }, 404);
 
   const record = rowToRecord(row);
+  if (
+    row.risk_level === 'critical' ||
+    record.staticReport.classification === 'malicious' ||
+    record.aiAudit?.verdict === 'malicious'
+  ) {
+    const adminAuth = await checkAdminAuth(c.req.raw, c.env);
+    if (!adminAuth.ok) {
+      return c.json({ error: '该脚本已被判定为高危恶意代码，已禁止公开下载' }, 403);
+    }
+  }
+
   const bundleFiles = record.files ?? [];
   const incrementDownloadCount = async () => {
     const incDl = c.env.DB.prepare('UPDATE scripts SET downloads_count = downloads_count + 1 WHERE id = ?')
@@ -255,6 +351,8 @@ scriptsRoutes.get('/:id/download', async (c) => {
       return new Response(cachedZip.body, {
         headers: {
           'Content-Type': 'application/zip',
+          'X-Content-Type-Options': 'nosniff',
+          'Content-Security-Policy': "default-src 'none'; sandbox",
           'Content-Disposition': zipDisposition,
         },
       });
@@ -289,6 +387,8 @@ scriptsRoutes.get('/:id/download', async (c) => {
     return new Response(zipBytes, {
       headers: {
         'Content-Type': 'application/zip',
+        'X-Content-Type-Options': 'nosniff',
+        'Content-Security-Policy': "default-src 'none'; sandbox",
         'Content-Disposition': zipDisposition,
       },
     });
@@ -301,6 +401,8 @@ scriptsRoutes.get('/:id/download', async (c) => {
   return new Response(obj.body, {
     headers: {
       'Content-Type': 'text/plain; charset=utf-8',
+      'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
       'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(row.filename)}`,
     },
   });
@@ -391,7 +493,7 @@ scriptsRoutes.post('/:id/reaudit', async (c) => {
   const companionJsFiles: CompanionJsInput[] = [];
   const companionSources: Record<string, string> = {};
   for (const f of record.files ?? []) {
-    if (f.role === 'companion_js' && f.r2Key) {
+    if (isAuditableCompanionFile(f)) {
       const obj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
       if (obj) {
         const txt = await obj.text();
@@ -520,6 +622,10 @@ scriptsRoutes.post('/', async (c) => {
     throw err;
   }
 
+  if (c.env.TURNSTILE_SITE_KEY?.trim() && !c.env.TURNSTILE_SECRET_KEY?.trim()) {
+    return c.json({ error: '服务器人机验证配置不完整（缺少 TURNSTILE_SECRET_KEY），已暂停公开提交。' }, 503);
+  }
+
   await ensureSchema(c.env.DB);
   const ip = getClientIp(c.req.raw);
 
@@ -592,19 +698,33 @@ scriptsRoutes.post('/', async (c) => {
     },
   ];
 
-  const usedNames = new Set<string>([filename]);
+  const usedNames = new Set<string>([filename.toLowerCase()]);
   for (const comp of companions) {
     const safeName = sanitizeFilename(comp.name, false);
-    if (usedNames.has(safeName)) continue;
-    usedNames.add(safeName);
+    if (BLOCKED_COMPANION_EXT_RE.test(safeName) || BLOCKED_COMPANION_EXT_RE.test(comp.name.trim())) {
+      return c.json({ error: `不允许上传可执行或未审计脚本类型的附属文件: ${safeName}` }, 400);
+    }
+    const nameKey = safeName.toLowerCase();
+    if (usedNames.has(nameKey)) continue;
+    usedNames.add(nameKey);
 
-    const isJs = /\.(js|mjs|cjs|jsx)$/i.test(safeName);
+    const isJs = AUDITABLE_COMPANION_EXT_RE.test(safeName);
     const compKey = `scripts/${id}/bundle/${safeName}`;
     let bytes: Uint8Array;
     try {
       bytes = comp.encoding === 'base64' ? base64ToUint8Array(comp.content) : encoder.encode(comp.content);
     } catch {
       return c.json({ error: `附属文件 ${safeName} Base64 编码不合法` }, 400);
+    }
+
+    if (!isJs) {
+      const blockedPayload = detectBlockedCompanionPayload(bytes);
+      if (blockedPayload) {
+        return c.json(
+          { error: `附属文件 ${safeName} 包含不允许的内容特征（${blockedPayload}），已拒绝上传` },
+          400,
+        );
+      }
     }
 
     totalBundleBytes += bytes.byteLength;
@@ -839,10 +959,20 @@ scriptsRoutes.patch('/:id', async (c) => {
   }
 
   const id = c.req.param('id');
+  await ensureSchema(c.env.DB);
+  const ip = getClientIp(c.req.raw);
+  const rl = await checkRateLimit(c.env.DB, ip, 'script_update', 12, 600);
+  if (!rl.allowed) {
+    return c.json(
+      { error: `更新脚本过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
+      429,
+      { 'Retry-After': String(rl.retryAfterSec) },
+    );
+  }
+
   const token = c.req.header('x-manage-token')?.trim();
   if (!token) return c.json({ error: '缺少作者管理口令 (X-Manage-Token)' }, 401);
 
-  await ensureSchema(c.env.DB);
   const row = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
     .bind(id)
     .first<DbScriptRow>();
@@ -855,16 +985,6 @@ scriptsRoutes.patch('/:id', async (c) => {
   }
   if (row.status === 'rejected') {
     return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
-  }
-
-  const ip = getClientIp(c.req.raw);
-  const rl = await checkRateLimit(c.env.DB, ip, 'script_update', 12, 600);
-  if (!rl.allowed) {
-    return c.json(
-      { error: `更新脚本过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
-      429,
-      { 'Retry-After': String(rl.retryAfterSec) },
-    );
   }
 
   let rawBody: unknown;
@@ -912,7 +1032,7 @@ scriptsRoutes.patch('/:id', async (c) => {
       if (f.role !== 'entry') {
         companionsBytes += Number(f.byteSize || 0);
       }
-      if (f.role === 'companion_js' && f.r2Key) {
+      if (isAuditableCompanionFile(f)) {
         const obj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
         if (obj) {
           const txt = await obj.text();
@@ -957,7 +1077,7 @@ scriptsRoutes.patch('/:id', async (c) => {
             )
             .run();
         } catch (err) {
-          await c.env.SCRIPTS_BUCKET.delete(v1Key).catch(() => {});
+          await cleanupPendingVersionSnapshot(c.env, v1Id, v1Key, id);
           if (!isUniqueConstraintError(err)) throw err;
         }
       }
@@ -1023,7 +1143,7 @@ scriptsRoutes.patch('/:id', async (c) => {
         }
       }
     } catch (err) {
-      await c.env.SCRIPTS_BUCKET.delete(verKey).catch(() => {});
+      await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey, id);
       throw err;
     }
 
@@ -1051,43 +1171,50 @@ scriptsRoutes.patch('/:id', async (c) => {
   }
 
   let updateResult: D1Result;
-  if (assignedVerNum !== null) {
-    updateResult = await c.env.DB.prepare(
-      `UPDATE scripts
-       SET title = COALESCE(?, title), description = COALESCE(?, description),
-           r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
-           static_report_json = ?, ai_audit_json = ?, files_json = ?,
-           has_script_ui = ?, has_comp_preview = ?, updated_at = ?
-       WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
-    )
-      .bind(
-        parsed.data.title ?? null,
-        parsed.data.description ?? null,
-        nextR2Key,
-        nextByteSize,
-        nextStatus,
-        staticReport.riskLevel,
-        JSON.stringify(staticReport),
-        aiAudit ? JSON.stringify(aiAudit) : null,
-        JSON.stringify(nextFiles),
-        nextHasScriptUI ? 1 : 0,
-        nextHasCompPreview ? 1 : 0,
-        now,
-        id,
-        id,
-        assignedVerNum,
+  try {
+    if (assignedVerNum !== null) {
+      updateResult = await c.env.DB.prepare(
+        `UPDATE scripts
+         SET title = COALESCE(?, title), description = COALESCE(?, description),
+             r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
+             static_report_json = ?, ai_audit_json = ?, files_json = ?,
+             has_script_ui = ?, has_comp_preview = ?, updated_at = ?
+         WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
       )
-      .run();
-  } else {
-    updateResult = await c.env.DB.prepare(
-      `UPDATE scripts
-       SET title = COALESCE(?, title),
-           description = COALESCE(?, description),
-           updated_at = ?
-       WHERE id = ? AND status != 'rejected'`,
-    )
-      .bind(parsed.data.title ?? null, parsed.data.description ?? null, now, id)
-      .run();
+        .bind(
+          parsed.data.title ?? null,
+          parsed.data.description ?? null,
+          nextR2Key,
+          nextByteSize,
+          nextStatus,
+          staticReport.riskLevel,
+          JSON.stringify(staticReport),
+          aiAudit ? JSON.stringify(aiAudit) : null,
+          JSON.stringify(nextFiles),
+          nextHasScriptUI ? 1 : 0,
+          nextHasCompPreview ? 1 : 0,
+          now,
+          id,
+          id,
+          assignedVerNum,
+        )
+        .run();
+    } else {
+      updateResult = await c.env.DB.prepare(
+        `UPDATE scripts
+         SET title = COALESCE(?, title),
+             description = COALESCE(?, description),
+             updated_at = ?
+         WHERE id = ? AND status != 'rejected'`,
+      )
+        .bind(parsed.data.title ?? null, parsed.data.description ?? null, now, id)
+        .run();
+    }
+  } catch (err) {
+    if (createdVersionId && createdVersionKey) {
+      await cleanupPendingVersionSnapshot(c.env, createdVersionId, createdVersionKey, id);
+    }
+    throw err;
   }
 
   if (Number(updateResult.meta?.changes ?? 0) === 0) {
@@ -1116,7 +1243,7 @@ scriptsRoutes.patch('/:id', async (c) => {
     const freshSource = freshObj ? await freshObj.text() : '';
     const freshCompanionSources: Record<string, string> = {};
     for (const f of freshRecord.files ?? []) {
-      if (f.role === 'companion_js' && f.r2Key) {
+      if (isAuditableCompanionFile(f)) {
         const compObj = await c.env.SCRIPTS_BUCKET.get(f.r2Key);
         if (compObj) freshCompanionSources[f.name] = await compObj.text();
       }
@@ -1157,10 +1284,20 @@ scriptsRoutes.patch('/:id', async (c) => {
 
 scriptsRoutes.delete('/:id', async (c) => {
   const id = c.req.param('id');
+  await ensureSchema(c.env.DB);
+  const ip = getClientIp(c.req.raw);
+  const rl = await checkRateLimit(c.env.DB, ip, 'script_delete', 15, 600);
+  if (!rl.allowed) {
+    return c.json(
+      { error: `删除脚本过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
+      429,
+      { 'Retry-After': String(rl.retryAfterSec) },
+    );
+  }
+
   const token = c.req.header('x-manage-token')?.trim();
   if (!token) return c.json({ error: '缺少作者管理口令 (X-Manage-Token)' }, 401);
 
-  await ensureSchema(c.env.DB);
   const row = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
     .bind(id)
     .first<DbScriptRow>();
@@ -1171,7 +1308,50 @@ scriptsRoutes.delete('/:id', async (c) => {
   if (!(await constantTimeEqual(await sha256Hex(token), row.manage_token_hash))) {
     return c.json({ error: '作者管理口令不正确' }, 403);
   }
+  if (row.status === 'rejected') {
+    return c.json({ error: '该脚本已被管理员拦截，仅管理员可清理' }, 403);
+  }
 
-  await deleteScriptAndFiles(c.env, row);
+  const delScript = await c.env.DB.prepare(
+    `DELETE FROM scripts WHERE id = ? AND status != 'rejected'`,
+  )
+    .bind(id)
+    .run();
+  if (Number(delScript.meta?.changes ?? 0) === 0) {
+    const latest = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ status: string }>();
+    if (!latest) return c.json({ error: '脚本不存在' }, 404);
+    if (latest.status === 'rejected') {
+      return c.json({ error: '该脚本已被管理员拦截，仅管理员可清理' }, 403);
+    }
+    return c.json({ error: '脚本状态已变更，请刷新后重试' }, 409);
+  }
+
+  const record = rowToRecord(row);
+  const keys = new Set<string>([row.r2_key, `scripts/${row.id}/bundle/${row.filename}`]);
+  for (const f of record.files ?? []) {
+    if (f.r2Key) keys.add(f.r2Key);
+  }
+  try {
+    const { results } = await c.env.DB.prepare('SELECT r2_key FROM script_versions WHERE script_id = ?')
+      .bind(row.id)
+      .all<{ r2_key: string }>();
+    for (const v of results ?? []) {
+      if (v.r2_key) keys.add(v.r2_key);
+    }
+  } catch {
+    // Non-fatal if versions table empty
+  }
+
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM script_versions WHERE script_id = ?').bind(row.id),
+    c.env.DB.prepare('DELETE FROM script_feedback WHERE script_id = ?').bind(row.id),
+  ]);
+
+  await deleteBundleZipCache(c.env.SCRIPTS_BUCKET, row.id, row.r2_key);
+  await Promise.all(
+    Array.from(keys).map((k) => c.env.SCRIPTS_BUCKET.delete(k).catch(() => {})),
+  );
   return c.json({ ok: true, deletedId: id });
 });

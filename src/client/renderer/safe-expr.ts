@@ -486,8 +486,13 @@ class Parser {
         throw new ParseError('Invalid assignment target');
       }
       this.next();
-      const right = this.parseAssignment();
-      return { kind: 'assign', op: t.value, name: left.name, value: right };
+      this.enter();
+      try {
+        const right = this.parseAssignment();
+        return { kind: 'assign', op: t.value, name: left.name, value: right };
+      } finally {
+        this.leave();
+      }
     }
     return left;
   }
@@ -495,10 +500,15 @@ class Parser {
   private parseConditional(): ExprNode {
     const test = this.parseNullishOr();
     if (this.eat('punc', '?')) {
-      const consequent = this.parseAssignment();
-      this.expect('punc', ':');
-      const alternate = this.parseAssignment();
-      return { kind: 'cond', test, consequent, alternate };
+      this.enter();
+      try {
+        const consequent = this.parseAssignment();
+        this.expect('punc', ':');
+        const alternate = this.parseAssignment();
+        return { kind: 'cond', test, consequent, alternate };
+      } finally {
+        this.leave();
+      }
     }
     return test;
   }
@@ -609,7 +619,12 @@ class Parser {
   private parseExponent(): ExprNode {
     const base = this.parseUnary();
     if (this.eat('op', '**')) {
-      return { kind: 'bin', op: '**', left: base, right: this.parseExponent() };
+      this.enter();
+      try {
+        return { kind: 'bin', op: '**', left: base, right: this.parseExponent() };
+      } finally {
+        this.leave();
+      }
     }
     return base;
   }

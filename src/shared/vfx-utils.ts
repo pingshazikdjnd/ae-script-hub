@@ -76,7 +76,10 @@ export function validateVfxUploadMeta(meta: {
   byteSize: number;
   durationSec: number;
 }): { ok: boolean; error?: string } {
-  if (!/\.(mp4|webm|mov|m4v)$/i.test(meta.filename)) {
+  const baseName = (meta.filename || '').trim().split(/[\\/]/).pop() || '';
+  const extMatch = baseName.match(/\.(mp4|webm|mov|m4v)$/i);
+  const stem = extMatch ? baseName.slice(0, -extMatch[0].length).replace(/^\.+/, '').trim() : '';
+  if (!extMatch || !stem || stem.replace(/\./g, '').length === 0) {
     return { ok: false, error: '仅支持 .mp4 / .webm / .mov / .m4v 格式的特效短片' };
   }
   if (!Number.isFinite(meta.byteSize) || meta.byteSize <= 0) {
@@ -101,24 +104,43 @@ export function validateVfxUploadMeta(meta: {
   return { ok: true };
 }
 
+export type HttpRangeParseResult =
+  | { status: 'none' }
+  | { status: 'range'; start: number; end: number }
+  | { status: 'unsatisfiable' };
+
 /**
- * Parse single HTTP `Range: bytes=start-end` header against total byte length.
+ * Parse HTTP `Range` header per RFC 9110 §14.2:
+ * - Missing/empty header, unsupported units (not `bytes=`), multi-range headers (`bytes=0-10, 20-30`),
+ *   or syntactically invalid specs are ignored (`status: 'none'`) so callers fall back to `200 OK`.
+ * - A syntactically valid single `bytes=` range that cannot be satisfied against `totalSize`
+ *   returns `status: 'unsatisfiable'` (`416 Range Not Satisfiable`).
  */
-export function parseByteRange(
-  rangeHeader: string | null,
+export function parseHttpRangeHeader(
+  rangeHeader: string | null | undefined,
   totalSize: number,
-): { start: number; end: number } | null {
-  if (!rangeHeader || totalSize <= 0) return null;
-  const m = rangeHeader.trim().match(/^bytes=(\d*)-(\d*)$/i);
-  if (!m) return null;
+): HttpRangeParseResult {
+  if (!rangeHeader) return { status: 'none' };
+  const trimmed = rangeHeader.trim();
+  if (!trimmed) return { status: 'none' };
+  if (!/^bytes=/i.test(trimmed) || trimmed.includes(',')) {
+    return { status: 'none' };
+  }
+  const m = trimmed.match(/^bytes=(\d*)-(\d*)$/i);
+  if (!m) return { status: 'none' };
   const [, rawStart, rawEnd] = m;
-  if (!rawStart && !rawEnd) return null;
+  if (!rawStart && !rawEnd) return { status: 'none' };
+  if (!Number.isFinite(totalSize) || totalSize <= 0) {
+    return { status: 'unsatisfiable' };
+  }
 
   let start: number;
   let end: number;
   if (!rawStart && rawEnd) {
     const suffixLen = Number(rawEnd);
-    if (!Number.isFinite(suffixLen) || suffixLen <= 0) return null;
+    if (!Number.isFinite(suffixLen) || suffixLen <= 0) {
+      return { status: 'unsatisfiable' };
+    }
     start = Math.max(0, totalSize - suffixLen);
     end = totalSize - 1;
   } else {
@@ -133,7 +155,18 @@ export function parseByteRange(
     start >= totalSize ||
     end < start
   ) {
-    return null;
+    return { status: 'unsatisfiable' };
   }
-  return { start, end: Math.min(totalSize - 1, end) };
+  return { status: 'range', start, end: Math.min(totalSize - 1, end) };
+}
+
+/**
+ * Parse single HTTP `Range: bytes=start-end` header against total byte length.
+ */
+export function parseByteRange(
+  rangeHeader: string | null,
+  totalSize: number,
+): { start: number; end: number } | null {
+  const parsed = parseHttpRangeHeader(rangeHeader, totalSize);
+  return parsed.status === 'range' ? { start: parsed.start, end: parsed.end } : null;
 }

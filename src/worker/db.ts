@@ -199,6 +199,15 @@ async function runSchemaMigrations(db: D1Database): Promise<void> {
 
   await db
     .prepare(
+      `CREATE INDEX IF NOT EXISTS idx_scripts_status_created ON scripts(status, created_at DESC)`,
+    )
+    .run();
+  await db
+    .prepare(`CREATE INDEX IF NOT EXISTS idx_scripts_risk_level ON scripts(risk_level)`)
+    .run();
+
+  await db
+    .prepare(
       `CREATE TABLE IF NOT EXISTS rate_limits (
         ip_hash TEXT NOT NULL,
         action TEXT NOT NULL,

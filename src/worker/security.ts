@@ -1,6 +1,6 @@
 /**
  * Edge security primitives for AE Script Hub:
- * - Privacy-preserving SHA-256 IP hashing + D1 sliding-window rate limiter
+ * - Privacy-preserving SHA-256 IP hashing + D1 fixed-window epoch-bucket rate limiter
  * - Cloudflare Turnstile server-side verification
  * - Author Manage Token generation & SHA-256 verification
  * - Fail-closed Admin authentication (Cloudflare Access / ADMIN_SECRET / localhost-only dev)
@@ -22,6 +22,10 @@ export function generateManageToken(): string {
   return `aesh_${hex}`;
 }
 
+/**
+ * Extract caller IP for rate limiting and Turnstile remoteip.
+ * `cf-connecting-ip` is authoritative on Cloudflare Edge; `x-forwarded-for` is only a local/dev fallback.
+ */
 export function getClientIp(req: Request): string {
   return (
     req.headers.get('cf-connecting-ip') ||
@@ -30,6 +34,9 @@ export function getClientIp(req: Request): string {
   );
 }
 
+/**
+ * D1-backed fixed-window epoch-bucket rate limiter (`Math.floor(nowSec / windowSec) * windowSec`).
+ */
 export async function checkRateLimit(
   db: D1Database,
   ip: string,
@@ -76,12 +83,22 @@ export async function checkRateLimit(
   };
 }
 
+export interface VerifyTurnstileOptions {
+  siteKey?: string;
+  expectedHostname?: string;
+}
+
 export async function verifyTurnstileToken(
   secretKey: string | undefined,
   token: string | undefined,
   ip: string,
+  opts?: VerifyTurnstileOptions,
 ): Promise<{ ok: boolean; error?: string }> {
   if (!secretKey || !secretKey.trim()) {
+    if (opts?.siteKey?.trim()) {
+      // Fail closed when Turnstile site key is configured without matching server secret
+      return { ok: false, error: '服务端缺少 TURNSTILE_SECRET_KEY 配置，已拒绝提交。' };
+    }
     // Turnstile not configured (e.g., local dev) -> bypass cleanly
     return { ok: true };
   }
@@ -116,12 +133,39 @@ export async function verifyTurnstileToken(
       await res.body?.cancel().catch(() => {});
       return { ok: false, error: '人机验证服务响应异常，请稍后重试。' };
     }
-    const data = (await res.json()) as { success?: boolean; 'error-codes'?: string[] };
-    if (data.success) return { ok: true };
-    return {
-      ok: false,
-      error: `人机验证未通过 (${(data['error-codes'] ?? ['invalid-token']).join(', ')})，请刷新重试。`,
+    const data = (await res.json()) as {
+      success?: boolean;
+      hostname?: string;
+      'error-codes'?: string[];
     };
+    if (!data.success) {
+      return {
+        ok: false,
+        error: `人机验证未通过 (${(data['error-codes'] ?? ['invalid-token']).join(', ')})，请刷新重试。`,
+      };
+    }
+
+    const expectedHost = opts?.expectedHostname?.trim().toLowerCase();
+    const returnedHost = typeof data.hostname === 'string' ? data.hostname.trim().toLowerCase() : '';
+    const isLocalExpected =
+      expectedHost === 'localhost' ||
+      expectedHost === '127.0.0.1' ||
+      expectedHost === '::1' ||
+      expectedHost === '[::1]';
+    if (
+      expectedHost &&
+      !isLocalExpected &&
+      returnedHost &&
+      returnedHost !== 'example.com' &&
+      returnedHost !== expectedHost
+    ) {
+      return {
+        ok: false,
+        error: '人机验证来源域名不匹配，请刷新页面后重试。',
+      };
+    }
+
+    return { ok: true };
   } catch {
     return { ok: false, error: '无法连接 Cloudflare Turnstile 校验服务，请稍后重试。' };
   } finally {

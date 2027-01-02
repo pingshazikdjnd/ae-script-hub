@@ -28,11 +28,15 @@ export const EmbedView: React.FC<EmbedViewProps> = ({ scriptId }) => {
   const [error, setError] = useState<string | null>(null);
 
   const sandboxRef = useRef<AeSandboxClient | null>(null);
+  const mountedRef = useRef(true);
+  const runSeqRef = useRef(0);
 
   useEffect(() => {
+    mountedRef.current = true;
     const client = new AeSandboxClient();
     sandboxRef.current = client;
     return () => {
+      mountedRef.current = false;
       client.dispose();
       sandboxRef.current = null;
     };
@@ -40,38 +44,53 @@ export const EmbedView: React.FC<EmbedViewProps> = ({ scriptId }) => {
 
   useEffect(() => {
     let cancelled = false;
+    const controller = new AbortController();
     async function boot() {
       setLoading(true);
       setError(null);
       try {
         let detail = SAMPLE_SCRIPTS.find((s) => s.id === scriptId) ?? null;
         if (!detail) {
-          const res = await fetch(`/api/scripts/${encodeURIComponent(scriptId)}`);
+          const res = await fetch(`/api/scripts/${encodeURIComponent(scriptId)}`, {
+            signal: controller.signal,
+          });
+          if (cancelled || !mountedRef.current) return;
           if (!res.ok) throw new Error('脚本不存在或已被下架');
-          const data = (await res.json()) as { script: ScriptDetail };
+          const data = (await res.json().catch(() => ({}))) as { script?: ScriptDetail };
+          if (cancelled || !mountedRef.current) return;
+          if (!data.script) throw new Error('脚本数据无效');
           detail = data.script;
         }
-        if (cancelled) return;
+        if (cancelled || !mountedRef.current) return;
         setScript(detail);
         const assets = await loadBundledPreviewAssets(detail);
-        if (cancelled || !sandboxRef.current) return;
+        if (cancelled || !mountedRef.current || !sandboxRef.current) return;
+        const seq = ++runSeqRef.current;
         const snap = await sandboxRef.current.run(detail.source, assets);
-        if (!cancelled) setSnapshot(snap);
+        if (cancelled || !mountedRef.current || seq !== runSeqRef.current || snap.cancelled) return;
+        setSnapshot(snap);
       } catch (err) {
-        if (!cancelled) setError(err instanceof Error ? err.message : '加载嵌入预览失败');
+        if (!cancelled && mountedRef.current && !controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : '加载嵌入预览失败');
+        }
       } finally {
-        if (!cancelled) setLoading(false);
+        if (!cancelled && mountedRef.current) setLoading(false);
       }
     }
     void boot();
     return () => {
       cancelled = true;
+      runSeqRef.current++;
+      controller.abort();
     };
   }, [scriptId]);
 
   const handleUiEvent = useCallback(async (ev: UIEventPayload) => {
     if (!sandboxRef.current) return;
-    setSnapshot(await sandboxRef.current.sendUiEvent(ev));
+    const seq = ++runSeqRef.current;
+    const snap = await sandboxRef.current.sendUiEvent(ev);
+    if (!mountedRef.current || seq !== runSeqRef.current || snap.cancelled) return;
+    setSnapshot(snap);
   }, []);
 
   const hasUi = Boolean(snapshot?.uiRoot);
@@ -141,49 +160,56 @@ export const EmbedView: React.FC<EmbedViewProps> = ({ scriptId }) => {
           {error}
         </div>
       ) : (
-        <div
-          className={`flex-1 grid gap-3 min-h-0 ${
-            effectiveMode === 'both' ? 'grid-cols-1 md:grid-cols-12' : 'grid-cols-1'
-          }`}
-        >
-          {(effectiveMode === 'both' || effectiveMode === 'ui') && (
-            <div
-              className={`${
-                effectiveMode === 'both' ? 'md:col-span-5' : ''
-              } rounded-lg border border-[#262632] bg-[#17171e] p-3 flex flex-col gap-2 overflow-y-auto`}
-            >
-              <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#c8c8da]">
-                <LayoutPanelLeft className="w-3.5 h-3.5 text-[#6691ff]" />
-                <span>ScriptUI 面板</span>
-              </div>
-              <ScriptUIRenderer root={snapshot?.uiRoot ?? null} onEvent={handleUiEvent} />
+        <div className="flex-1 flex flex-col gap-2.5 min-h-0">
+          {snapshot?.error && (
+            <div className="rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-300 font-mono">
+              {snapshot.error}
             </div>
           )}
+          <div
+            className={`flex-1 grid gap-3 min-h-0 ${
+              effectiveMode === 'both' ? 'grid-cols-1 md:grid-cols-12' : 'grid-cols-1'
+            }`}
+          >
+            {(effectiveMode === 'both' || effectiveMode === 'ui') && (
+              <div
+                className={`${
+                  effectiveMode === 'both' ? 'md:col-span-5' : ''
+                } rounded-lg border border-[#262632] bg-[#17171e] p-3 flex flex-col gap-2 overflow-y-auto`}
+              >
+                <div className="flex items-center gap-1.5 text-[11px] font-medium text-[#c8c8da]">
+                  <LayoutPanelLeft className="w-3.5 h-3.5 text-[#6691ff]" />
+                  <span>ScriptUI 面板</span>
+                </div>
+                <ScriptUIRenderer root={snapshot?.uiRoot ?? null} onEvent={handleUiEvent} />
+              </div>
+            )}
 
-          {(effectiveMode === 'both' || effectiveMode === 'comp') && (
-            <div
-              className={`${
-                effectiveMode === 'both' ? 'md:col-span-7' : ''
-              } rounded-lg border border-[#262632] bg-[#17171e] p-3 flex flex-col gap-2`}
-            >
-              <div className="flex items-center justify-between text-[11px] font-medium text-[#c8c8da]">
-                <span className="inline-flex items-center gap-1.5">
-                  <Film className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>合成画布预览</span>
-                </span>
-                {snapshot && (
-                  <span className="font-mono text-[10px] text-[#7a7a90]">
-                    {snapshot.executionMs}ms · Null-Origin CSP
+            {(effectiveMode === 'both' || effectiveMode === 'comp') && (
+              <div
+                className={`${
+                  effectiveMode === 'both' ? 'md:col-span-7' : ''
+                } rounded-lg border border-[#262632] bg-[#17171e] p-3 flex flex-col gap-2`}
+              >
+                <div className="flex items-center justify-between text-[11px] font-medium text-[#c8c8da]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Film className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>合成画布预览</span>
                   </span>
-                )}
+                  {snapshot && (
+                    <span className="font-mono text-[10px] text-[#7a7a90]">
+                      {snapshot.executionMs}ms · Null-Origin CSP
+                    </span>
+                  )}
+                </div>
+                <CompViewport
+                  comps={snapshot?.comps ?? []}
+                  activeCompId={snapshot?.activeCompId ?? null}
+                  compact
+                />
               </div>
-              <CompViewport
-                comps={snapshot?.comps ?? []}
-                activeCompId={snapshot?.activeCompId ?? null}
-                compact
-              />
-            </div>
-          )}
+            )}
+          </div>
         </div>
       )}
     </div>

@@ -14,6 +14,7 @@ declare global {
           'error-callback'?: () => void;
         },
       ) => string;
+      reset?: (widgetId?: string) => void;
       remove?: (widgetId: string) => void;
     };
   }
@@ -22,23 +23,36 @@ declare global {
 interface TurnstileWidgetProps {
   siteKey: string;
   onToken: (token: string) => void;
+  resetNonce?: number;
 }
 
 const SCRIPT_ID = 'cf-turnstile-api-script';
 
-export const TurnstileWidget: React.FC<TurnstileWidgetProps> = ({ siteKey, onToken }) => {
+export const TurnstileWidget: React.FC<TurnstileWidgetProps> = ({
+  siteKey,
+  onToken,
+  resetNonce,
+}) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const widgetIdRef = useRef<string | null>(null);
+  const prevResetNonceRef = useRef<number | undefined>(resetNonce);
   const onTokenRef = useRef(onToken);
   onTokenRef.current = onToken;
 
   useEffect(() => {
     if (!siteKey) return;
+    let cancelled = false;
+    let attachedScript: HTMLScriptElement | null = null;
 
     const mountWidget = () => {
-      if (!containerRef.current || !window.turnstile) return;
+      if (cancelled || !containerRef.current || !window.turnstile) return;
+      if (attachedScript) {
+        attachedScript.removeEventListener('load', mountWidget);
+        attachedScript = null;
+      }
       if (widgetIdRef.current && window.turnstile.remove) {
         window.turnstile.remove(widgetIdRef.current);
+        widgetIdRef.current = null;
       }
       widgetIdRef.current = window.turnstile.render(containerRef.current, {
         sitekey: siteKey,
@@ -61,19 +75,34 @@ export const TurnstileWidget: React.FC<TurnstileWidgetProps> = ({ siteKey, onTok
         script.defer = true;
         document.head.appendChild(script);
       }
+      attachedScript = script;
       script.addEventListener('load', mountWidget);
-      return () => {
-        script?.removeEventListener('load', mountWidget);
-      };
+      if (window.turnstile) {
+        mountWidget();
+      }
     }
 
     return () => {
+      cancelled = true;
+      if (attachedScript) {
+        attachedScript.removeEventListener('load', mountWidget);
+      }
       if (widgetIdRef.current && window.turnstile?.remove) {
         window.turnstile.remove(widgetIdRef.current);
         widgetIdRef.current = null;
       }
     };
   }, [siteKey]);
+
+  useEffect(() => {
+    if (resetNonce === prevResetNonceRef.current) return;
+    prevResetNonceRef.current = resetNonce;
+    if (!resetNonce) return;
+    if (widgetIdRef.current) {
+      window.turnstile?.reset?.(widgetIdRef.current);
+    }
+    onTokenRef.current('');
+  }, [resetNonce]);
 
   if (!siteKey) {
     return (

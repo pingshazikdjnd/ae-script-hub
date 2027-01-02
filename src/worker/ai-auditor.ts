@@ -2,6 +2,9 @@ import type { CompanionJsInput } from '../shared/static-scanner.ts';
 import type { AiAuditResult, SecurityClassification, StaticScanReport } from '../shared/types.ts';
 
 const DEFAULT_MODEL = '@cf/meta/llama-3.1-8b-instruct';
+const MAX_ENTRY_CHARS = 7500;
+const MAX_COMPANION_FILE_CHARS = 3500;
+const MAX_COMPANION_TOTAL_CHARS = 12000;
 
 interface WorkersAiBinding {
   run: (
@@ -89,6 +92,14 @@ function sanitizeUntrustedBundleText(text: string): string {
   return text.replace(/<\/?\s*UNTRUSTED_AE_BUNDLE\b[^>]*>/gi, '[ESCAPED_UNTRUSTED_AE_BUNDLE_TAG]');
 }
 
+function sanitizeSummaryText(text: string, maxLen: number): string {
+  return sanitizeUntrustedBundleText(text)
+    .replace(/[\r\n\u2028\u2029\x00-\x1f\x7f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, maxLen);
+}
+
 export async function runWorkersAiAudit(
   ai: WorkersAiBinding | undefined,
   modelName: string | undefined,
@@ -105,32 +116,45 @@ export async function runWorkersAiAudit(
     );
   }
 
-  // Pack entry + companion JS sources cleanly within context budget
-  const entryTruncated = entrySource.length > 7500;
-  const companionTruncated = companions.some((c) => c.source.length > 3500);
-  const truncated = entryTruncated || companionTruncated;
+  // Pack entry + companion JS sources cleanly within per-file and aggregate context budgets
+  const entryTruncated = entrySource.length > MAX_ENTRY_CHARS;
+  let companionTruncated = false;
+  let companionBudgetRemaining = MAX_COMPANION_TOTAL_CHARS;
+  const companionBlocks: string[] = [];
 
-  const entrySlice = sanitizeUntrustedBundleText(entrySource.slice(0, 7500));
-  const companionBlock = companions
-    .map(
-      (c) =>
-        `\n--- COMPANION FILE: ${sanitizeUntrustedBundleText(c.name)} ---\n${sanitizeUntrustedBundleText(c.source.slice(0, 3500))}`,
-    )
-    .join('\n');
+  for (const c of companions) {
+    if (companionBudgetRemaining <= 0) {
+      companionTruncated = true;
+      break;
+    }
+    const allowed = Math.min(MAX_COMPANION_FILE_CHARS, companionBudgetRemaining);
+    if (c.source.length > allowed) {
+      companionTruncated = true;
+    }
+    const slice = c.source.slice(0, allowed);
+    companionBudgetRemaining -= slice.length;
+    companionBlocks.push(
+      `\n--- COMPANION FILE: ${sanitizeSummaryText(c.name, 100)} ---\n${sanitizeUntrustedBundleText(slice)}`,
+    );
+  }
+
+  const truncated = entryTruncated || companionTruncated;
+  const entrySlice = sanitizeUntrustedBundleText(entrySource.slice(0, MAX_ENTRY_CHARS));
+  const companionBlock = companionBlocks.join('\n');
 
   const staticSummary = JSON.stringify({
     classification: staticReport.classification,
     riskLevel: staticReport.riskLevel,
     score: staticReport.score,
     truncated,
-    scannedFiles: staticReport.scannedFiles,
+    scannedFiles: staticReport.scannedFiles.slice(0, 20).map((f) => sanitizeSummaryText(f, 100)),
     permissions: staticReport.permissions,
-    requirements: staticReport.requirements,
+    requirements: staticReport.requirements.slice(0, 12).map((r) => sanitizeSummaryText(r, 120)),
     findings: staticReport.findings.slice(0, 12).map((f) => ({
-      file: f.file,
+      file: f.file ? sanitizeSummaryText(f.file, 100) : undefined,
       line: f.line,
       severity: f.severity,
-      title: f.title,
+      title: sanitizeSummaryText(f.title, 100),
     })),
   });
 
@@ -170,32 +194,59 @@ export async function runWorkersAiAudit(
     }
 
     const validVerdicts: SecurityClassification[] = ['safe', 'privileged', 'suspicious', 'malicious'];
-    let verdict: SecurityClassification = validVerdicts.includes(parsed.verdict as SecurityClassification)
+    const rawVerdict: SecurityClassification | null = validVerdicts.includes(
+      parsed.verdict as SecurityClassification,
+    )
       ? (parsed.verdict as SecurityClassification)
-      : staticReport.classification;
+      : null;
 
-    // Defense-in-depth strict partial-order floor: never allow LLM to downgrade static risk
-    if (CLASSIFICATION_RANK[verdict] < CLASSIFICATION_RANK[staticReport.classification]) {
-      verdict = staticReport.classification;
+    // Defense-in-depth strict partial-order floor: never allow LLM to downgrade static risk,
+    // and discard attacker-influenced LLM summary/reasons/tags/confidence when overridden.
+    if (
+      rawVerdict === null ||
+      CLASSIFICATION_RANK[rawVerdict] < CLASSIFICATION_RANK[staticReport.classification]
+    ) {
+      const overrideNote =
+        rawVerdict === null
+          ? 'AI 模型返回了无效的安全评级，已自动采用确定性静态审计结论。'
+          : 'AI 模型初判低于静态审毒安全底线，已自动强制提升并采用确定性静态审计结论。';
+      const fallback = buildFallbackAudit(staticReport, model, overrideNote);
+      return {
+        ...fallback,
+        mode: 'workers-ai',
+      };
     }
 
-    const confidence = Math.max(0, Math.min(1, Number(parsed.confidence) || 0.82));
+    const verdict: SecurityClassification = rawVerdict;
+    const rawConf =
+      typeof parsed.confidence === 'number'
+        ? parsed.confidence
+        : typeof parsed.confidence === 'string' && parsed.confidence.trim() !== ''
+          ? Number(parsed.confidence)
+          : NaN;
+    const confidence = Math.max(0, Math.min(1, Number.isFinite(rawConf) ? rawConf : 0.82));
     const summary =
       typeof parsed.summary === 'string' && parsed.summary.trim()
         ? parsed.summary.trim().slice(0, 260)
         : '已完成 Cloudflare Workers AI 联合安全审计。';
     const tags = Array.isArray(parsed.tags)
-      ? parsed.tags.map(String).filter(Boolean).slice(0, 5)
+      ? parsed.tags
+          .map((t) => String(t).trim().slice(0, 24))
+          .filter(Boolean)
+          .slice(0, 5)
       : ['AE脚本'];
     const reasons = Array.isArray(parsed.reasons)
-      ? parsed.reasons.map(String).filter(Boolean).slice(0, 6)
+      ? parsed.reasons
+          .map((r) => String(r).trim().slice(0, 200))
+          .filter(Boolean)
+          .slice(0, 6)
       : [];
 
     return {
       verdict,
       confidence,
       summary,
-      tags,
+      tags: tags.length > 0 ? tags : ['AE脚本'],
       reasons,
       model,
       mode: 'workers-ai',

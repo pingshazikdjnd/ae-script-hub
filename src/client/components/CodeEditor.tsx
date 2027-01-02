@@ -101,6 +101,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const viewRef = useRef<EditorView | null>(null);
   const readOnlyComp = useRef(new Compartment());
+  const syncingExternalRef = useRef(false);
   const onChangeRef = useRef(onChange);
   onChangeRef.current = onChange;
 
@@ -117,7 +118,7 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
         riskHighlightField,
         readOnlyComp.current.of(EditorState.readOnly.of(readOnly)),
         EditorView.updateListener.of((update) => {
-          if (update.docChanged && onChangeRef.current) {
+          if (update.docChanged && !syncingExternalRef.current && onChangeRef.current) {
             onChangeRef.current(update.state.doc.toString());
           }
         }),
@@ -152,9 +153,14 @@ export const CodeEditor: React.FC<CodeEditorProps> = ({
     if (!view) return;
     const current = view.state.doc.toString();
     if (current !== value) {
-      view.dispatch({
-        changes: { from: 0, to: current.length, insert: value },
-      });
+      syncingExternalRef.current = true;
+      try {
+        view.dispatch({
+          changes: { from: 0, to: current.length, insert: value },
+        });
+      } finally {
+        syncingExternalRef.current = false;
+      }
     }
   }, [value]);
 

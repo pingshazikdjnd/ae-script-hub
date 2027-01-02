@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import type { VfxBlendHint } from '../../shared/types.ts';
 import {
   normalizeVfxTags,
-  parseByteRange,
+  parseHttpRangeHeader,
   validateVfxUploadMeta,
   VFX_MAX_POSTER_BYTES,
 } from '../../shared/vfx-utils.ts';
@@ -40,6 +40,7 @@ function getSafeVideoMime(raw: string | null | undefined): string {
 
 function detectVideoContainer(
   bytes: Uint8Array,
+  fileByteSize: number,
 ): 'mp4_mov' | 'webm' | null {
   if (
     bytes.length >= 4 &&
@@ -48,15 +49,62 @@ function detectVideoContainer(
     bytes[2] === 0xdf &&
     bytes[3] === 0xa3
   ) {
+    if (bytes.byteLength >= 16) {
+      let hasWebmToken = false;
+      for (let i = 4; i + 4 <= bytes.byteLength; i++) {
+        if (
+          bytes[i] === 0x77 &&
+          bytes[i + 1] === 0x65 &&
+          bytes[i + 2] === 0x62 &&
+          bytes[i + 3] === 0x6d
+        ) {
+          hasWebmToken = true;
+          break;
+        }
+      }
+      if (!hasWebmToken) return null;
+    }
     return 'webm';
   }
-  if (bytes.length >= 8) {
+  if (bytes.length >= 8 && fileByteSize >= 8) {
     const atomSize =
       ((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0;
     const atomType = String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]);
-    if ((atomSize === 1 || atomSize >= 8) && MP4_MOV_ATOM_TYPES.has(atomType)) {
-      return 'mp4_mov';
+    if (!MP4_MOV_ATOM_TYPES.has(atomType)) {
+      return null;
     }
+
+    let boxSize: number;
+    let headerSize: number;
+    if (atomSize === 1) {
+      if (bytes.byteLength < 16 || fileByteSize < 16) return null;
+      const hi = ((bytes[8] << 24) | (bytes[9] << 16) | (bytes[10] << 8) | bytes[11]) >>> 0;
+      const lo = ((bytes[12] << 24) | (bytes[13] << 16) | (bytes[14] << 8) | bytes[15]) >>> 0;
+      const extendedSize = hi * 4294967296 + lo;
+      if (!Number.isSafeInteger(extendedSize) || extendedSize < 16 || extendedSize > fileByteSize) {
+        return null;
+      }
+      boxSize = extendedSize;
+      headerSize = 16;
+    } else if (atomSize >= 8 && atomSize <= fileByteSize) {
+      boxSize = atomSize;
+      headerSize = 8;
+    } else {
+      return null;
+    }
+
+    if (atomType === 'ftyp') {
+      if (boxSize < headerSize + 8 || bytes.byteLength < headerSize + 8) {
+        return null;
+      }
+      for (let i = 0; i < 4; i++) {
+        const b = bytes[headerSize + i];
+        if (b < 0x20 || b > 0x7e) {
+          return null;
+        }
+      }
+    }
+    return 'mp4_mov';
   }
   return null;
 }
@@ -143,6 +191,10 @@ vfxRoutes.post('/', async (c) => {
       return c.json({ error: 'Content-Length 请求头格式不合法' }, 400);
     }
     throw err;
+  }
+
+  if (c.env.TURNSTILE_SITE_KEY?.trim() && !c.env.TURNSTILE_SECRET_KEY?.trim()) {
+    return c.json({ error: '服务器人机验证配置不完整（缺少 TURNSTILE_SECRET_KEY），已暂停公开投稿。' }, 503);
   }
 
   await ensureSchema(c.env.DB);
@@ -234,9 +286,9 @@ vfxRoutes.post('/', async (c) => {
 
   const headSlice =
     typeof videoEntry.slice === 'function'
-      ? new Uint8Array(await videoEntry.slice(0, 16).arrayBuffer())
-      : new Uint8Array(await videoEntry.arrayBuffer()).subarray(0, 16);
-  const detectedContainer = detectVideoContainer(headSlice);
+      ? new Uint8Array(await videoEntry.slice(0, 64).arrayBuffer())
+      : new Uint8Array(await videoEntry.arrayBuffer()).subarray(0, 64);
+  const detectedContainer = detectVideoContainer(headSlice, videoEntry.size);
   const expectsWebm = /\.webm$/i.test(safeName) || /\.webm$/i.test(videoEntry.name.trim());
   if (!detectedContainer || (expectsWebm ? detectedContainer !== 'webm' : detectedContainer !== 'mp4_mov')) {
     return c.json({ error: '视频文件头魔数校验失败，请上传有效的 MP4 / MOV / WebM 视频文件' }, 400);
@@ -258,8 +310,7 @@ vfxRoutes.post('/', async (c) => {
       httpMetadata: { contentType: mimeType },
       customMetadata: { vfxId: id, filename: safeName },
     };
-    const videoBuffer = await videoEntry.arrayBuffer();
-    await c.env.SCRIPTS_BUCKET.put(videoR2Key, videoBuffer, putVideoOptions);
+    await c.env.SCRIPTS_BUCKET.put(videoR2Key, videoEntry, putVideoOptions);
     writtenKeys.push(videoR2Key);
 
     if (posterBytes && posterContentType) {
@@ -355,40 +406,65 @@ vfxRoutes.get('/:id/video', async (c) => {
 
   const safeVideoMime = getSafeVideoMime(row.mime_type);
   const rangeHeader = c.req.header('range') ?? null;
-  const totalSize = Number(row.byte_size ?? 0);
+  const declaredSize = Number(row.byte_size ?? 0);
 
   if (rangeHeader !== null) {
-    const parsedRange = parseByteRange(rangeHeader, totalSize);
-    if (!parsedRange) {
-      return new Response(null, {
-        status: 416,
-        headers: {
-          'Content-Range': `bytes */${totalSize}`,
-          'Accept-Ranges': 'bytes',
-        },
-      });
+    let totalSize = declaredSize;
+    if (!Number.isFinite(totalSize) || totalSize <= 0) {
+      const head =
+        typeof c.env.SCRIPTS_BUCKET.head === 'function'
+          ? await c.env.SCRIPTS_BUCKET.head(row.r2_key)
+          : null;
+      if (head) totalSize = head.size;
     }
-    const length = parsedRange.end - parsedRange.start + 1;
-    const obj = await c.env.SCRIPTS_BUCKET.get(row.r2_key, {
-      range: { offset: parsedRange.start, length },
-    });
-    if (!obj) return c.json({ error: 'R2 视频文件丢失' }, 404);
-    return new Response(obj.body, {
-      status: 206,
-      headers: {
-        'Content-Type': safeVideoMime,
-        'X-Content-Type-Options': 'nosniff',
-        'Content-Security-Policy': "default-src 'none'; sandbox",
-        'Accept-Ranges': 'bytes',
-        'Content-Range': `bytes ${parsedRange.start}-${parsedRange.end}/${totalSize}`,
-        'Content-Length': String(length),
-        'Cache-Control': 'public, max-age=86400',
-      },
-    });
+    if (Number.isFinite(totalSize) && totalSize > 0) {
+      const parsedRange = parseHttpRangeHeader(rangeHeader, totalSize);
+      if (parsedRange.status === 'unsatisfiable') {
+        return new Response(null, {
+          status: 416,
+          headers: {
+            'Content-Range': `bytes */${totalSize}`,
+            'Accept-Ranges': 'bytes',
+          },
+        });
+      }
+      if (parsedRange.status === 'range') {
+        const length = parsedRange.end - parsedRange.start + 1;
+        const obj = await c.env.SCRIPTS_BUCKET.get(row.r2_key, {
+          range: { offset: parsedRange.start, length },
+        });
+        if (!obj) return c.json({ error: 'R2 视频文件丢失' }, 404);
+        return new Response(obj.body, {
+          status: 206,
+          headers: {
+            'Content-Type': safeVideoMime,
+            'X-Content-Type-Options': 'nosniff',
+            'Content-Security-Policy': "default-src 'none'; sandbox",
+            'Accept-Ranges': 'bytes',
+            'Content-Range': `bytes ${parsedRange.start}-${parsedRange.end}/${totalSize}`,
+            'Content-Length': String(length),
+            'Cache-Control': 'public, max-age=86400',
+          },
+        });
+      }
+    }
   }
 
   const obj = await c.env.SCRIPTS_BUCKET.get(row.r2_key);
   if (!obj) return c.json({ error: 'R2 视频文件丢失' }, 404);
+  if (rangeHeader !== null && (!Number.isFinite(declaredSize) || declaredSize <= 0)) {
+    const fallbackRange = parseHttpRangeHeader(rangeHeader, obj.size);
+    if (fallbackRange.status === 'unsatisfiable') {
+      await obj.body?.cancel().catch(() => {});
+      return new Response(null, {
+        status: 416,
+        headers: {
+          'Content-Range': `bytes */${obj.size}`,
+          'Accept-Ranges': 'bytes',
+        },
+      });
+    }
+  }
   return new Response(obj.body, {
     headers: {
       'Content-Type': safeVideoMime,
@@ -461,6 +537,8 @@ vfxRoutes.get('/:id/download', async (c) => {
     headers: {
       'Content-Type': getSafeVideoMime(row.mime_type),
       'X-Content-Type-Options': 'nosniff',
+      'Content-Security-Policy': "default-src 'none'; sandbox",
+      'Content-Length': String(obj.size),
       'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(row.filename)}`,
     },
   });
@@ -491,10 +569,20 @@ vfxRoutes.post('/:id/like', async (c) => {
 
 vfxRoutes.delete('/:id', async (c) => {
   const id = c.req.param('id');
+  await ensureSchema(c.env.DB);
+  const ip = getClientIp(c.req.raw);
+  const rl = await checkRateLimit(c.env.DB, ip, 'vfx_delete', 15, 600);
+  if (!rl.allowed) {
+    return c.json(
+      { error: `删除特效短片过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
+      429,
+      { 'Retry-After': String(rl.retryAfterSec) },
+    );
+  }
+
   const token = c.req.header('x-manage-token')?.trim();
   if (!token) return c.json({ error: '缺少作者管理口令 (X-Manage-Token)' }, 401);
 
-  await ensureSchema(c.env.DB);
   const row = await c.env.DB.prepare('SELECT * FROM vfx_clips WHERE id = ?')
     .bind(id)
     .first<DbVfxClipRow>();

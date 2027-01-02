@@ -472,7 +472,9 @@ export const VfxGallery: React.FC<VfxGalleryProps> = ({ turnstileSiteKey, onUseI
       )}
 
       {/* Quick Preview Modal with Live Blend Simulation */}
-      {inspectClip && (
+      {inspectClip && (() => {
+        const inspectBlendMeta = VFX_BLEND_META[inspectClip.blendHint] ?? VFX_BLEND_META.screen_add;
+        return (
         <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="w-full max-w-2xl rounded-xl border border-[#343442] bg-[#1a1a22] shadow-2xl overflow-hidden text-xs">
             <div className="flex items-center justify-between px-4 py-3 border-b border-[#2a2a36] bg-[#14141a]">
@@ -520,11 +522,9 @@ export const VfxGallery: React.FC<VfxGalleryProps> = ({ turnstileSiteKey, onUseI
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2 flex-wrap">
                   <span
-                    className={`px-2 py-0.5 rounded border text-[11px] ${
-                      VFX_BLEND_META[inspectClip.blendHint].badgeClass
-                    }`}
+                    className={`px-2 py-0.5 rounded border text-[11px] ${inspectBlendMeta.badgeClass}`}
                   >
-                    {VFX_BLEND_META[inspectClip.blendHint].label}
+                    {inspectBlendMeta.label}
                   </span>
                   {inspectClip.blendHint === 'screen_add' && (
                     <label className="inline-flex items-center gap-1.5 text-[11px] text-[#c0c8e0] cursor-pointer">
@@ -564,13 +564,14 @@ export const VfxGallery: React.FC<VfxGalleryProps> = ({ turnstileSiteKey, onUseI
 
               <div className="rounded-lg bg-[#121218] border border-[#272733] p-3 space-y-1 text-[11px] text-[#a4a4ba]">
                 <p className="text-cyan-200 font-medium">AE 导入用法提示：</p>
-                <p>{VFX_BLEND_META[inspectClip.blendHint].aeTip}</p>
+                <p>{inspectBlendMeta.aeTip}</p>
                 {inspectClip.description && <p className="text-[#d0d0e0] pt-1">作者备注：{inspectClip.description}</p>}
               </div>
             </div>
           </div>
         </div>
-      )}
+        );
+      })()}
 
       <VfxUploadModal
         open={uploadOpen}

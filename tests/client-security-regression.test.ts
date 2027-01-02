@@ -2,7 +2,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { SAMPLE_SCRIPTS } from '../src/shared/sample-scripts.ts';
-import type { CompIR, LayerIR, SandboxSnapshot, VirtualAssetsInput } from '../src/shared/types.ts';
+import type {
+  CompIR,
+  LayerIR,
+  SandboxSnapshot,
+  ScriptDetail,
+  VirtualAssetsInput,
+} from '../src/shared/types.ts';
 import { bootAeSandboxEngine } from '../src/client/sandbox/ae-engine.ts';
 import {
   AeSandboxClient,
@@ -14,6 +20,7 @@ import {
   applyParentTransformChain,
   computeAudioSyncedCompTime,
   detectSpectrumLayers,
+  estimateLayerBounds,
   evalSafeExpression,
   formatTimecode,
   isAllowedRenderImageUrl,
@@ -24,8 +31,14 @@ import {
 } from '../src/client/renderer/comp-renderer.ts';
 import {
   clearSafeExpressionCacheForTest,
+  compileSafeExpressionAst,
   getSafeExpressionCacheSize,
 } from '../src/client/renderer/safe-expr.ts';
+import {
+  loadBundledPreviewAssets,
+  parseEmbedIdFromPath,
+  parseScriptIdFromPath,
+} from '../src/client/utils/bundle-assets.ts';
 
 const exprCtx: ExprContext = {
   duration: 10,
@@ -1673,4 +1686,850 @@ describe('client security, concurrency & renderer regression suite', () => {
     expect(outputs[0].snapshot.uiRoot?.title).toBe('Test');
     expect(outputs[0].snapshot.comps).toHaveLength(1);
   }, 15_000);
+
+  it('sanitizes and caps layer.transform keyframes/expressions and oversized textData at host boundary', () => {
+    const wl = collectVirtualAssetWhitelist();
+
+    const oversizedVecKeyframes = Array.from({ length: 300 }, (_, i) => ({
+      time: 300 - i,
+      value: [i, i * 2, 999, 888],
+      easing: i % 2 === 0 ? 'easeOut' : 'bogusEasing',
+      extraKfProp: 'strip-me',
+    }));
+    const oversizedNumKeyframes = Array.from({ length: 310 }, (_, i) => ({
+      time: 310 - i,
+      value: i,
+      easing: i === 0 ? 'hold' : 'invalid',
+      leaked: true,
+    }));
+
+    const hugeText = 'a\n'.repeat(150_000);
+    const hugeSingleLine = 'Z'.repeat(20_000);
+
+    const dirtySnap = {
+      uiRoot: null,
+      activeCompId: 'c-tf',
+      logs: [],
+      executionMs: 1,
+      comps: [
+        {
+          id: 'c-tf',
+          name: 'TransformSanitize',
+          width: 1280,
+          height: 720,
+          duration: 10,
+          frameRate: 30,
+          bgColor: [0, 0, 0],
+          layers: [
+            {
+              id: 'l-tf',
+              index: 1,
+              name: 'TextAndTransform',
+              kind: 'text',
+              enabled: true,
+              inPoint: 0,
+              outPoint: 10,
+              textData: {
+                text: hugeText,
+                fontSize: 48,
+                fillColor: [1, 1, 1],
+                extraField: 'drop',
+              },
+              textKeyframes: [
+                {
+                  time: 5,
+                  easing: 'invalid-ease',
+                  value: { text: hugeSingleLine, fontSize: 36, fillColor: [1, 0, 0] },
+                },
+                {
+                  time: 1,
+                  easing: 'linear',
+                  value: { text: hugeText, fontSize: 40, fillColor: [0, 1, 0] },
+                },
+              ],
+              transform: {
+                anchorPoint: {
+                  value: [1, 2, 3],
+                  keyframes: [],
+                  extraChannelProp: 'drop',
+                },
+                position: {
+                  value: [100, 200, 300],
+                  keyframes: [
+                    { time: Number.NaN, value: [1, 2], easing: 'linear' },
+                    { time: 2, value: [1], easing: 'linear' },
+                    ...oversizedVecKeyframes,
+                  ],
+                  expression: '1+'.repeat(1100) + '1', // > 2000 chars -> stripped
+                  injected: 'drop',
+                },
+                scale: {
+                  value: [100, 100, 100],
+                  keyframes: [],
+                  expression: { notAString: true },
+                },
+                rotation: {
+                  value: 0,
+                  keyframes: oversizedNumKeyframes,
+                  expression: 'time * 45',
+                },
+                opacity: {
+                  value: 100,
+                  keyframes: [],
+                },
+                unexpectedTransformProp: 'drop',
+              },
+            },
+          ],
+        },
+      ],
+    } as unknown as SandboxSnapshot;
+
+    const clean = sanitizeSnapshotAssets(dirtySnap, wl);
+    const layer = clean.comps[0].layers[0];
+    expect(layer).toBeDefined();
+
+    // Transform channels cloned, capped (<= 256), sorted ascending, exact vec2, valid easings, extra props stripped
+    const tf = layer.transform as unknown as Record<string, unknown>;
+    expect('unexpectedTransformProp' in tf).toBe(false);
+    expect('extraChannelProp' in (layer.transform.anchorPoint as unknown as Record<string, unknown>)).toBe(false);
+    expect('injected' in (layer.transform.position as unknown as Record<string, unknown>)).toBe(false);
+
+    expect(layer.transform.anchorPoint.value).toEqual([1, 2]);
+    expect(layer.transform.position.value).toEqual([100, 200]);
+    expect(layer.transform.scale.value).toEqual([100, 100]);
+    expect(layer.transform.position.expression).toBeUndefined();
+    expect(layer.transform.scale.expression).toBeUndefined();
+    expect(layer.transform.rotation.expression).toBe('time * 45');
+
+    const posKfs = layer.transform.position.keyframes;
+    expect(posKfs.length).toBeLessThanOrEqual(256);
+    expect(posKfs.length).toBeGreaterThan(200);
+    for (let i = 0; i < posKfs.length; i++) {
+      expect(posKfs[i].value).toHaveLength(2);
+      expect(Number.isFinite(posKfs[i].value[0]) && Number.isFinite(posKfs[i].value[1])).toBe(true);
+      expect(['linear', 'easeIn', 'easeOut', 'easeInOut', 'hold']).toContain(posKfs[i].easing);
+      expect('extraKfProp' in (posKfs[i] as unknown as Record<string, unknown>)).toBe(false);
+      if (i > 0) expect(posKfs[i].time).toBeGreaterThanOrEqual(posKfs[i - 1].time);
+    }
+
+    const rotKfs = layer.transform.rotation.keyframes;
+    expect(rotKfs).toHaveLength(256);
+    for (let i = 0; i < rotKfs.length; i++) {
+      expect(['linear', 'easeIn', 'easeOut', 'easeInOut', 'hold']).toContain(rotKfs[i].easing);
+      expect('leaked' in (rotKfs[i] as unknown as Record<string, unknown>)).toBe(false);
+      if (i > 0) expect(rotKfs[i].time).toBeGreaterThanOrEqual(rotKfs[i - 1].time);
+    }
+    // Last keyframe (original i=0, time=310) preserves 'hold'; invalid easings default to 'linear'
+    expect(rotKfs[rotKfs.length - 1].easing).toBe('hold');
+    expect(rotKfs[0].easing).toBe('linear');
+
+    // Oversized textData & textKeyframes capped at <= 8192 chars and <= 200 lines, and sorted by time
+    expect(layer.textData).toBeDefined();
+    expect(layer.textData!.text.length).toBeLessThanOrEqual(8192);
+    expect(layer.textData!.text.split(/\r?\n/).length).toBeLessThanOrEqual(200);
+    expect('extraField' in (layer.textData as unknown as Record<string, unknown>)).toBe(false);
+
+    expect(layer.textKeyframes).toHaveLength(2);
+    expect(layer.textKeyframes![0].time).toBe(1);
+    expect(layer.textKeyframes![0].easing).toBe('linear');
+    expect(layer.textKeyframes![0].value.text.split(/\r?\n/).length).toBeLessThanOrEqual(200);
+    expect(layer.textKeyframes![1].time).toBe(5);
+    expect(layer.textKeyframes![1].easing).toBe('hold');
+    expect(layer.textKeyframes![1].value.text.length).toBeLessThanOrEqual(8192);
+
+    // Unsanitized 150k-line text layer still never overflows call stack in estimateLayerBounds
+    const rawHugeLayer: LayerIR = {
+      id: 'raw-huge',
+      index: 1,
+      name: 'RawHuge',
+      kind: 'text',
+      enabled: true,
+      inPoint: 0,
+      outPoint: 5,
+      textData: { text: hugeText, fontSize: 32, fillColor: [1, 1, 1] },
+      transform: makeLayerTransform(),
+    };
+    const bounds = estimateLayerBounds(rawHugeLayer, 0, exprCtx);
+    expect(Number.isFinite(bounds.w) && Number.isFinite(bounds.h)).toBe(true);
+    expect(bounds.h).toBeLessThanOrEqual(200 * 32 * 1.25 + 1);
+  });
+
+  it('coerces sourceText strings, breaks cyclic ScriptUI/Shape graphs, and prevents error-path snapshot double-throw in ae-engine', () => {
+    // 1. sourceText.setValue("Updated") & setValueAtTime(1, "Line 2") + primitive coercion + TextDocument("...")
+    const textSnap = runEngineInProcess(`
+      var c = app.project.items.addComp("TextTest", 1280, 720, 1, 5, 30);
+      var tl = c.layers.addText("Initial");
+      var st = tl.property("Source Text");
+      var doc = st.value;
+      doc.fontSize = 72;
+      doc.fillColor = [1, 0.5, 0];
+      st.setValue(doc);
+      st.setValue("Updated");
+      st.setValueAtTime(1, "Line 2");
+      st.setValueAtTime(2, 42);
+      st.setValueAtTime(3, new TextDocument("FromCtor"));
+    `);
+    expect(textSnap.error).toBeUndefined();
+    const textLayer = textSnap.comps[0]?.layers[0];
+    expect(textLayer?.textData?.text).toBe('FromCtor');
+    expect(textLayer?.textKeyframes).toHaveLength(3);
+    expect(textLayer?.textKeyframes?.[0]?.value.text).toBe('Line 2');
+    expect(textLayer?.textKeyframes?.[0]?.value.fontSize).toBe(72);
+    expect(textLayer?.textKeyframes?.[1]?.value.text).toBe('42');
+    expect(textLayer?.textKeyframes?.[2]?.value.text).toBe('FromCtor');
+
+    // Also verify simple setValue("Updated") without keyframes preserves style and never throws
+    const simpleTextSnap = runEngineInProcess(`
+      var c = app.project.items.addComp("Simple", 640, 360, 1, 3, 30);
+      var tl = c.layers.addText("Start");
+      var st = tl.property("Source Text");
+      var d = st.value;
+      d.fontSize = 64;
+      st.setValue(d);
+      st.setValue("Updated");
+    `);
+    expect(simpleTextSnap.error).toBeUndefined();
+    expect(simpleTextSnap.comps[0]?.layers[0]?.textData?.text).toBe('Updated');
+    expect(simpleTextSnap.comps[0]?.layers[0]?.textData?.fontSize).toBe(64);
+
+    // 2. Cyclic MockScriptUINode & cyclic MockShapePropertyGroup terminate cleanly without stack overflow
+    const cyclicSnap = runEngineInProcess(`
+      var w = new Window("palette", "CyclicUI");
+      var g1 = w.add("group");
+      var g2 = g1.add("group");
+      w.children.push(w);
+      g2.children.push(g1);
+      w.show();
+
+      var c = app.project.items.addComp("CyclicShape", 640, 360, 1, 3, 30);
+      var sl = c.layers.addShape();
+      var contents = sl.property("Contents");
+      var vg1 = contents.addProperty("ADBE Vector Group");
+      var vg2 = vg1.addProperty("ADBE Vector Group");
+      vg1.addProperty("ADBE Vector Shape - Rect");
+      vg2.children.push(vg1);
+      vg1.children.push(vg1);
+    `);
+    expect(cyclicSnap.error).toBeUndefined();
+    expect(cyclicSnap.uiRoot?.title).toBe('CyclicUI');
+    expect(cyclicSnap.comps[0]?.layers[0]?.shapeGroups?.length).toBeGreaterThan(0);
+
+    // 3. Error-path snapshot fallback in runScript & handleUiEvent never double-throws
+    let handler: ((raw: unknown) => void) | null = null;
+    let lastMsg: { requestId?: number; snapshot?: SandboxSnapshot } | null = null;
+    bootAeSandboxEngine(
+      (msg) => {
+        lastMsg = msg as { requestId?: number; snapshot?: SandboxSnapshot };
+      },
+      (cb) => {
+        handler = cb;
+      },
+      'iframe-worker-csp',
+    );
+
+    // 3a. runScript throws after corrupting activeUiRoot.toIR -> returns minimal safe error snapshot without throwing
+    expect(() =>
+      handler!({
+        kind: 'run',
+        requestId: 100,
+        source: `
+          var w = new Window("palette", "BreakRun");
+          w.show();
+          w.toIR = function() { throw new Error("ir-double-throw"); };
+          throw new Error("primary-script-error");
+        `,
+      }),
+    ).not.toThrow();
+    expect(lastMsg?.snapshot?.error).toBe('primary-script-error');
+    expect(lastMsg?.snapshot?.uiRoot).toBeNull();
+    expect(lastMsg?.snapshot?.comps).toEqual([]);
+
+    // 3b. handleUiEvent throws after corrupting activeUiRoot.toIR -> returns minimal safe error snapshot without throwing
+    handler!({
+      kind: 'run',
+      requestId: 101,
+      source: `
+        var w = new Window("palette", "BreakClick");
+        var b = w.add("button", undefined, "Crash");
+        b.onClick = function() {
+          w.toIR = function() { throw new Error("ui-ir-double-throw"); };
+          throw new Error("primary-click-error");
+        };
+        w.show();
+      `,
+    });
+    const btnId = lastMsg?.snapshot?.uiRoot?.children?.[0]?.id;
+    expect(btnId).toBeTruthy();
+    expect(() =>
+      handler!({
+        kind: 'ui_event',
+        requestId: 102,
+        event: { type: 'click', nodeId: btnId! },
+      }),
+    ).not.toThrow();
+    expect(lastMsg?.snapshot?.error).toBe('primary-click-error');
+    expect(lastMsg?.snapshot?.uiRoot).toBeNull();
+    expect(lastMsg?.snapshot?.comps).toEqual([]);
+  });
+
+  it('enforces MAX_PARSE_DEPTH on right-recursive chains in safe-expr while allowing normal expressions', () => {
+    clearSafeExpressionCacheForTest();
+
+    // Deep right-recursive assignment, conditional, and exponentiation chains must be rejected at parse time
+    const deepCases = [
+      'a='.repeat(200) + '1',
+      'a='.repeat(999) + '1',
+      '1?1:'.repeat(100) + '0',
+      '1?1:'.repeat(400) + '0',
+      '1**'.repeat(200) + '1',
+      '1**'.repeat(666) + '1',
+    ];
+    for (const expr of deepCases) {
+      expect(compileSafeExpressionAst(expr)).toBeNull();
+      expect(evalSafeExpression(expr, 0, 777, exprCtx)).toBe(777);
+    }
+
+    // Normal right-associative expressions continue to parse and evaluate accurately
+    expect(compileSafeExpressionAst('a = b = 2')).not.toBeNull();
+    expect(evalSafeExpression('var a = 0, b = 0; a = b = 2; a + b', 0, 777, exprCtx)).toBe(4);
+    expect(evalSafeExpression('1 ? 2 : 3', 0, 777, exprCtx)).toBe(2);
+    expect(evalSafeExpression('0 ? 2 : 3', 0, 777, exprCtx)).toBe(3);
+    expect(evalSafeExpression('2 ** 3 ** 2', 0, 777, exprCtx)).toBe(512);
+  });
+
+  it('catches fallbackHandler throws in sandbox iframe srcdoc and posts a structured error snapshot immediately', () => {
+    const srcdoc = buildSandboxIframeSrcdoc();
+    const scriptMatch = srcdoc.match(/<script>([\s\S]*?)<\/script>/);
+    expect(scriptMatch).not.toBeNull();
+    const iframeCode = scriptMatch![1];
+
+    // Source-level sanity: fallback exec path wraps fallbackHandler in try/catch
+    expect(iframeCode).toMatch(/try\s*\{\s*fallbackHandler\(msg\.payload\);/);
+
+    const parentMsgs: Array<{ __aeshSandbox?: boolean; payload?: Record<string, unknown> }> = [];
+    const iframeListeners: Array<(ev: unknown) => void> = [];
+    const parentHandle = {
+      postMessage(data: unknown) {
+        parentMsgs.push(data as { __aeshSandbox?: boolean; payload?: Record<string, unknown> });
+      },
+    };
+    const fakeIframeWin = {
+      parent: parentHandle,
+      addEventListener(type: string, cb: (ev: unknown) => void) {
+        if (type === 'message') iframeListeners.push(cb);
+      },
+    };
+    const fakeBlob = vi.fn(function () {
+      return {};
+    });
+    const fakeUrl = {
+      createObjectURL: vi.fn(() => 'blob:null/fail-worker'),
+      revokeObjectURL: vi.fn(),
+    };
+    // Force Worker construction to fail so iframe enters fallback mode
+    const throwingWorker = vi.fn(function () {
+      throw new Error('Worker blocked by CSP');
+    });
+
+    const runIframe = new Function('window', 'URL', 'Blob', 'Worker', iframeCode);
+    runIframe(fakeIframeWin, fakeUrl, fakeBlob, throwingWorker);
+
+    // Init with an engine whose fallback handler throws synchronously on exec
+    const throwingEngineSrc = `function(post, onMsg) {
+      onMsg(function() { throw new Error('fallback-boom'); });
+    }`;
+    for (const cb of iframeListeners) {
+      cb({
+        source: parentHandle,
+        data: { __aeshHost: true, kind: 'init', engineSrc: throwingEngineSrc },
+      });
+    }
+    expect(parentMsgs.some((m) => m.payload?.kind === 'ready')).toBe(true);
+
+    // Send exec and verify structured error snapshot is emitted immediately (no hang)
+    for (const cb of iframeListeners) {
+      cb({
+        source: parentHandle,
+        data: { __aeshHost: true, kind: 'exec', payload: { kind: 'run', requestId: 42, source: '' } },
+      });
+    }
+
+    const errMsg = parentMsgs.find((m) => m.payload?.requestId === 42);
+    expect(errMsg).toBeDefined();
+    const snap = errMsg?.payload?.snapshot as SandboxSnapshot | undefined;
+    expect(snap).toBeDefined();
+    expect(snap?.uiRoot).toBeNull();
+    expect(snap?.comps).toEqual([]);
+    expect(snap?.activeCompId).toBeNull();
+    expect(snap?.executionMs).toBe(0);
+    expect(snap?.error).toContain('fallback-boom');
+  });
+
+  it('guards malformed URI paths and probes bundled videos concurrently with timeout & cleanup', async () => {
+    vi.useFakeTimers();
+
+    // Malformed URI sequences return null without throwing URIError
+    expect(parseScriptIdFromPath('/s/%ZZ')).toBeNull();
+    expect(parseEmbedIdFromPath('/embed/%E0%A4%A')).toBeNull();
+    expect(parseScriptIdFromPath('/s/hello%20world')).toBe('hello world');
+    expect(parseEmbedIdFromPath('/embed/demo%2D1')).toBe('demo-1');
+
+    interface MockVideoEl {
+      preload: string;
+      muted: boolean;
+      videoWidth: number;
+      videoHeight: number;
+      duration: number;
+      src: string;
+      onloadedmetadata: (() => void) | null;
+      onerror: (() => void) | null;
+      pause: ReturnType<typeof vi.fn>;
+      load: ReturnType<typeof vi.fn>;
+      removeAttribute: ReturnType<typeof vi.fn>;
+    }
+
+    const createdVideos: MockVideoEl[] = [];
+    vi.stubGlobal('document', {
+      createElement: (tag: string) => {
+        if (tag !== 'video') throw new Error(`Unexpected tag: ${tag}`);
+        const el: MockVideoEl = {
+          preload: '',
+          muted: false,
+          videoWidth: 0,
+          videoHeight: 0,
+          duration: Number.NaN,
+          src: '',
+          onloadedmetadata: null,
+          onerror: null,
+          pause: vi.fn(),
+          load: vi.fn(),
+          removeAttribute: vi.fn((attr: string) => {
+            if (attr === 'src') el.src = '';
+          }),
+        };
+        createdVideos.push(el);
+        return el;
+      },
+    });
+
+    const script = {
+      id: 'script-1',
+      title: 'Video Bundle',
+      description: '',
+      author: 'tester',
+      filename: 'main.jsx',
+      byteSize: 100,
+      tags: [],
+      status: 'published',
+      riskLevel: 'low',
+      staticReport: {} as ScriptDetail['staticReport'],
+      aiAudit: null,
+      hasScriptUI: false,
+      hasCompPreview: true,
+      viewsCount: 0,
+      downloadsCount: 0,
+      likesCount: 0,
+      createdAt: '',
+      updatedAt: '',
+      source: '',
+      files: [
+        { name: 'stalled.mp4', role: 'asset', mimeType: 'video/mp4', byteSize: 1024 },
+        { name: 'fast.webm', role: 'asset', mimeType: 'video/webm', byteSize: 1024 },
+      ],
+    } as ScriptDetail;
+
+    const loadPromise = loadBundledPreviewAssets(script);
+
+    // Both videos must be probed concurrently before either resolves
+    expect(createdVideos).toHaveLength(2);
+
+    // Second video fires loadedmetadata immediately; first stalls indefinitely
+    createdVideos[1].videoWidth = 1280;
+    createdVideos[1].videoHeight = 720;
+    createdVideos[1].duration = 8.5;
+    createdVideos[1].onloadedmetadata?.();
+
+    // Advance past the 5000ms probe timeout so stalled video resolves cleanly
+    await vi.advanceTimersByTimeAsync(5100);
+    const assets = await loadPromise;
+
+    expect(assets.videos?.['stalled.mp4']).toEqual({
+      url: '/api/scripts/script-1/files/stalled.mp4',
+      name: 'stalled.mp4 (包内自带)',
+      width: 1920,
+      height: 1080,
+      duration: 6,
+    });
+    expect(assets.videos?.['fast.webm']).toEqual({
+      url: '/api/scripts/script-1/files/fast.webm',
+      name: 'fast.webm (包内自带)',
+      width: 1280,
+      height: 720,
+      duration: 8.5,
+    });
+    expect(assets.videoUrl).toBe('/api/scripts/script-1/files/stalled.mp4');
+
+    // Every temporary <video> element must be thoroughly cleaned up in finally
+    for (const v of createdVideos) {
+      expect(v.onloadedmetadata).toBeNull();
+      expect(v.onerror).toBeNull();
+      expect(v.pause).toHaveBeenCalledTimes(1);
+      expect(v.removeAttribute).toHaveBeenCalledWith('src');
+      expect(v.src).toBe('');
+      expect(v.load).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('manages useCanvasMedia first-record audio, capture track cleanup, unmount safety & StrictMode remount', async () => {
+    vi.useFakeTimers();
+
+    interface MiniHookState {
+      states: unknown[];
+      refs: Array<{ current: unknown }>;
+      callbacks: Array<{ deps?: unknown[]; fn: unknown }>;
+      effects: Array<{
+        deps?: unknown[];
+        create: () => void | (() => void);
+        cleanup?: () => void;
+        pending: boolean;
+      }>;
+      stateIdx: number;
+      refIdx: number;
+      cbIdx: number;
+      effectIdx: number;
+      postUnmountSetStates: number;
+      unmounted: boolean;
+    }
+
+    const hookState: MiniHookState = {
+      states: [],
+      refs: [],
+      callbacks: [],
+      effects: [],
+      stateIdx: 0,
+      refIdx: 0,
+      cbIdx: 0,
+      effectIdx: 0,
+      postUnmountSetStates: 0,
+      unmounted: false,
+    };
+
+    const depsDiff = (prev?: unknown[], next?: unknown[]) => {
+      if (!prev || !next || prev.length !== next.length) return true;
+      for (let i = 0; i < prev.length; i++) {
+        if (!Object.is(prev[i], next[i])) return true;
+      }
+      return false;
+    };
+
+    vi.resetModules();
+    vi.doMock('react', () => ({
+      default: {},
+      useState: (initial: unknown) => {
+        const idx = hookState.stateIdx++;
+        if (!(idx in hookState.states)) {
+          hookState.states[idx] = typeof initial === 'function' ? (initial as () => unknown)() : initial;
+        }
+        const setState = (updater: unknown) => {
+          if (hookState.unmounted) hookState.postUnmountSetStates++;
+          hookState.states[idx] =
+            typeof updater === 'function'
+              ? (updater as (prev: unknown) => unknown)(hookState.states[idx])
+              : updater;
+        };
+        return [hookState.states[idx], setState];
+      },
+      useRef: (initial: unknown) => {
+        const idx = hookState.refIdx++;
+        if (!(idx in hookState.refs)) {
+          hookState.refs[idx] = { current: initial };
+        }
+        return hookState.refs[idx];
+      },
+      useCallback: (fn: unknown, deps?: unknown[]) => {
+        const idx = hookState.cbIdx++;
+        const prev = hookState.callbacks[idx];
+        if (!prev || depsDiff(prev.deps, deps)) {
+          hookState.callbacks[idx] = { deps, fn };
+        }
+        return hookState.callbacks[idx].fn;
+      },
+      useEffect: (create: () => void | (() => void), deps?: unknown[]) => {
+        const idx = hookState.effectIdx++;
+        const prev = hookState.effects[idx];
+        if (!prev || depsDiff(prev.deps, deps)) {
+          hookState.effects[idx] = { deps, create, cleanup: prev?.cleanup, pending: true };
+        }
+      },
+    }));
+
+    const { useCanvasMedia } = await import('../src/client/hooks/useCanvasMedia.ts');
+
+    const flushEffects = () => {
+      for (const eff of hookState.effects) {
+        if (!eff.pending) continue;
+        eff.pending = false;
+        eff.cleanup?.();
+        const ret = eff.create();
+        eff.cleanup = typeof ret === 'function' ? ret : undefined;
+      }
+    };
+
+    const runAllCleanups = () => {
+      for (const eff of hookState.effects) {
+        eff.cleanup?.();
+        eff.cleanup = undefined;
+      }
+    };
+
+    // Mock Web Audio, MediaStream, MediaRecorder, URL & DOM download
+    const audioContexts: Array<{
+      state: string;
+      sampleRate: number;
+      destination: object;
+      sources: Array<{ el: unknown; connect: ReturnType<typeof vi.fn>; disconnect: ReturnType<typeof vi.fn> }>;
+      analysers: Array<{
+        fftSize: number;
+        smoothingTimeConstant: number;
+        frequencyBinCount: number;
+        connect: ReturnType<typeof vi.fn>;
+        disconnect: ReturnType<typeof vi.fn>;
+        getByteFrequencyData: ReturnType<typeof vi.fn>;
+      }>;
+      dests: Array<{
+        stream: { getAudioTracks: () => Array<{ kind: string; id: string; stop: ReturnType<typeof vi.fn> }> };
+        disconnect: ReturnType<typeof vi.fn>;
+      }>;
+      close: ReturnType<typeof vi.fn>;
+      resume: ReturnType<typeof vi.fn>;
+    }> = [];
+
+    class FakeAudioContext {
+      state = 'running';
+      sampleRate = 48000;
+      destination = {};
+      sources: (typeof audioContexts)[number]['sources'] = [];
+      analysers: (typeof audioContexts)[number]['analysers'] = [];
+      dests: (typeof audioContexts)[number]['dests'] = [];
+      close = vi.fn(async () => {
+        this.state = 'closed';
+      });
+      resume = vi.fn(async () => {
+        this.state = 'running';
+      });
+      constructor() {
+        audioContexts.push(this);
+      }
+      createMediaElementSource(el: unknown) {
+        const s = { el, connect: vi.fn(), disconnect: vi.fn() };
+        this.sources.push(s);
+        return s;
+      }
+      createAnalyser() {
+        const a = {
+          fftSize: 2048,
+          smoothingTimeConstant: 0.8,
+          frequencyBinCount: 128,
+          connect: vi.fn(),
+          disconnect: vi.fn(),
+          getByteFrequencyData: vi.fn(),
+        };
+        this.analysers.push(a);
+        return a;
+      }
+      createMediaStreamDestination() {
+        const audioTrack = { kind: 'audio', id: `audio-${audioContexts.length}`, stop: vi.fn() };
+        const d = {
+          stream: { getAudioTracks: () => [audioTrack] },
+          disconnect: vi.fn(),
+        };
+        this.dests.push(d);
+        return d;
+      }
+    }
+
+    const combinedStreams: Array<{ tracks: Array<{ kind: string; id: string; stop: ReturnType<typeof vi.fn> }> }> = [];
+    class FakeMediaStream {
+      tracks: Array<{ kind: string; id: string; stop: ReturnType<typeof vi.fn> }>;
+      constructor(tracks: Array<{ kind: string; id: string; stop: ReturnType<typeof vi.fn> }> = []) {
+        this.tracks = tracks;
+        combinedStreams.push(this);
+      }
+      getTracks() {
+        return this.tracks;
+      }
+      getVideoTracks() {
+        return this.tracks.filter((t) => t.kind === 'video');
+      }
+      getAudioTracks() {
+        return this.tracks.filter((t) => t.kind === 'audio');
+      }
+    }
+
+    const recorders: FakeMediaRecorder[] = [];
+    class FakeMediaRecorder {
+      static isTypeSupported = vi.fn(() => true);
+      state: 'inactive' | 'recording' = 'inactive';
+      ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+      onstop: (() => void) | null = null;
+      stream: FakeMediaStream;
+      constructor(stream: FakeMediaStream) {
+        this.stream = stream;
+        recorders.push(this);
+      }
+      start() {
+        this.state = 'recording';
+      }
+      stop() {
+        if (this.state === 'inactive') return;
+        this.state = 'inactive';
+        this.ondataavailable?.({ data: new Blob(['webm-bytes']) });
+        this.onstop?.();
+      }
+    }
+
+    const downloads: string[] = [];
+    const createObjectURL = vi.fn(() => 'blob:mock-download');
+    const revokeObjectURL = vi.fn();
+
+    vi.stubGlobal('window', { AudioContext: FakeAudioContext });
+    vi.stubGlobal('MediaStream', FakeMediaStream);
+    vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
+    vi.stubGlobal('URL', { createObjectURL, revokeObjectURL });
+    vi.stubGlobal('document', {
+      createElement: () => ({
+        href: '',
+        download: '',
+        click() {
+          downloads.push(this.download);
+        },
+        remove: vi.fn(),
+      }),
+      body: { appendChild: vi.fn() },
+    });
+
+    const videoTracks: Array<{ kind: string; id: string; stop: ReturnType<typeof vi.fn> }> = [];
+    const fakeCanvas = {
+      captureStream: vi.fn(() => {
+        const vt = { kind: 'video', id: `video-${videoTracks.length + 1}`, stop: vi.fn() };
+        videoTracks.push(vt);
+        return {
+          getVideoTracks: () => [vt],
+          getTracks: () => [vt],
+        };
+      }),
+      toBlob: vi.fn(),
+    } as unknown as HTMLCanvasElement;
+
+    const makeFakeAudioEl = () =>
+      ({
+        muted: false,
+        paused: true,
+        currentTime: 0,
+        play: vi.fn(async () => {}),
+        pause: vi.fn(),
+      }) as unknown as HTMLAudioElement;
+
+    const fakeComp: CompIR = {
+      id: 'c1',
+      name: 'MediaComp',
+      width: 1280,
+      height: 720,
+      duration: 5,
+      frameRate: 30,
+      bgColor: [0, 0, 0],
+      layers: [],
+    };
+
+    const canvasRef = { current: fakeCanvas };
+    const audioRef = { current: makeFakeAudioEl() };
+    const onRestartForRecord = vi.fn();
+
+    const renderHook = (opts: { isPlaying?: boolean; muted?: boolean; audioObjectUrl?: string | null } = {}) => {
+      hookState.stateIdx = 0;
+      hookState.refIdx = 0;
+      hookState.cbIdx = 0;
+      hookState.effectIdx = 0;
+      const result = useCanvasMedia({
+        comp: fakeComp,
+        canvasRef,
+        audioRef,
+        audioObjectUrl: opts.audioObjectUrl ?? 'blob:audio-1',
+        isPlaying: opts.isPlaying ?? false,
+        muted: opts.muted ?? false,
+        currentTime: 0,
+        onRestartForRecord,
+      });
+      flushEffects();
+      return result;
+    };
+
+    try {
+      // 1. Mount & FIRST recording (isPlaying was never true before!) -> must build Web Audio graph & attach audio track
+      let api = renderHook({ isPlaying: false, muted: false });
+      expect(audioContexts).toHaveLength(0);
+
+      api.toggleRecordWebm();
+      expect(audioContexts).toHaveLength(1);
+      expect(combinedStreams).toHaveLength(1);
+      expect(combinedStreams[0].tracks.map((t) => t.kind)).toEqual(['video', 'audio']);
+      expect(videoTracks[0].stop).not.toHaveBeenCalled();
+
+      // Re-render to pick up recordingSecLeft state, then toggle again to stop recording
+      api = renderHook({ isPlaying: false, muted: false });
+      expect(api.recordingSecLeft).not.toBeNull();
+      api.toggleRecordWebm();
+
+      // Stopping recording stops the canvas video capture track and triggers a single download
+      expect(videoTracks[0].stop).toHaveBeenCalledTimes(1);
+      expect(downloads).toHaveLength(1);
+
+      // 2. StrictMode double-mount simulation: cleanup -> remount must disconnect old nodes & reconnect cleanly
+      const firstCtx = audioContexts[0];
+      runAllCleanups();
+      expect(firstCtx.sources[0].disconnect).toHaveBeenCalledTimes(1);
+      expect(firstCtx.analysers[0].disconnect).toHaveBeenCalledTimes(1);
+      expect(firstCtx.dests[0].disconnect).toHaveBeenCalledTimes(1);
+      expect(firstCtx.close).toHaveBeenCalledTimes(1);
+
+      // Simulate StrictMode second mount running effects again
+      for (const eff of hookState.effects) {
+        eff.pending = true;
+      }
+      api = renderHook({ isPlaying: true, muted: false });
+      // Must have created a brand-new AudioContext & connected source cleanly instead of getting stuck
+      expect(audioContexts).toHaveLength(2);
+      expect(audioContexts[1].sources).toHaveLength(1);
+
+      // 2b. Swapping the <audio> element disconnects previous Web Audio nodes before reconnecting
+      audioRef.current = makeFakeAudioEl();
+      api.ensureWebAudioGraph();
+      expect(audioContexts[1].sources[0].disconnect).toHaveBeenCalledTimes(1);
+      expect(audioContexts[1].analysers[0].disconnect).toHaveBeenCalledTimes(1);
+      expect(audioContexts[1].dests[0].disconnect).toHaveBeenCalledTimes(1);
+      expect(audioContexts[1].sources).toHaveLength(2);
+
+      // 3. Start recording #2, then unmount mid-recording -> stops capture track, no download, no post-unmount setState
+      api = renderHook({ isPlaying: true, muted: false });
+      api.toggleRecordWebm();
+      expect(videoTracks).toHaveLength(2);
+      expect(videoTracks[1].stop).not.toHaveBeenCalled();
+
+      const downloadsBeforeUnmount = downloads.length;
+      hookState.unmounted = true;
+      runAllCleanups();
+
+      // Video capture track stopped; recorder callbacks nulled so no download occurred
+      expect(videoTracks[1].stop).toHaveBeenCalledTimes(1);
+      expect(downloads).toHaveLength(downloadsBeforeUnmount);
+
+      // Advance timers past exportNote & recording interval durations -> zero post-unmount setState calls
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(hookState.postUnmountSetStates).toBe(0);
+    } finally {
+      vi.doUnmock('react');
+      vi.resetModules();
+    }
+  });
 });
