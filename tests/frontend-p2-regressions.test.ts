@@ -260,7 +260,7 @@ function createHarness<P>(Component: React.FC<P>) {
 }
 
 async function flushMicrotasks(): Promise<void> {
-  for (let i = 0; i < 12; i++) {
+  for (let i = 0; i < 60; i++) {
     await Promise.resolve();
   }
 }

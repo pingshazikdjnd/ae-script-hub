@@ -116,12 +116,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
           handleUnauthorized(hadKeyAttempt);
           return;
         }
-        const data = (await res.json().catch(() => ({}))) as {
-          auth?: AdminAuthInfo;
-          stats?: AdminStats;
-          scripts?: ScriptRecord[];
-          error?: string;
-        };
+        const [data, vfxData] = (await Promise.all([
+          res.json().catch(() => ({})),
+          vfxRes.json().catch(() => ({})),
+        ])) as [
+          {
+            auth?: AdminAuthInfo;
+            stats?: AdminStats;
+            scripts?: ScriptRecord[];
+            error?: string;
+          },
+          {
+            clips?: VfxClipRecord[];
+            stats?: AdminVfxStats;
+            error?: string;
+          },
+        ];
         if (!res.ok) throw new Error(data.error || '加载后台数据失败');
         setUnauthorized(false);
         setUnlockError(null);
@@ -129,11 +139,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
         setStats(data.stats ?? null);
         setScripts(data.scripts ?? []);
 
-        const vfxData = (await vfxRes.json().catch(() => ({}))) as {
-          clips?: VfxClipRecord[];
-          stats?: AdminVfxStats;
-          error?: string;
-        };
         if (vfxRes.ok) {
           setVfxClips(vfxData.clips ?? []);
           setVfxStats(vfxData.stats ?? null);

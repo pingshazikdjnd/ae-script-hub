@@ -378,7 +378,7 @@ function createHarness<P>(
 }
 
 async function flushMicrotasks(): Promise<void> {
-  for (let i = 0; i < 10; i++) {
+  for (let i = 0; i < 60; i++) {
     await Promise.resolve();
   }
 }
