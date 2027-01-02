@@ -14,6 +14,7 @@ declare global {
           'error-callback'?: () => void;
         },
       ) => string;
+      reset?: (widgetId: string) => void;
       remove?: (widgetId: string) => void;
     };
   }
@@ -21,24 +22,90 @@ declare global {
 
 interface TurnstileWidgetProps {
   siteKey: string;
+  resetKey?: number;
   onToken: (token: string) => void;
 }
 
 const SCRIPT_ID = 'cf-turnstile-api-script';
+let turnstileLoadPromise: Promise<void> | null = null;
 
-export const TurnstileWidget: React.FC<TurnstileWidgetProps> = ({ siteKey, onToken }) => {
+export function loadTurnstileApi(): Promise<void> {
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve();
+  }
+  if (window.turnstile) {
+    return Promise.resolve();
+  }
+  if (turnstileLoadPromise) {
+    return turnstileLoadPromise;
+  }
+
+  turnstileLoadPromise = new Promise<void>((resolve, reject) => {
+    let script = document.getElementById(SCRIPT_ID) as HTMLScriptElement | null;
+    const cleanup = () => {
+      script?.removeEventListener('load', onLoad);
+      script?.removeEventListener('error', onError);
+    };
+    const onLoad = () => {
+      cleanup();
+      if (script) script.dataset.loaded = 'true';
+      resolve();
+    };
+    const onError = () => {
+      cleanup();
+      script?.remove();
+      turnstileLoadPromise = null;
+      reject(new Error('Turnstile script failed to load'));
+    };
+
+    if (!script) {
+      script = document.createElement('script');
+      script.id = SCRIPT_ID;
+      script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+      script.async = true;
+      script.defer = true;
+      document.head.appendChild(script);
+    } else if (script.dataset.loaded === 'true' && window.turnstile) {
+      resolve();
+      return;
+    }
+
+    script.addEventListener('load', onLoad);
+    script.addEventListener('error', onError);
+  });
+
+  return turnstileLoadPromise;
+}
+
+export const TurnstileWidget: React.FC<TurnstileWidgetProps> = ({
+  siteKey,
+  resetKey,
+  onToken,
+}) => {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const widgetIdRef = useRef<string | null>(null);
   const onTokenRef = useRef(onToken);
   onTokenRef.current = onToken;
+  const prevResetKeyRef = useRef(resetKey);
+
+  useEffect(() => {
+    if (resetKey === undefined || resetKey === prevResetKeyRef.current) return;
+    prevResetKeyRef.current = resetKey;
+    if (widgetIdRef.current && window.turnstile?.reset) {
+      window.turnstile.reset(widgetIdRef.current);
+    }
+    onTokenRef.current('');
+  }, [resetKey]);
 
   useEffect(() => {
     if (!siteKey) return;
+    let disposed = false;
 
     const mountWidget = () => {
-      if (!containerRef.current || !window.turnstile) return;
+      if (disposed || !containerRef.current || !window.turnstile) return;
       if (widgetIdRef.current && window.turnstile.remove) {
         window.turnstile.remove(widgetIdRef.current);
+        widgetIdRef.current = null;
       }
       widgetIdRef.current = window.turnstile.render(containerRef.current, {
         sitekey: siteKey,
@@ -52,22 +119,17 @@ export const TurnstileWidget: React.FC<TurnstileWidgetProps> = ({ siteKey, onTok
     if (window.turnstile) {
       mountWidget();
     } else {
-      let script = document.getElementById(SCRIPT_ID) as HTMLScriptElement | null;
-      if (!script) {
-        script = document.createElement('script');
-        script.id = SCRIPT_ID;
-        script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
-        script.async = true;
-        script.defer = true;
-        document.head.appendChild(script);
-      }
-      script.addEventListener('load', mountWidget);
-      return () => {
-        script?.removeEventListener('load', mountWidget);
-      };
+      void loadTurnstileApi()
+        .then(() => {
+          mountWidget();
+        })
+        .catch(() => {
+          // Leave retryable for subsequent renders
+        });
     }
 
     return () => {
+      disposed = true;
       if (widgetIdRef.current && window.turnstile?.remove) {
         window.turnstile.remove(widgetIdRef.current);
         widgetIdRef.current = null;

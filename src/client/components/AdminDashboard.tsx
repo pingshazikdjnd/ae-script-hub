@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
   CheckCircle2,
@@ -8,6 +8,7 @@ import {
   Flag,
   KeyRound,
   Layers,
+  LogOut,
   RefreshCw,
   Shield,
   ShieldAlert,
@@ -42,10 +43,22 @@ function formatBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(2)} MB`;
 }
 
+const ADMIN_KEY_STORAGE = 'aesh_admin_key';
+
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }) => {
-  const [adminKey, setAdminKey] = useState<string>(() => sessionStorage.getItem('aesh_admin_key') || '');
+  const [adminKey, setAdminKey] = useState<string>(() => {
+    try {
+      return sessionStorage.getItem(ADMIN_KEY_STORAGE) || '';
+    } catch {
+      return '';
+    }
+  });
+  const adminKeyRef = useRef(adminKey);
+  adminKeyRef.current = adminKey;
+
   const [keyInput, setKeyInput] = useState('');
   const [unauthorized, setUnauthorized] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -56,50 +69,101 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
   const [vfxClips, setVfxClips] = useState<VfxClipRecord[]>([]);
   const [section, setSection] = useState<'scripts' | 'vfx'>('scripts');
   const [filter, setFilter] = useState<'all' | ScriptStatus>('all');
+  const fetchSeqRef = useRef(0);
+  const mountedRef = useRef(true);
 
-  const buildHeaders = useCallback(
-    (extra?: Record<string, string>) => {
-      const h: Record<string, string> = { ...(extra ?? {}) };
-      if (adminKey) h['X-Admin-Key'] = adminKey;
-      return h;
-    },
-    [adminKey],
-  );
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
-  const fetchAdminData = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const clearStoredAdminKey = useCallback(() => {
     try {
-      const [res, vfxRes] = await Promise.all([
-        fetch('/api/admin/scripts', { headers: buildHeaders() }),
-        fetch('/api/admin/vfx', { headers: buildHeaders() }),
-      ]);
-      if (res.status === 401) {
-        setUnauthorized(true);
-        setLoading(false);
-        return;
-      }
-      const data = (await res.json()) as {
-        auth?: AdminAuthInfo;
-        stats?: AdminStats;
-        scripts?: ScriptRecord[];
-        error?: string;
-      };
-      if (!res.ok) throw new Error(data.error || '加载后台数据失败');
-      setUnauthorized(false);
-      setAuth(data.auth ?? null);
-      setStats(data.stats ?? null);
-      setScripts(data.scripts ?? []);
-      if (vfxRes.ok) {
-        const vfxData = (await vfxRes.json()) as { clips?: VfxClipRecord[] };
-        setVfxClips(vfxData.clips ?? []);
-      }
-    } catch (err) {
-      setError(err instanceof Error ? err.message : '加载失败');
-    } finally {
-      setLoading(false);
+      sessionStorage.removeItem(ADMIN_KEY_STORAGE);
+    } catch {
+      // Ignore storage access errors
     }
-  }, [buildHeaders]);
+    adminKeyRef.current = '';
+    setAdminKey('');
+  }, []);
+
+  const buildHeaders = useCallback((extra?: Record<string, string>, keyOverride?: string) => {
+    const h: Record<string, string> = { ...(extra ?? {}) };
+    const effectiveKey = keyOverride !== undefined ? keyOverride : adminKeyRef.current;
+    if (effectiveKey) h['X-Admin-Key'] = effectiveKey;
+    return h;
+  }, []);
+
+  const fetchAdminData = useCallback(
+    async (overrideKey?: string) => {
+      const seq = ++fetchSeqRef.current;
+      const keyToUse = overrideKey !== undefined ? overrideKey : adminKeyRef.current;
+      const isManualAttempt = overrideKey !== undefined && overrideKey.length > 0;
+      setLoading(true);
+      setError(null);
+      try {
+        const [res, vfxRes] = await Promise.all([
+          fetch('/api/admin/scripts', { headers: buildHeaders(undefined, keyToUse) }),
+          fetch('/api/admin/vfx', { headers: buildHeaders(undefined, keyToUse) }),
+        ]);
+        if (!mountedRef.current || seq !== fetchSeqRef.current) return;
+        if (res.status === 401) {
+          const errData = (await res.json().catch(() => ({}))) as { error?: string };
+          if (!mountedRef.current || seq !== fetchSeqRef.current) return;
+          clearStoredAdminKey();
+          setUnauthorized(true);
+          setAuth(null);
+          setStats(null);
+          setAuthError(
+            isManualAttempt || Boolean(keyToUse)
+              ? errData.error || '管理员密钥无效或已失效（401 Unauthorized），请核对后重试。'
+              : null,
+          );
+          return;
+        }
+        const data = (await res.json().catch(() => ({}))) as {
+          auth?: AdminAuthInfo;
+          stats?: AdminStats;
+          scripts?: ScriptRecord[];
+          error?: string;
+        };
+        if (!mountedRef.current || seq !== fetchSeqRef.current) return;
+        if (!res.ok) throw new Error(data.error || '加载后台数据失败');
+        if (overrideKey) {
+          try {
+            sessionStorage.setItem(ADMIN_KEY_STORAGE, overrideKey);
+          } catch {
+            // Ignore storage errors
+          }
+          adminKeyRef.current = overrideKey;
+          setAdminKey(overrideKey);
+          setKeyInput('');
+        }
+        setUnauthorized(false);
+        setAuthError(null);
+        setAuth(data.auth ?? null);
+        setStats(data.stats ?? null);
+        setScripts(data.scripts ?? []);
+        if (vfxRes.ok) {
+          const vfxData = (await vfxRes.json().catch(() => ({}))) as { clips?: VfxClipRecord[] };
+          if (!mountedRef.current || seq !== fetchSeqRef.current) return;
+          setVfxClips(vfxData.clips ?? []);
+        }
+      } catch (err) {
+        if (!mountedRef.current || seq !== fetchSeqRef.current) return;
+        const msg = err instanceof Error ? err.message : '加载失败';
+        setError(msg);
+        if (isManualAttempt) setAuthError(msg);
+      } finally {
+        if (mountedRef.current && seq === fetchSeqRef.current) {
+          setLoading(false);
+        }
+      }
+    },
+    [buildHeaders, clearStoredAdminKey],
+  );
 
   useEffect(() => {
     void fetchAdminData();
@@ -108,9 +172,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
   const handleUnlock = (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = keyInput.trim();
-    if (!cleaned) return;
-    sessionStorage.setItem('aesh_admin_key', cleaned);
-    setAdminKey(cleaned);
+    if (!cleaned) {
+      setAuthError('请输入管理员密钥');
+      return;
+    }
+    void fetchAdminData(cleaned);
+  };
+
+  const handleLogout = () => {
+    clearStoredAdminKey();
+    setKeyInput('');
+    setAuth(null);
+    setStats(null);
+    setScripts([]);
+    setVfxClips([]);
+    setAuthError(null);
+    void fetchAdminData('');
   };
 
   const updateStatus = async (id: string, status: 'published' | 'flagged' | 'rejected') => {
@@ -237,6 +314,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
               认证方式：{auth.method} ({auth.actor})
             </span>
           )}
+          {(adminKey || (!unauthorized && auth?.method === 'admin-secret')) && (
+            <button
+              type="button"
+              onClick={handleLogout}
+              className="inline-flex items-center gap-1.5 rounded-md bg-[#261f26] hover:bg-[#362634] border border-rose-500/35 px-2.5 py-1.5 text-xs text-rose-200 cursor-pointer"
+              title="清除本地管理员密钥并退出"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              清除密钥
+            </button>
+          )}
           <button
             type="button"
             onClick={() => void fetchAdminData()}
@@ -259,19 +347,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({ onBackToStudio }
               公网环境下管理后台默认拒绝未授权访问。推荐通过 <strong>Cloudflare Access</strong> 保护{' '}
               <code>/admin</code> 与 <code>/api/admin/*</code>；如配置了 <code>ADMIN_SECRET</code>，可在下方输入密钥进入：
             </p>
+            {authError && (
+              <div className="rounded-md border border-rose-500/40 bg-rose-500/10 px-3 py-2 text-xs text-rose-300">
+                {authError}
+              </div>
+            )}
             <form onSubmit={handleUnlock} className="space-y-3">
               <input
                 type="password"
                 value={keyInput}
-                onChange={(e) => setKeyInput(e.target.value)}
+                onChange={(e) => {
+                  setKeyInput(e.target.value);
+                  if (authError) setAuthError(null);
+                }}
                 placeholder="输入 ADMIN_SECRET 管理员密钥"
                 className="w-full rounded-md bg-[#111116] border border-[#333342] px-3 py-2 text-xs text-white focus:outline-none focus:border-[#4f7cff]"
               />
               <button
                 type="submit"
-                className="w-full rounded-md bg-[#4f7cff] hover:bg-[#3f6ef7] py-2 text-xs font-medium text-white cursor-pointer"
+                disabled={loading}
+                className="w-full rounded-md bg-[#4f7cff] hover:bg-[#3f6ef7] py-2 text-xs font-medium text-white cursor-pointer disabled:opacity-50"
               >
-                解锁管理后台
+                {loading ? '验证中...' : '解锁管理后台'}
               </button>
             </form>
           </div>

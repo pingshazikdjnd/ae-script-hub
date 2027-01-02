@@ -61,7 +61,8 @@ function NodeView({
 
     case 'tabbedpanel': {
       const tabs = node.children.filter((c) => c.type === 'tab');
-      const current = tabs[activeTab] ?? tabs[0];
+      const safeActiveTab = activeTab >= 0 && activeTab < tabs.length ? activeTab : 0;
+      const current = tabs[safeActiveTab];
       return (
         <div className="rounded border border-[#3a3a46] bg-[#1e1e24]">
           <div className="flex border-b border-[#34343f] bg-[#19191f]">
@@ -71,7 +72,7 @@ function NodeView({
                 type="button"
                 onClick={() => setActiveTab(idx)}
                 className={`px-3 py-1.5 text-[11px] font-medium transition-colors ${
-                  idx === activeTab
+                  idx === safeActiveTab
                     ? 'bg-[#25252d] text-[#6691ff] border-b-2 border-[#4f7cff]'
                     : 'text-[#8e8e9e] hover:text-[#d4d4dc]'
                 }`}
@@ -209,8 +210,9 @@ function NodeView({
             <button
               key={`${node.id}-${idx}`}
               type="button"
+              disabled={!node.enabled}
               onClick={() => onEvent({ type: 'select', nodeId: node.id, index: idx })}
-              className={`w-full text-left px-2 py-1 text-xs ${
+              className={`w-full text-left px-2 py-1 text-xs disabled:opacity-50 disabled:cursor-not-allowed ${
                 idx === node.selectionIndex ? 'bg-[#4f7cff]/25 text-white' : 'text-[#b4b4c4] hover:bg-[#23232c]'
               }`}
             >

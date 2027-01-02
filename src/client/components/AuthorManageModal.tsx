@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { KeyRound, Save, Trash2, Upload, X } from 'lucide-react';
 import type { ScriptDetail } from '../../shared/types.ts';
 
@@ -12,6 +12,7 @@ interface AuthorManageModalProps {
 }
 
 const STORAGE_KEY = 'aesh_manage_tokens';
+const MAX_REPLACEMENT_FILE_BYTES = 1024 * 1024;
 
 export function saveLocalManageToken(scriptId: string, token: string): void {
   try {
@@ -53,8 +54,20 @@ export const AuthorManageModal: React.FC<AuthorManageModalProps> = ({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const prevOpenRef = useRef(false);
+  const prevScriptIdRef = useRef<string | null>(null);
+
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      prevOpenRef.current = false;
+      prevScriptIdRef.current = null;
+      return;
+    }
+    if (prevOpenRef.current && prevScriptIdRef.current === script.id) {
+      return;
+    }
+    prevOpenRef.current = true;
+    prevScriptIdRef.current = script.id;
     setToken(getLocalManageToken(script.id));
     setTitle(script.title);
     setDescription(script.description);
@@ -88,6 +101,14 @@ export const AuthorManageModal: React.FC<AuthorManageModalProps> = ({
         description: description.trim(),
       };
       if (updateCode) {
+        const sourceBytes = new TextEncoder().encode(newSource).byteLength;
+        if (sourceBytes > MAX_REPLACEMENT_FILE_BYTES) {
+          setError(
+            `主脚本 UTF-8 体积不能超过 1 MB（当前 ${(sourceBytes / (1024 * 1024)).toFixed(2)} MB）。`,
+          );
+          setBusy(false);
+          return;
+        }
         payload.source = newSource;
         if (versionLabel.trim()) payload.versionLabel = versionLabel.trim();
         if (changelog.trim()) payload.changelog = changelog.trim();
@@ -101,7 +122,7 @@ export const AuthorManageModal: React.FC<AuthorManageModalProps> = ({
         },
         body: JSON.stringify(payload),
       });
-      const data = (await res.json()) as { script?: ScriptDetail; error?: string };
+      const data = (await res.json().catch(() => ({}))) as { script?: ScriptDetail; error?: string };
       if (!res.ok || !data.script) throw new Error(data.error || '更新失败');
 
       saveLocalManageToken(script.id, token.trim());
@@ -141,8 +162,22 @@ export const AuthorManageModal: React.FC<AuthorManageModalProps> = ({
     const f = e.target.files?.[0];
     e.target.value = '';
     if (!f) return;
-    setNewSource(await f.text());
-    setUpdateCode(true);
+    if (f.size > MAX_REPLACEMENT_FILE_BYTES) {
+      setError(`替换脚本文件体积不能超过 1 MB（当前 ${(f.size / (1024 * 1024)).toFixed(2)} MB）。`);
+      return;
+    }
+    setError(null);
+    try {
+      const text = await f.text();
+      if (new TextEncoder().encode(text).byteLength > MAX_REPLACEMENT_FILE_BYTES) {
+        setError('替换脚本文件 UTF-8 体积不能超过 1 MB。');
+        return;
+      }
+      setNewSource(text);
+      setUpdateCode(true);
+    } catch {
+      setError('读取替换脚本文件失败，请重试。');
+    }
   };
 
   return (
