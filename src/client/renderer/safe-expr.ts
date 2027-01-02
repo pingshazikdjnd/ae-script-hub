@@ -264,7 +264,7 @@ type ExprNode =
   | { kind: 'id'; name: string }
   | { kind: 'arr'; elements: ExprNode[] }
   | { kind: 'obj'; entries: { key: string; value: ExprNode }[] }
-  | { kind: 'fn'; params: string[]; body: StmtNode[] }
+  | { kind: 'fn'; name?: string; params: string[]; body: StmtNode[] }
   | { kind: 'unary'; op: string; arg: ExprNode }
   | { kind: 'update'; op: '++' | '--'; name: string; prefix: boolean }
   | { kind: 'bin'; op: string; left: ExprNode; right: ExprNode }
@@ -352,6 +352,19 @@ class Parser {
         const decl = this.parseVarDeclaration();
         this.eat('punc', ';');
         return decl;
+      }
+
+      if (this.is('kw', 'function') && this.peek(1).kind === 'id') {
+        const fnExpr = this.parseFunctionExpression();
+        this.eat('punc', ';');
+        if (fnExpr.kind === 'fn' && fnExpr.name) {
+          return {
+            kind: 'var',
+            declKind: 'var',
+            decls: [{ name: fnExpr.name, init: fnExpr }],
+          };
+        }
+        return { kind: 'expr', expr: fnExpr };
       }
 
       if (this.eat('kw', 'return')) {
@@ -770,7 +783,14 @@ class Parser {
 
   private parseFunctionExpression(): ExprNode {
     this.expect('kw', 'function');
-    if (this.is('id')) this.next(); // optional function name
+    let name: string | undefined;
+    if (this.is('id')) {
+      const nTok = this.next();
+      if (FORBIDDEN_PROPS.has(nTok.value) || RESERVED_GLOBALS.has(nTok.value)) {
+        throw new ParseError(`Forbidden function name: ${nTok.value}`);
+      }
+      name = nTok.value;
+    }
     this.expect('punc', '(');
     const params: string[] = [];
     if (!this.is('punc', ')')) {
@@ -789,7 +809,7 @@ class Parser {
       body.push(this.parseStatement());
     }
     this.expect('punc', '}');
-    return { kind: 'fn', params, body };
+    return { kind: 'fn', name, params, body };
   }
 }
 
@@ -929,6 +949,7 @@ interface ScopeFrame {
 }
 
 interface SafeClosure {
+  name?: string;
   params: string[];
   body: StmtNode[];
   closureScope: ScopeFrame;
@@ -1102,10 +1123,18 @@ function assertBoundedNativeValue(
   val: unknown,
   state: EvalState,
   depth: number,
-  budget: { nodes: number },
+  budget: { nodes: number; totalChars: number },
 ): void {
+  if (++budget.nodes > MAX_COERCE_NODES) {
+    throw new Error('Safe expression coercion node limit exceeded');
+  }
+  if (depth > MAX_COERCE_DEPTH) {
+    throw new Error('Safe expression coercion depth limit exceeded');
+  }
+  step(state);
   if (typeof val === 'string') {
-    if (val.length > MAX_SAFE_STRING_LENGTH) {
+    budget.totalChars += val.length;
+    if (budget.totalChars > MAX_SAFE_STRING_LENGTH) {
       throw new Error('Safe expression string length limit exceeded');
     }
     return;
@@ -1119,13 +1148,6 @@ function assertBoundedNativeValue(
   ) {
     return;
   }
-  if (++budget.nodes > MAX_COERCE_NODES) {
-    throw new Error('Safe expression coercion node limit exceeded');
-  }
-  if (depth > MAX_COERCE_DEPTH) {
-    throw new Error('Safe expression coercion depth limit exceeded');
-  }
-  step(state);
   if (Array.isArray(val)) {
     for (let i = 0; i < val.length; i++) {
       assertBoundedNativeValue(val[i], state, depth + 1, budget);
@@ -1149,7 +1171,7 @@ function assertBoundedNativeValue(
 }
 
 function assertBoundedNativeArgs(args: unknown[], state: EvalState): void {
-  const budget = { nodes: 0 };
+  const budget = { nodes: 0, totalChars: 0 };
   for (let i = 0; i < args.length; i++) {
     assertBoundedNativeValue(args[i], state, 1, budget);
   }
@@ -1364,6 +1386,7 @@ function evalExpr(node: ExprNode, scope: ScopeFrame, state: EvalState): unknown 
     }
     case 'fn': {
       const closure: SafeClosure = {
+        name: node.name,
         params: node.params,
         body: node.body,
         closureScope: scope,
@@ -1527,6 +1550,9 @@ function evalExpr(node: ExprNode, scope: ScopeFrame, state: EvalState): unknown 
           };
           // Mark fnScope self-referentially so nested blocks resolve `var` to this frame
           fnScope.fnScope = fnScope;
+          if (callee.name) {
+            fnScope.bindings.set(callee.name, { value: callee, constant: true });
+          }
           for (let i = 0; i < callee.params.length; i++) {
             fnScope.bindings.set(callee.params[i], { value: args[i], constant: false });
           }

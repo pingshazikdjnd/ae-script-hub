@@ -13,6 +13,11 @@ export default defineConfig(({ mode }) => ({
       remoteBindings: mode === 'remote',
     }),
   ],
+  build: {
+    // Match tsconfig.app.json ("target": "ES2022") so esbuild preserves native class fields
+    // and never emits out-of-scope __publicField helpers inside bootAeSandboxEngine.toString().
+    target: 'es2022',
+  },
   worker: {
     format: 'es',
   },

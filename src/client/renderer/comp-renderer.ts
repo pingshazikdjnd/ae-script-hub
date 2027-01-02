@@ -523,8 +523,15 @@ export function sampleVec2(
   }
   if (prop.expression) {
     const evaluated = evalSafeExpression(prop.expression, time, base, compCtx, textKfs);
-    if (Array.isArray(evaluated) && evaluated.length >= 2) {
-      return [Number(evaluated[0]) || 0, Number(evaluated[1]) || 0];
+    if (
+      Array.isArray(evaluated) &&
+      evaluated.length >= 2 &&
+      typeof evaluated[0] === 'number' &&
+      Number.isFinite(evaluated[0]) &&
+      typeof evaluated[1] === 'number' &&
+      Number.isFinite(evaluated[1])
+    ) {
+      return [evaluated[0], evaluated[1]];
     }
   }
   return base;
@@ -765,13 +772,15 @@ function drawLayerGeometry(
       }
     } else {
       // Subtle animated placeholder when script references an unbundled local video clip
+      const outerRadius = Math.max(1, Math.max(w, h) * 0.55);
+      const innerRadius = Math.max(0.5, Math.min(20, outerRadius * 0.25));
       const grad = ctx.createRadialGradient(
         w * (0.5 + Math.sin(time * 0.9) * 0.12),
         h * (0.5 + Math.cos(time * 0.7) * 0.12),
-        20,
+        innerRadius,
         w * 0.5,
         h * 0.5,
-        Math.max(w, h) * 0.55,
+        outerRadius,
       );
       grad.addColorStop(0, 'rgba(56, 189, 248, 0.28)');
       grad.addColorStop(1, 'rgba(0, 0, 0, 0)');

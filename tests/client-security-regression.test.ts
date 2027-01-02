@@ -644,10 +644,21 @@ describe('client security, concurrency & renderer regression suite', () => {
       parentMsgs.some((m) => (m as { payload?: { kind?: string } })?.payload?.kind === 'ready'),
     ).toBe(false);
 
-    // Simulate Worker completing bootstrap & emitting { __workerBooted: true }
+    // Simulate spoofed un-nonced Worker message -> must be ignored!
     const bootstrapParts = (fakeBlob.mock.calls[0][0] as string[]).join('');
     expect(bootstrapParts).toContain('__workerBooted: true');
+    const nonceMatch = bootstrapParts.match(/var __nonce = "([^"]+)";/);
+    expect(nonceMatch).not.toBeNull();
+    const workerNonce = nonceMatch![1];
+
     activeWorker.onmessage?.({ data: { __workerBooted: true } });
+    expect(revokedUrls).toHaveLength(0);
+    expect(
+      parentMsgs.some((m) => (m as { payload?: { kind?: string } })?.payload?.kind === 'ready'),
+    ).toBe(false);
+
+    // Valid nonced __workerBooted revokes Blob URL and signals ready
+    activeWorker.onmessage?.({ data: { __nonce: workerNonce, __workerBooted: true } });
 
     expect(revokedUrls).toEqual([activeWorker.url]);
     expect(
@@ -1387,4 +1398,279 @@ describe('client security, concurrency & renderer regression suite', () => {
     expect(drawnImgUrls).toHaveLength(26);
     releaseMediaCache();
   });
+
+  it('prevents sampleVec2 DAG DoS/TypeError, safe-expr native heap amplification, malformed/cyclic IR crashes, supports function decls, and verifies ES2022 bootAeSandboxEngine self-containment', async () => {
+    // 1. P0-1: sampleVec2 rejects DAG, null-proto objects, and Infinity without freezing or throwing
+    const tVec0 = performance.now();
+    const vecComp: CompIR = {
+      id: 'c-vec',
+      name: 'VecGuard',
+      width: 1280,
+      height: 720,
+      duration: 5,
+      frameRate: 30,
+      bgColor: [0, 0, 0],
+      layers: [
+        {
+          id: 'l-dag',
+          index: 1,
+          name: 'DagLayer',
+          kind: 'solid',
+          enabled: true,
+          width: 100,
+          height: 100,
+          color: [1, 0, 0],
+          inPoint: 0,
+          outPoint: 5,
+          transform: {
+            ...makeLayerTransform([100, 200]),
+            position: {
+              value: [100, 200],
+              keyframes: [],
+              expression: 'var a=[0];for(var i=0;i<27;i++)a=[a,a];a;',
+            },
+          },
+        },
+        {
+          id: 'l-obj',
+          index: 2,
+          name: 'ObjLayer',
+          kind: 'solid',
+          enabled: true,
+          width: 100,
+          height: 100,
+          color: [0, 1, 0],
+          inPoint: 0,
+          outPoint: 5,
+          transform: {
+            ...makeLayerTransform([150, 250]),
+            position: {
+              value: [150, 250],
+              keyframes: [],
+              expression: '[{}, {}];',
+            },
+          },
+        },
+        {
+          id: 'l-inf',
+          index: 3,
+          name: 'InfLayer',
+          kind: 'solid',
+          enabled: true,
+          width: 100,
+          height: 100,
+          color: [0, 0, 1],
+          inPoint: 0,
+          outPoint: 5,
+          transform: {
+            ...makeLayerTransform([300, 400]),
+            position: {
+              value: [300, 400],
+              keyframes: [],
+              expression: '[Infinity, -Infinity];',
+            },
+          },
+        },
+      ],
+    };
+    const translates: Array<[number, number]> = [];
+    const vecMockCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn((x: number, y: number) => translates.push([x, y])),
+      rotate: vi.fn(),
+      scale: vi.fn(),
+      fillRect: vi.fn(),
+      fillStyle: '#000',
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      filter: 'none',
+    } as unknown as CanvasRenderingContext2D;
+    expect(() => renderCompFrame(vecMockCtx, vecComp, 0.5, exprCtx, new Map(), () => {})).not.toThrow();
+    expect(performance.now() - tVec0).toBeLessThan(500);
+    // All 3 layers must fall back to their finite base positions (never Infinity/NaN)
+    expect(translates.every(([x, y]) => Number.isFinite(x) && Number.isFinite(y))).toBe(true);
+
+    // 2. P0-2: safe-expr native heap amplification blocked by per-element node & totalChars budget
+    const s4096 = 'var s="a";for(var i=0;i<12;i++)s+=s;';
+    const aRefs = Array.from({ length: 60 }, () => 's').join(',');
+    const bRefs = Array.from({ length: 40 }, () => 'a').join(',');
+    const heapAmpExpr = `${s4096}var a=[${aRefs}];var b=[${bRefs}];Math.sin(b);`;
+    expect(evalSafeExpression(heapAmpExpr, 0, 777, exprCtx)).toBe(777);
+
+    // 3. P2: function declarations and named recursive function expressions work
+    expect(evalSafeExpression('function dbl(x){ return x * 2; } dbl(5);', 0, 777, exprCtx)).toBe(10);
+    expect(
+      evalSafeExpression('var f = function fact(n){ return n <= 1 ? 1 : n * fact(n - 1); }; f(5);', 0, 777, exprCtx),
+    ).toBe(120);
+
+    // 4. P1: Worker nonce lockdown + strict UI/Layer IR allowlist sanitization (cyclic shapeGroups, throwing slider value, negative dimensions, malformed effects/textData)
+    const srcdoc = buildSandboxIframeSrcdoc();
+    expect(srcdoc).toContain('__nonce');
+    expect(srcdoc).toContain('delete __proto.postMessage');
+    expect(srcdoc).toContain('__addEventListener("message"');
+
+    const cyclicGroup: Record<string, unknown> = {
+      name: 'Loop',
+      items: [{ kind: 'rect', size: [50, 50] }],
+    };
+    cyclicGroup.subgroups = [cyclicGroup];
+
+    const wl = collectVirtualAssetWhitelist();
+    const evilSnapshot = {
+      uiRoot: {
+        id: 'w1',
+        type: 'palette',
+        visible: true,
+        children: [
+          {
+            id: 's1',
+            type: 'slider',
+            visible: true,
+            value: { toString: null, valueOf: null },
+            minvalue: 0,
+            maxvalue: 100,
+          },
+        ],
+      },
+      comps: [
+        {
+          id: 'c-evil',
+          name: 'EvilComp',
+          width: 1280,
+          height: 720,
+          duration: 5,
+          frameRate: 30,
+          bgColor: [0, 0, 0],
+          layers: [
+            {
+              id: 'l-shape',
+              index: 1,
+              name: 'CyclicShape',
+              kind: 'shape',
+              enabled: true,
+              width: -100,
+              height: -100,
+              inPoint: 0,
+              outPoint: 5,
+              effects: [null, { kind: 'gaussianBlur', blurriness: 4 }],
+              shapeGroups: [cyclicGroup],
+              transform: makeLayerTransform([100, 100]),
+            },
+            {
+              id: 'l-text',
+              index: 2,
+              name: 'MalformedText',
+              kind: 'text',
+              enabled: true,
+              inPoint: 0,
+              outPoint: 5,
+              textData: { text: 12345, fillColor: null },
+              transform: makeLayerTransform([200, 200]),
+            },
+            {
+              id: 'l-vid',
+              index: 3,
+              name: 'NegVideo',
+              kind: 'video',
+              enabled: true,
+              width: -50,
+              height: -50,
+              inPoint: 0,
+              outPoint: 5,
+              transform: makeLayerTransform([300, 300]),
+            },
+          ],
+        },
+      ],
+      logs: [],
+    } as unknown as SandboxSnapshot;
+
+    const clean = sanitizeSnapshotAssets(evilSnapshot, wl);
+    expect(clean.uiRoot?.children[0]?.value).toBeUndefined();
+    expect(clean.comps[0].layers[0].width).toBeGreaterThanOrEqual(1);
+    expect(clean.comps[0].layers[0].height).toBeGreaterThanOrEqual(1);
+    expect(clean.comps[0].layers[0].effects).toHaveLength(1);
+    expect(clean.comps[0].layers[1].textData?.text).toBe('12345');
+    expect(clean.comps[0].layers[1].textData?.fillColor).toEqual([1, 1, 1]);
+    expect(clean.comps[0].layers[2].width).toBeGreaterThanOrEqual(1);
+
+    const richMockCtx = {
+      save: vi.fn(),
+      restore: vi.fn(),
+      translate: vi.fn(),
+      rotate: vi.fn(),
+      scale: vi.fn(),
+      fillRect: vi.fn(),
+      strokeRect: vi.fn(),
+      fillText: vi.fn(),
+      strokeText: vi.fn(),
+      measureText: vi.fn(() => ({ width: 40 })),
+      beginPath: vi.fn(),
+      closePath: vi.fn(),
+      moveTo: vi.fn(),
+      lineTo: vi.fn(),
+      quadraticCurveTo: vi.fn(),
+      bezierCurveTo: vi.fn(),
+      ellipse: vi.fn(),
+      rect: vi.fn(),
+      fill: vi.fn(),
+      stroke: vi.fn(),
+      setLineDash: vi.fn(),
+      createRadialGradient: vi.fn((_x0: number, _y0: number, r0: number, _x1: number, _y1: number, r1: number) => {
+        if (r0 < 0 || r1 < 0) throw new Error('IndexSizeError: negative radius');
+        return { addColorStop: vi.fn() };
+      }),
+      fillStyle: '#000',
+      strokeStyle: '#fff',
+      lineWidth: 1,
+      font: '24px sans-serif',
+      textAlign: 'left',
+      textBaseline: 'alphabetic',
+      globalAlpha: 1,
+      globalCompositeOperation: 'source-over',
+      filter: 'none',
+    } as unknown as CanvasRenderingContext2D;
+    expect(() => renderCompFrame(richMockCtx, clean.comps[0], 0.5, exprCtx, new Map(), () => {})).not.toThrow();
+
+    // 5. P1: Vite ES2022 build output of bootAeSandboxEngine stays 100% self-contained (no __publicField)
+    const { readFileSync } = await import('node:fs');
+    const { resolve } = await import('node:path');
+    const { transformWithEsbuild } = await import('vite');
+    const enginePath = resolve(process.cwd(), 'src/client/sandbox/ae-engine.ts');
+    const engineTs = readFileSync(enginePath, 'utf8');
+    const built = await transformWithEsbuild(engineTs, enginePath, { loader: 'ts', target: 'es2022', format: 'esm' });
+    expect(built.code).not.toContain('__publicField');
+    const fnStart = built.code.indexOf('function bootAeSandboxEngine');
+    expect(fnStart).toBeGreaterThanOrEqual(0);
+    const strippedBody = built.code
+      .slice(fnStart)
+      .replace(/export\s*\{[^}]*\}\s*;?\s*$/, '');
+    const isolatedBoot = new Function(
+      `${strippedBody}; return bootAeSandboxEngine;`,
+    )() as (
+      post: (msg: unknown) => void,
+      onMsg: (cb: (msg: unknown) => void) => void,
+      mode: string,
+    ) => void;
+    const outputs: Array<{ requestId: number; snapshot: SandboxSnapshot }> = [];
+    let receive: ((msg: unknown) => void) | null = null;
+    isolatedBoot(
+      (msg) => outputs.push(msg as { requestId: number; snapshot: SandboxSnapshot }),
+      (cb) => {
+        receive = cb;
+      },
+      'iframe-worker-csp',
+    );
+    expect(receive).not.toBeNull();
+    receive!({
+      requestId: 1,
+      kind: 'run',
+      source: 'var w = new Window("palette", "Test"); w.add("statictext", undefined, "Hi"); w.show(); var c = app.project.items.addComp("C", 1280, 720, 1, 5, 30); c.layers.addSolid([1,0,0], "S", 100, 100, 1);',
+    });
+    expect(outputs).toHaveLength(1);
+    expect(outputs[0].snapshot.error).toBeUndefined();
+    expect(outputs[0].snapshot.uiRoot?.title).toBe('Test');
+    expect(outputs[0].snapshot.comps).toHaveLength(1);
+  }, 15_000);
 });

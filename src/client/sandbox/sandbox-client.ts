@@ -1,11 +1,19 @@
 import type {
+  BlendingModeIR,
   CompIR,
   ConsoleEntry,
+  EasingKind,
+  KeyframeIR,
+  LayerEffectIR,
   LayerIR,
   LayerTransformIR,
   SandboxSnapshot,
   ScriptUIControlType,
   ScriptUINode,
+  ShapeGroupIR,
+  ShapeItemIR,
+  TextDataIR,
+  TrackMatteIR,
   UIEventPayload,
   VirtualAssetsInput,
 } from '../../shared/types.ts';
@@ -23,6 +31,54 @@ const MAX_COMP_LAYERS = 200;
 const MAX_SNAPSHOT_LOGS = 200;
 const MAX_UI_TREE_DEPTH = 32;
 const MAX_UI_TREE_NODES = 500;
+const MAX_SHAPE_GROUP_DEPTH = 12;
+const MAX_SHAPE_GROUP_NODES = 256;
+const MAX_SHAPE_ITEMS = 128;
+const MAX_SHAPE_VERTICES = 512;
+const MAX_LAYER_EFFECTS = 32;
+const MAX_TEXT_KEYFRAMES = 200;
+
+const VALID_LAYER_KINDS = new Set<LayerIR['kind']>([
+  'solid',
+  'text',
+  'shape',
+  'null',
+  'audio',
+  'image',
+  'video',
+]);
+const VALID_BLENDING_MODES = new Set<BlendingModeIR>([
+  'normal',
+  'add',
+  'screen',
+  'multiply',
+  'overlay',
+  'darken',
+  'lighten',
+]);
+const VALID_TRACK_MATTE_TYPES = new Set<TrackMatteIR>([
+  'none',
+  'alpha',
+  'alphaInverted',
+  'luma',
+  'lumaInverted',
+]);
+const VALID_EFFECT_KINDS = new Set<LayerEffectIR['kind']>([
+  'gaussianBlur',
+  'glow',
+  'dropShadow',
+  'fill',
+  'other',
+]);
+const VALID_SHAPE_KINDS = new Set<ShapeItemIR['kind']>([
+  'rect',
+  'ellipse',
+  'path',
+  'fill',
+  'stroke',
+  'trim',
+]);
+const VALID_EASINGS = new Set<EasingKind>(['linear', 'easeIn', 'easeOut', 'easeInOut', 'hold']);
 
 type ReadyStatus =
   | { status: 'ready' }
@@ -231,6 +287,227 @@ function isValidLayerTransform(transform: unknown): transform is LayerTransformI
   );
 }
 
+function sanitizeFiniteNumber(val: unknown): number | undefined {
+  return typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+}
+
+function sanitizeOptionalVec2(val: unknown): [number, number] | undefined {
+  if (
+    Array.isArray(val) &&
+    val.length >= 2 &&
+    typeof val[0] === 'number' &&
+    Number.isFinite(val[0]) &&
+    typeof val[1] === 'number' &&
+    Number.isFinite(val[1])
+  ) {
+    return [val[0], val[1]];
+  }
+  return undefined;
+}
+
+function sanitizeOptionalRgb(val: unknown): [number, number, number] | undefined {
+  if (
+    Array.isArray(val) &&
+    val.length >= 3 &&
+    typeof val[0] === 'number' &&
+    Number.isFinite(val[0]) &&
+    typeof val[1] === 'number' &&
+    Number.isFinite(val[1]) &&
+    typeof val[2] === 'number' &&
+    Number.isFinite(val[2])
+  ) {
+    return [val[0], val[1], val[2]];
+  }
+  return undefined;
+}
+
+function sanitizeVec2List(val: unknown): [number, number][] | undefined {
+  if (!Array.isArray(val)) return undefined;
+  const out: [number, number][] = [];
+  const limit = Math.min(val.length, MAX_SHAPE_VERTICES);
+  for (let i = 0; i < limit; i++) {
+    const pt = sanitizeOptionalVec2(val[i]);
+    if (pt) out.push(pt);
+  }
+  return out;
+}
+
+function sanitizeAlignValue(val: unknown): string | [string, string] | undefined {
+  if (typeof val === 'string') return val;
+  if (Array.isArray(val) && val.length >= 2 && typeof val[0] === 'string' && typeof val[1] === 'string') {
+    return [val[0], val[1]];
+  }
+  return undefined;
+}
+
+function sanitizeShapeItem(raw: unknown): ShapeItemIR | null {
+  if (!isRecordObject(raw)) return null;
+  if (typeof raw.kind !== 'string' || !VALID_SHAPE_KINDS.has(raw.kind as ShapeItemIR['kind'])) {
+    return null;
+  }
+  const item: ShapeItemIR = { kind: raw.kind as ShapeItemIR['kind'] };
+  if (raw.name !== undefined) item.name = safeCoerceString(raw.name);
+  const size = sanitizeOptionalVec2(raw.size);
+  if (size) item.size = size;
+  const pos = sanitizeOptionalVec2(raw.position);
+  if (pos) item.position = pos;
+  const roundness = sanitizeFiniteNumber(raw.roundness);
+  if (roundness !== undefined) item.roundness = roundness;
+  const vertices = sanitizeVec2List(raw.vertices);
+  if (vertices) item.vertices = vertices;
+  const inTangents = sanitizeVec2List(raw.inTangents);
+  if (inTangents) item.inTangents = inTangents;
+  const outTangents = sanitizeVec2List(raw.outTangents);
+  if (outTangents) item.outTangents = outTangents;
+  if (typeof raw.closed === 'boolean') item.closed = raw.closed;
+  const color = sanitizeOptionalRgb(raw.color);
+  if (color) item.color = color;
+  const opacity = sanitizeFiniteNumber(raw.opacity);
+  if (opacity !== undefined) item.opacity = opacity;
+  const strokeWidth = sanitizeFiniteNumber(raw.strokeWidth);
+  if (strokeWidth !== undefined) item.strokeWidth = strokeWidth;
+  const trimStart = sanitizeFiniteNumber(raw.trimStart);
+  if (trimStart !== undefined) item.trimStart = trimStart;
+  const trimEnd = sanitizeFiniteNumber(raw.trimEnd);
+  if (trimEnd !== undefined) item.trimEnd = trimEnd;
+  const trimOffset = sanitizeFiniteNumber(raw.trimOffset);
+  if (trimOffset !== undefined) item.trimOffset = trimOffset;
+  return item;
+}
+
+function sanitizeShapeItems(raw: unknown): ShapeItemIR[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: ShapeItemIR[] = [];
+  const limit = Math.min(raw.length, MAX_SHAPE_ITEMS);
+  for (let i = 0; i < limit; i++) {
+    const item = sanitizeShapeItem(raw[i]);
+    if (item) out.push(item);
+  }
+  return out;
+}
+
+function sanitizeShapeGroups(raw: unknown): ShapeGroupIR[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  let totalNodes = 0;
+  const activeStack = new WeakSet<object>();
+
+  const cloneGroup = (node: unknown, depth: number): ShapeGroupIR | null => {
+    if (!isRecordObject(node)) return null;
+    if (depth > MAX_SHAPE_GROUP_DEPTH || totalNodes >= MAX_SHAPE_GROUP_NODES) return null;
+    if (activeStack.has(node)) return null;
+    activeStack.add(node);
+    totalNodes++;
+    try {
+      const items = sanitizeShapeItems(node.items) ?? [];
+      let subgroups: ShapeGroupIR[] | undefined;
+      if (Array.isArray(node.subgroups) && depth < MAX_SHAPE_GROUP_DEPTH) {
+        const nextSubs: ShapeGroupIR[] = [];
+        for (const sub of node.subgroups) {
+          if (totalNodes >= MAX_SHAPE_GROUP_NODES) break;
+          const cloned = cloneGroup(sub, depth + 1);
+          if (cloned) nextSubs.push(cloned);
+        }
+        if (nextSubs.length > 0) subgroups = nextSubs;
+      }
+      const group: ShapeGroupIR = { items };
+      if (node.name !== undefined) group.name = safeCoerceString(node.name);
+      if (subgroups) group.subgroups = subgroups;
+      return group;
+    } finally {
+      activeStack.delete(node);
+    }
+  };
+
+  const out: ShapeGroupIR[] = [];
+  for (const g of raw) {
+    if (totalNodes >= MAX_SHAPE_GROUP_NODES) break;
+    const cloned = cloneGroup(g, 1);
+    if (cloned) out.push(cloned);
+  }
+  return out;
+}
+
+function sanitizeEffects(raw: unknown): LayerEffectIR[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: LayerEffectIR[] = [];
+  const limit = Math.min(raw.length, MAX_LAYER_EFFECTS);
+  for (let i = 0; i < limit; i++) {
+    const ef = raw[i];
+    if (!isRecordObject(ef)) continue;
+    const kind: LayerEffectIR['kind'] =
+      typeof ef.kind === 'string' && VALID_EFFECT_KINDS.has(ef.kind as LayerEffectIR['kind'])
+        ? (ef.kind as LayerEffectIR['kind'])
+        : 'other';
+    const next: LayerEffectIR = {
+      kind,
+      name: ef.name !== undefined ? safeCoerceString(ef.name, 'Effect') : 'Effect',
+      matchName: ef.matchName !== undefined ? safeCoerceString(ef.matchName, '') : '',
+      enabled: typeof ef.enabled === 'boolean' ? ef.enabled : true,
+    };
+    const blurriness = sanitizeFiniteNumber(ef.blurriness);
+    if (blurriness !== undefined) next.blurriness = blurriness;
+    const glowRadius = sanitizeFiniteNumber(ef.glowRadius);
+    if (glowRadius !== undefined) next.glowRadius = glowRadius;
+    const glowIntensity = sanitizeFiniteNumber(ef.glowIntensity);
+    if (glowIntensity !== undefined) next.glowIntensity = glowIntensity;
+    const glowColor = sanitizeOptionalRgb(ef.glowColor);
+    if (glowColor) next.glowColor = glowColor;
+    const shadowColor = sanitizeOptionalRgb(ef.shadowColor);
+    if (shadowColor) next.shadowColor = shadowColor;
+    const shadowOpacity = sanitizeFiniteNumber(ef.shadowOpacity);
+    if (shadowOpacity !== undefined) next.shadowOpacity = shadowOpacity;
+    const shadowDirection = sanitizeFiniteNumber(ef.shadowDirection);
+    if (shadowDirection !== undefined) next.shadowDirection = shadowDirection;
+    const shadowDistance = sanitizeFiniteNumber(ef.shadowDistance);
+    if (shadowDistance !== undefined) next.shadowDistance = shadowDistance;
+    const shadowSoftness = sanitizeFiniteNumber(ef.shadowSoftness);
+    if (shadowSoftness !== undefined) next.shadowSoftness = shadowSoftness;
+    const fillColor = sanitizeOptionalRgb(ef.fillColor);
+    if (fillColor) next.fillColor = fillColor;
+    const fillOpacity = sanitizeFiniteNumber(ef.fillOpacity);
+    if (fillOpacity !== undefined) next.fillOpacity = fillOpacity;
+    out.push(next);
+  }
+  return out;
+}
+
+function sanitizeTextData(raw: unknown): TextDataIR | undefined {
+  if (!isRecordObject(raw)) return undefined;
+  const text = raw.text !== undefined ? safeCoerceString(raw.text, '') : '';
+  const fontSize = clampFiniteNumber(raw.fontSize, 1, 1000, 48);
+  const fillColor = sanitizeOptionalRgb(raw.fillColor) ?? [1, 1, 1];
+  const out: TextDataIR = { text, fontSize, fillColor };
+  if (raw.font !== undefined) out.font = safeCoerceString(raw.font);
+  if (raw.justification === 'left' || raw.justification === 'center' || raw.justification === 'right') {
+    out.justification = raw.justification;
+  }
+  if (typeof raw.applyStroke === 'boolean') out.applyStroke = raw.applyStroke;
+  const strokeColor = sanitizeOptionalRgb(raw.strokeColor);
+  if (strokeColor) out.strokeColor = strokeColor;
+  const strokeWidth = sanitizeFiniteNumber(raw.strokeWidth);
+  if (strokeWidth !== undefined) out.strokeWidth = Math.max(0, strokeWidth);
+  return out;
+}
+
+function sanitizeTextKeyframes(raw: unknown): KeyframeIR<TextDataIR>[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: KeyframeIR<TextDataIR>[] = [];
+  const limit = Math.min(raw.length, MAX_TEXT_KEYFRAMES);
+  for (let i = 0; i < limit; i++) {
+    const kf = raw[i];
+    if (!isRecordObject(kf)) continue;
+    const time = sanitizeFiniteNumber(kf.time);
+    const value = sanitizeTextData(kf.value);
+    if (time === undefined || !value) continue;
+    const easing: EasingKind =
+      typeof kf.easing === 'string' && VALID_EASINGS.has(kf.easing as EasingKind)
+        ? (kf.easing as EasingKind)
+        : 'hold';
+    out.push({ time, value, easing });
+  }
+  return out;
+}
+
 function sanitizeUiTree(root: ScriptUINode | null | undefined): ScriptUINode | null {
   if (!isRecordObject(root)) return null;
   let nodeCount = 0;
@@ -253,25 +530,55 @@ function sanitizeUiTree(root: ScriptUINode | null | undefined): ScriptUINode | n
       typeof node.type === 'string' && node.type
         ? (node.type as ScriptUIControlType)
         : 'group';
-    const safeText =
-      node.text === undefined ? undefined : safeCoerceString(node.text);
-    const safeTitle =
-      node.title === undefined ? undefined : safeCoerceString(node.title);
-    const safeItems = Array.isArray(node.items)
-      ? node.items.slice(0, 200).map((item) => safeCoerceString(item))
-      : undefined;
-
-    return {
-      ...(node as unknown as ScriptUINode),
+    const out: ScriptUINode = {
       id: safeId,
       type: safeType,
-      text: safeText,
-      title: safeTitle,
-      items: safeItems,
       visible: typeof node.visible === 'boolean' ? node.visible : true,
       enabled: typeof node.enabled === 'boolean' ? node.enabled : true,
       children: nextChildren,
     };
+    if (node.text !== undefined) out.text = safeCoerceString(node.text);
+    if (node.title !== undefined) out.title = safeCoerceString(node.title);
+    if (node.helpTip !== undefined) out.helpTip = safeCoerceString(node.helpTip);
+    if (
+      typeof node.value === 'boolean' ||
+      typeof node.value === 'string' ||
+      (typeof node.value === 'number' && Number.isFinite(node.value))
+    ) {
+      out.value = node.value;
+    }
+    const minvalue = sanitizeFiniteNumber(node.minvalue);
+    if (minvalue !== undefined) out.minvalue = minvalue;
+    const maxvalue = sanitizeFiniteNumber(node.maxvalue);
+    if (maxvalue !== undefined) out.maxvalue = maxvalue;
+    const selectionIndex = sanitizeFiniteNumber(node.selectionIndex);
+    if (selectionIndex !== undefined) out.selectionIndex = Math.trunc(selectionIndex);
+    if (Array.isArray(node.items)) {
+      out.items = node.items.slice(0, 200).map((item) => safeCoerceString(item));
+    }
+    if (node.orientation === 'row' || node.orientation === 'column' || node.orientation === 'stack') {
+      out.orientation = node.orientation;
+    }
+    const alignChildren = sanitizeAlignValue(node.alignChildren);
+    if (alignChildren !== undefined) out.alignChildren = alignChildren;
+    const alignment = sanitizeAlignValue(node.alignment);
+    if (alignment !== undefined) out.alignment = alignment;
+    const spacing = sanitizeFiniteNumber(node.spacing);
+    if (spacing !== undefined) out.spacing = spacing;
+    if (typeof node.margins === 'number' && Number.isFinite(node.margins)) {
+      out.margins = node.margins;
+    } else if (Array.isArray(node.margins)) {
+      const m = node.margins
+        .slice(0, 4)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v));
+      if (m.length > 0) out.margins = m;
+    }
+    const preferredSize = sanitizeOptionalVec2(node.preferredSize);
+    if (preferredSize) out.preferredSize = preferredSize;
+    if (typeof node.multiline === 'boolean') out.multiline = node.multiline;
+    if (typeof node.hasOnClick === 'boolean') out.hasOnClick = node.hasOnClick;
+    if (typeof node.hasOnChange === 'boolean') out.hasOnChange = node.hasOnChange;
+    return out;
   };
 
   return cloneBounded(root, 1);
@@ -298,7 +605,6 @@ export function sanitizeSnapshotAssets(
         .filter((entry): entry is ConsoleEntry => isRecordObject(entry))
         .slice(-MAX_SNAPSHOT_LOGS)
         .map((entry) => ({
-          ...entry,
           level:
             entry.level === 'info' ||
             entry.level === 'warn' ||
@@ -327,7 +633,7 @@ export function sanitizeSnapshotAssets(
                     isRecordObject(layer) && isValidLayerTransform(layer.transform),
                 )
                 .slice(0, MAX_COMP_LAYERS)
-                .map((layer) => {
+                .map((layer, idx) => {
                   let safeImage: string | undefined = undefined;
                   if (typeof layer.imageDataUrl === 'string' && layer.imageDataUrl) {
                     if (
@@ -342,10 +648,18 @@ export function sanitizeSnapshotAssets(
                     typeof layer.videoUrl === 'string' && whitelist.videoUrls.has(layer.videoUrl)
                       ? layer.videoUrl
                       : undefined;
-                  return {
-                    ...layer,
-                    id: typeof layer.id === 'string' && layer.id ? layer.id : 'layer',
+                  const safeKind: LayerIR['kind'] =
+                    typeof layer.kind === 'string' && VALID_LAYER_KINDS.has(layer.kind as LayerIR['kind'])
+                      ? (layer.kind as LayerIR['kind'])
+                      : 'null';
+                  const out: LayerIR = {
+                    id: typeof layer.id === 'string' && layer.id ? layer.id : `layer_${idx + 1}`,
+                    index:
+                      typeof layer.index === 'number' && Number.isFinite(layer.index)
+                        ? Math.trunc(layer.index)
+                        : idx + 1,
                     name: typeof layer.name === 'string' ? layer.name : 'Layer',
+                    kind: safeKind,
                     enabled: typeof layer.enabled === 'boolean' ? layer.enabled : true,
                     inPoint:
                       typeof layer.inPoint === 'number' && Number.isFinite(layer.inPoint)
@@ -355,13 +669,57 @@ export function sanitizeSnapshotAssets(
                       typeof layer.outPoint === 'number' && Number.isFinite(layer.outPoint)
                         ? layer.outPoint
                         : safeDuration,
-                    imageDataUrl: safeImage,
-                    videoUrl: safeVideo,
+                    transform: layer.transform,
                   };
+                  if (
+                    typeof layer.blendingMode === 'string' &&
+                    VALID_BLENDING_MODES.has(layer.blendingMode as BlendingModeIR)
+                  ) {
+                    out.blendingMode = layer.blendingMode as BlendingModeIR;
+                  }
+                  if (
+                    typeof layer.trackMatteType === 'string' &&
+                    VALID_TRACK_MATTE_TYPES.has(layer.trackMatteType as TrackMatteIR)
+                  ) {
+                    out.trackMatteType = layer.trackMatteType as TrackMatteIR;
+                  }
+                  if (typeof layer.trackMatteLayerId === 'string' && layer.trackMatteLayerId) {
+                    out.trackMatteLayerId = layer.trackMatteLayerId;
+                  }
+                  const effects = sanitizeEffects(layer.effects);
+                  if (effects && effects.length > 0) out.effects = effects;
+                  const startTime = sanitizeFiniteNumber(layer.startTime);
+                  if (startTime !== undefined) out.startTime = startTime;
+                  if (typeof layer.parentId === 'string' && layer.parentId) {
+                    out.parentId = layer.parentId;
+                  }
+                  const color = sanitizeOptionalRgb(layer.color);
+                  if (color) out.color = color;
+                  if (layer.width !== undefined) {
+                    out.width = clampFiniteNumber(layer.width, 1, 8192, 100);
+                  }
+                  if (layer.height !== undefined) {
+                    out.height = clampFiniteNumber(layer.height, 1, 8192, 100);
+                  }
+                  if (safeImage !== undefined) out.imageDataUrl = safeImage;
+                  if (safeVideo !== undefined) out.videoUrl = safeVideo;
+                  const videoDuration = sanitizeFiniteNumber(layer.videoDuration);
+                  if (videoDuration !== undefined && videoDuration > 0) {
+                    out.videoDuration = videoDuration;
+                  }
+                  if (typeof layer.videoLoop === 'boolean') out.videoLoop = layer.videoLoop;
+                  const textData = sanitizeTextData(layer.textData);
+                  if (textData) out.textData = textData;
+                  const textKeyframes = sanitizeTextKeyframes(layer.textKeyframes);
+                  if (textKeyframes && textKeyframes.length > 0) out.textKeyframes = textKeyframes;
+                  const shapes = sanitizeShapeItems(layer.shapes);
+                  if (shapes && shapes.length > 0) out.shapes = shapes;
+                  const shapeGroups = sanitizeShapeGroups(layer.shapeGroups);
+                  if (shapeGroups && shapeGroups.length > 0) out.shapeGroups = shapeGroups;
+                  return out;
                 })
             : [];
           return {
-            ...comp,
             id: typeof comp.id === 'string' && comp.id ? comp.id : 'comp',
             name: typeof comp.name === 'string' ? comp.name : 'Comp',
             width: Math.round(clampFiniteNumber(comp.width, 160, 3840, 1920)),
@@ -439,13 +797,28 @@ export function buildSandboxIframeSrcdoc(): string {
     if (msg.kind === 'init' && !ready) {
       ready = true;
       var engineSrc = msg.engineSrc;
+      var nonce = '';
+      try {
+        var arr = new Uint32Array(4);
+        crypto.getRandomValues(arr);
+        nonce = Array.prototype.map.call(arr, function(n){ return n.toString(36); }).join('_');
+      } catch (e) {
+        nonce = Math.random().toString(36).slice(2) + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2);
+      }
       var workerBootstrap =
         '(function(){\\n' +
+        '  var __nonce = ' + JSON.stringify(nonce) + ';\\n' +
         '  var __postMessage = self.postMessage.bind(self);\\n' +
+        '  var __addEventListener = self.addEventListener.bind(self);\\n' +
         '  var __engine = ' + engineSrc + ';\\n' +
-        '  try { self.fetch = undefined; self.XMLHttpRequest = undefined; self.WebSocket = undefined; self.importScripts = undefined; self.EventSource = undefined; self.postMessage = undefined; } catch(e) {}\\n' +
-        '  __engine(function(out){ __postMessage(out); }, function(cb){ self.onmessage = function(e){ cb(e.data); }; }, "iframe-worker-csp");\\n' +
-        '  __postMessage({ __workerBooted: true });\\n' +
+        '  try {\\n' +
+        '    var __proto = Object.getPrototypeOf(self);\\n' +
+        '    if (__proto && "postMessage" in __proto) { try { delete __proto.postMessage; } catch(e) {} }\\n' +
+        '    try { Object.defineProperty(self, "postMessage", { value: undefined, writable: false, configurable: false }); } catch(e) { self.postMessage = undefined; }\\n' +
+        '    self.fetch = undefined; self.XMLHttpRequest = undefined; self.WebSocket = undefined; self.importScripts = undefined; self.EventSource = undefined;\\n' +
+        '  } catch(e) {}\\n' +
+        '  __engine(function(out){ __postMessage({ __nonce: __nonce, payload: out }); }, function(cb){ __addEventListener("message", function(e){ cb(e.data); }); }, "iframe-worker-csp");\\n' +
+        '  __postMessage({ __nonce: __nonce, __workerBooted: true });\\n' +
         '})();';
 
       try {
@@ -454,7 +827,8 @@ export function buildSandboxIframeSrcdoc(): string {
         worker = new Worker(workerUrl);
         worker.onmessage = function(we) {
           var d = we.data;
-          if (d && d.__workerBooted) {
+          if (!d || typeof d !== 'object' || d.__nonce !== nonce) return;
+          if (d.__workerBooted) {
             revokeWorkerUrl();
             if (!workerBooted) {
               workerBooted = true;
@@ -462,7 +836,7 @@ export function buildSandboxIframeSrcdoc(): string {
             }
             return;
           }
-          sendToParent(d);
+          sendToParent(d.payload);
         };
         worker.onerror = function(err) {
           revokeWorkerUrl();
