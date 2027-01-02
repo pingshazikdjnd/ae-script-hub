@@ -6,6 +6,7 @@ import {
   checkRateLimit,
   clearJwksCacheForTest,
   generateManageToken,
+  readMultipartFormDataWithLimit,
   sha256Hex,
   verifyCloudflareAccessJwt,
   verifyTurnstileToken,
@@ -443,5 +444,36 @@ describe('worker security primitives', () => {
       vi.stubGlobal('AbortSignal', origAbortSignal);
       vi.useRealTimers();
     }
+  });
+
+  it('recognizes IPv6 [::1] localhost in checkAdminAuth and handles zero-byte chunks in readMultipartFormDataWithLimit', async () => {
+    const ipv6Req = new Request('http://[::1]:8787/api/admin/scripts');
+    const ipv6Auth = await checkAdminAuth(ipv6Req, { ALLOW_LOCAL_ADMIN: 'true' });
+    expect(ipv6Auth.ok).toBe(true);
+    expect(ipv6Auth.method).toBe('local-dev');
+
+    // Stream with interleaved zero-byte chunks must complete without hanging
+    const boundary = '----ZeroChunkBoundary';
+    const part1 = new TextEncoder().encode(`--${boundary}\r\nContent-Disposition: form-data; name="title"\r\n\r\nhello`);
+    const part2 = new TextEncoder().encode(`\r\n--${boundary}--\r\n`);
+    const chunks = [new Uint8Array(0), part1, new Uint8Array(0), new Uint8Array(0), part2, new Uint8Array(0)];
+    let idx = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (idx >= chunks.length) {
+          controller.close();
+          return;
+        }
+        controller.enqueue(chunks[idx++]);
+      },
+    });
+    const req = new Request('https://ae.example.com/api/vfx', {
+      method: 'POST',
+      headers: { 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+      body: stream,
+      duplex: 'half',
+    } as RequestInit);
+    const fd = await readMultipartFormDataWithLimit(req, 1024);
+    expect(fd.get('title')).toBe('hello');
   });
 });

@@ -64,7 +64,8 @@ const PYTHON_SAFE_BOOL_FLAGS = new Set([
   '--help',
 ]);
 const SHELL_CHAINING_OR_NL = /[;&|`<>]|\$\(|\r|\n/;
-const CMD_SHELL_ESCAPE_OR_ENV = /\^|%[A-Za-z_][A-Za-z0-9_]*%|\$[A-Za-z_{@*#?$-]/;
+const CMD_SHELL_ESCAPE_OR_ENV =
+  /\^|%[A-Za-z_][A-Za-z0-9_()-]*(?::[^%\r\n]*)?%|\$[A-Za-z0-9_{@*#?$'"!-]/;
 const DANGEROUS_SHELL_INDICATORS =
   /\b(powershell|pwsh|encodedcommand|cmd\.exe|certutil|bitsadmin|curl\s+|wget\s+|invoke-webrequest|iwr\s+|bash\s+-c|sh\s+-c|rm\s+-rf|reg\s+add|schtasks|mshta|wscript|cscript)\b|https?:\/\//i;
 
@@ -80,7 +81,7 @@ function normalizeBinName(rawBin: string): string {
   );
 }
 
-function tokenizeShellCommand(cmd: string): string[] | null {
+function tokenizeShellCommand(cmd: string, allowSingleQuotes = true): string[] | null {
   const tokens: string[] = [];
   let cur = '';
   let inToken = false;
@@ -98,7 +99,7 @@ function tokenizeShellCommand(cmd: string): string[] | null {
       inToken = true;
       continue;
     }
-    if (ch === '"' || ch === "'") {
+    if (ch === '"' || (allowSingleQuotes && ch === "'")) {
       quote = ch;
       inToken = true;
       continue;
@@ -226,11 +227,16 @@ function isBenignCommandString(cmd: string): boolean {
   ) {
     return false;
   }
-  const tokens = tokenizeShellCommand(cmd);
-  if (!tokens || tokens.length === 0) return false;
   const binLower = normalizeBinName(match[1]);
-  if (normalizeBinName(tokens[0]) !== binLower) return false;
-  return !hasDisallowedInterpreterFlags(tokens.slice(1), binLower);
+  const posixTokens = tokenizeShellCommand(cmd, true);
+  if (!posixTokens || posixTokens.length === 0) return false;
+  if (normalizeBinName(posixTokens[0]) !== binLower) return false;
+  if (hasDisallowedInterpreterFlags(posixTokens.slice(1), binLower)) return false;
+
+  const winTokens = tokenizeShellCommand(cmd, false);
+  if (!winTokens || winTokens.length === 0) return false;
+  if (normalizeBinName(winTokens[0]) !== binLower) return false;
+  return !hasDisallowedInterpreterFlags(winTokens.slice(1), binLower);
 }
 
 function isBenignCallSystemArgs(args: unknown): boolean {
@@ -260,12 +266,18 @@ function memberPath(node: unknown, depth = 0): string {
   return '';
 }
 
+interface WalkAstContext {
+  inNonArrowFunction: boolean;
+  inClassOrMethod: boolean;
+}
+
 function walkAst(
   root: unknown,
   visitor: (
     n: Record<string, unknown>,
     parent: Record<string, unknown> | null,
     grandparent: Record<string, unknown> | null,
+    ctx: WalkAstContext,
   ) => void,
 ): void {
   if (!root || typeof root !== 'object') return;
@@ -274,27 +286,56 @@ function walkAst(
     parent: Record<string, unknown> | null;
     grandparent: Record<string, unknown> | null;
     depth: number;
-  }> = [{ node: root, parent: null, grandparent: null, depth: 0 }];
+    inNonArrowFunction: boolean;
+    inClassOrMethod: boolean;
+  }> = [
+    {
+      node: root,
+      parent: null,
+      grandparent: null,
+      depth: 0,
+      inNonArrowFunction: false,
+      inClassOrMethod: false,
+    },
+  ];
 
   while (stack.length > 0) {
     const frame = stack.pop()!;
     if (frame.depth > MAX_AST_DEPTH) {
       throw new AstDepthExceededError();
     }
-    const { node, parent, grandparent, depth } = frame;
+    const { node, parent, grandparent, depth, inNonArrowFunction, inClassOrMethod } = frame;
     if (!node || typeof node !== 'object') continue;
     if (Array.isArray(node)) {
       for (let i = node.length - 1; i >= 0; i--) {
         const item = node[i];
         if (item && typeof item === 'object') {
-          stack.push({ node: item, parent, grandparent, depth });
+          stack.push({ node: item, parent, grandparent, depth, inNonArrowFunction, inClassOrMethod });
         }
       }
       continue;
     }
     const obj = node as Record<string, unknown>;
     if (typeof obj.type === 'string') {
-      visitor(obj, parent, grandparent);
+      visitor(obj, parent, grandparent, { inNonArrowFunction, inClassOrMethod });
+    }
+    const isNonArrowFn =
+      obj.type === 'FunctionDeclaration' || obj.type === 'FunctionExpression';
+    const isMethodFnBody =
+      obj.type === 'FunctionExpression' &&
+      ((parent?.type === 'MethodDefinition' && parent.value === obj) ||
+        (parent?.type === 'Property' && parent.method === true && parent.value === obj));
+    const nextInNonArrowFunction = inNonArrowFunction || isNonArrowFn;
+    let nextInClassOrMethod = inClassOrMethod;
+    if (
+      obj.type === 'ClassBody' ||
+      obj.type === 'MethodDefinition' ||
+      (obj.type === 'Property' && obj.method === true)
+    ) {
+      nextInClassOrMethod = true;
+    } else if (isNonArrowFn && !isMethodFnBody) {
+      // Nested plain functions create their own dynamic `this` binding, so do NOT inherit class/method context
+      nextInClassOrMethod = false;
     }
     const keys = Object.keys(obj);
     for (let i = keys.length - 1; i >= 0; i--) {
@@ -302,7 +343,14 @@ function walkAst(
       if (key === 'loc' || key === 'start' || key === 'end') continue;
       const val = obj[key];
       if (val && typeof val === 'object') {
-        stack.push({ node: val, parent: obj, grandparent: parent, depth: depth + 1 });
+        stack.push({
+          node: val,
+          parent: obj,
+          grandparent: parent,
+          depth: depth + 1,
+          inNonArrowFunction: nextInNonArrowFunction,
+          inClassOrMethod: nextInClassOrMethod,
+        });
       }
     }
   }
@@ -341,6 +389,7 @@ function classifyBundle(
 
 const CHILD_PROCESS_MOD_RE = /^(?:node:)?child_process$/i;
 const NODE_MODULE_MOD_RE = /^(?:node:)?module$/i;
+const NODE_PROCESS_MOD_RE = /^(?:node:)?process$/i;
 const DANGEROUS_EXEC_MOD_RE = /^(?:node:)?(vm|worker_threads|inspector(?:\/promises)?|cluster|repl)$/i;
 const NETWORK_MOD_RE = /^(?:node:)?(http|https|http2|net|tls|dgram|dns(?:\/promises)?)$/i;
 const URL_MODULE_SPEC_RE = /^(?:data|https?):/i;
@@ -986,12 +1035,17 @@ function isCompChildProcessBenign(
   const exportedDeclarators = new Set<unknown>();
   const trackedCpAssignNodes = new Set<unknown>();
 
+  const aliasQueue: BindingKey[] = [];
+
   const registerModuleAlias = (key: BindingKey) => {
     if (cpFnAliases.has(key)) {
       hasUnsafeConstruct = true;
       return;
     }
-    cpModuleAliases.add(key);
+    if (!cpModuleAliases.has(key)) {
+      cpModuleAliases.add(key);
+      aliasQueue.push(key);
+    }
   };
 
   const registerFnAlias = (key: BindingKey, fnName: string) => {
@@ -1004,7 +1058,10 @@ function isCompChildProcessBenign(
       hasUnsafeConstruct = true;
       return;
     }
-    cpFnAliases.set(key, fnName);
+    if (existing === undefined) {
+      cpFnAliases.set(key, fnName);
+      aliasQueue.push(key);
+    }
   };
 
   const isBareUnshadowedRequire = (calleeNode: unknown): boolean => {
@@ -1134,97 +1191,142 @@ function isCompChildProcessBenign(
     else if (e.type === 'MemberExpression') addAllowedCpExpr(e.object);
   };
 
-  // Fixed-point binding collection handles ESM imports, CJS requires, destructuring, defaults & alias chains
-  for (let pass = 0; !hasUnsafeConstruct; pass++) {
-    const prevModSize = cpModuleAliases.size;
-    const prevFnSize = cpFnAliases.size;
+  // O(V + E) single-pass collection + worklist alias propagation handles ESM imports, CJS requires, destructuring, defaults & arbitrarily long alias chains
+  interface AliasEdge {
+    kind: 'decl' | 'assign' | 'pattern';
+    node: Record<string, unknown>;
+    parent: Record<string, unknown> | null;
+    lhs: unknown;
+    rhs: unknown;
+    resolved: boolean;
+  }
 
-    walkAst(compAst, (node, parent) => {
-      if (hasUnsafeConstruct) return;
-      if (node.type === 'ImportDeclaration') {
-        const src = node.source as Record<string, unknown> | undefined;
-        const mod = src?.type === 'Literal' && typeof src.value === 'string' ? src.value : '';
-        if (NODE_MODULE_MOD_RE.test(mod) || DANGEROUS_EXEC_MOD_RE.test(mod) || URL_MODULE_SPEC_RE.test(mod)) {
-          hasUnsafeConstruct = true;
-          return;
-        }
-        if (!CHILD_PROCESS_MOD_RE.test(mod)) return;
-        const specs = Array.isArray(node.specifiers) ? node.specifiers : [];
-        for (const s of specs) {
-          if (!s || typeof s !== 'object') continue;
-          const sp = s as Record<string, unknown>;
-          const localNode = sp.local as Record<string, unknown> | undefined;
-          const localKey = localNode ? identKeyMap.get(localNode) : undefined;
-          if (!localKey) continue;
-          if (sp.type === 'ImportDefaultSpecifier' || sp.type === 'ImportNamespaceSpecifier') {
-            registerModuleAlias(localKey);
-          } else if (sp.type === 'ImportSpecifier') {
-            const imp = sp.imported as Record<string, unknown> | undefined;
-            const impName =
-              imp?.type === 'Identifier'
-                ? String(imp.name ?? '')
-                : imp?.type === 'Literal' && typeof imp.value === 'string'
-                  ? imp.value
-                  : '';
-            if (impName) {
-              registerFnAlias(localKey, impName);
-            } else {
-              hasUnsafeConstruct = true;
-            }
-          }
-        }
-      } else if (node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') {
-        const src = node.source as Record<string, unknown> | undefined;
-        const mod = src?.type === 'Literal' && typeof src.value === 'string' ? src.value : '';
-        if (
-          mod &&
-          (CHILD_PROCESS_MOD_RE.test(mod) ||
-            NODE_MODULE_MOD_RE.test(mod) ||
-            DANGEROUS_EXEC_MOD_RE.test(mod) ||
-            URL_MODULE_SPEC_RE.test(mod))
-        ) {
-          hasUnsafeConstruct = true;
-        }
-        if (node.type === 'ExportNamedDeclaration' && node.declaration && typeof node.declaration === 'object') {
-          const decl = node.declaration as Record<string, unknown>;
-          if (decl.type === 'VariableDeclaration' && Array.isArray(decl.declarations)) {
-            for (const d of decl.declarations) {
-              exportedDeclarators.add(d);
-            }
-          }
-        }
-      } else if (node.type === 'VariableDeclarator' && node.init) {
-        const target = resolveCpTarget(node.init);
-        if (target) {
-          if (exportedDeclarators.has(node)) {
+  const dependentsByKey = new Map<BindingKey, AliasEdge[]>();
+
+  const extractRootIdentKey = (expr: unknown, depth = 0): BindingKey | null => {
+    if (depth > 32 || !expr || typeof expr !== 'object') return null;
+    const e = expr as Record<string, unknown>;
+    if (e.type === 'Identifier') return identKeyMap.get(e) ?? null;
+    if (e.type === 'AwaitExpression') return extractRootIdentKey(e.argument, depth + 1);
+    if (e.type === 'ChainExpression') return extractRootIdentKey(e.expression, depth + 1);
+    if (e.type === 'MemberExpression') return extractRootIdentKey(e.object, depth + 1);
+    return null;
+  };
+
+  const applyAliasEdge = (edge: AliasEdge) => {
+    if (edge.resolved || hasUnsafeConstruct) return;
+    const target = resolveCpTarget(edge.rhs);
+    if (!target) return;
+    edge.resolved = true;
+    if (edge.kind === 'decl') {
+      if (exportedDeclarators.has(edge.node)) {
+        hasUnsafeConstruct = true;
+        return;
+      }
+      addAllowedCpExpr(edge.rhs);
+      bindLhsTarget(edge.lhs, target);
+    } else if (edge.kind === 'assign') {
+      if (edge.node.operator !== '=' || edge.parent?.type !== 'ExpressionStatement') {
+        hasUnsafeConstruct = true;
+        return;
+      }
+      trackedCpAssignNodes.add(edge.node);
+      addAllowedCpExpr(edge.rhs);
+      bindLhsTarget(edge.lhs, target);
+    } else {
+      addAllowedCpExpr(edge.rhs);
+      bindLhsTarget(edge.lhs, target);
+    }
+  };
+
+  const registerAliasEdge = (edge: AliasEdge) => {
+    applyAliasEdge(edge);
+    if (!edge.resolved && !hasUnsafeConstruct) {
+      const depKey = extractRootIdentKey(edge.rhs);
+      if (depKey) {
+        const list = dependentsByKey.get(depKey);
+        if (list) list.push(edge);
+        else dependentsByKey.set(depKey, [edge]);
+      }
+    }
+  };
+
+  walkAst(compAst, (node, parent) => {
+    if (hasUnsafeConstruct) return;
+    if (node.type === 'ImportDeclaration') {
+      const src = node.source as Record<string, unknown> | undefined;
+      const mod = src?.type === 'Literal' && typeof src.value === 'string' ? src.value : '';
+      if (
+        NODE_MODULE_MOD_RE.test(mod) ||
+        NODE_PROCESS_MOD_RE.test(mod) ||
+        DANGEROUS_EXEC_MOD_RE.test(mod) ||
+        URL_MODULE_SPEC_RE.test(mod)
+      ) {
+        hasUnsafeConstruct = true;
+        return;
+      }
+      if (!CHILD_PROCESS_MOD_RE.test(mod)) return;
+      const specs = Array.isArray(node.specifiers) ? node.specifiers : [];
+      for (const s of specs) {
+        if (!s || typeof s !== 'object') continue;
+        const sp = s as Record<string, unknown>;
+        const localNode = sp.local as Record<string, unknown> | undefined;
+        const localKey = localNode ? identKeyMap.get(localNode) : undefined;
+        if (!localKey) continue;
+        if (sp.type === 'ImportDefaultSpecifier' || sp.type === 'ImportNamespaceSpecifier') {
+          registerModuleAlias(localKey);
+        } else if (sp.type === 'ImportSpecifier') {
+          const imp = sp.imported as Record<string, unknown> | undefined;
+          const impName =
+            imp?.type === 'Identifier'
+              ? String(imp.name ?? '')
+              : imp?.type === 'Literal' && typeof imp.value === 'string'
+                ? imp.value
+                : '';
+          if (impName) {
+            registerFnAlias(localKey, impName);
+          } else {
             hasUnsafeConstruct = true;
-            return;
           }
-          addAllowedCpExpr(node.init);
-          bindLhsTarget(node.id, target);
-        }
-      } else if (node.type === 'AssignmentExpression' && node.right) {
-        const target = resolveCpTarget(node.right);
-        if (target) {
-          if (node.operator !== '=' || parent?.type !== 'ExpressionStatement') {
-            hasUnsafeConstruct = true;
-            return;
-          }
-          trackedCpAssignNodes.add(node);
-          addAllowedCpExpr(node.right);
-          bindLhsTarget(node.left, target);
-        }
-      } else if (node.type === 'AssignmentPattern' && node.right) {
-        const target = resolveCpTarget(node.right);
-        if (target) {
-          addAllowedCpExpr(node.right);
-          bindLhsTarget(node.left, target);
         }
       }
-    });
+    } else if (node.type === 'ExportNamedDeclaration' || node.type === 'ExportAllDeclaration') {
+      const src = node.source as Record<string, unknown> | undefined;
+      const mod = src?.type === 'Literal' && typeof src.value === 'string' ? src.value : '';
+      if (
+        mod &&
+        (CHILD_PROCESS_MOD_RE.test(mod) ||
+          NODE_MODULE_MOD_RE.test(mod) ||
+          NODE_PROCESS_MOD_RE.test(mod) ||
+          DANGEROUS_EXEC_MOD_RE.test(mod) ||
+          URL_MODULE_SPEC_RE.test(mod))
+      ) {
+        hasUnsafeConstruct = true;
+      }
+      if (node.type === 'ExportNamedDeclaration' && node.declaration && typeof node.declaration === 'object') {
+        const decl = node.declaration as Record<string, unknown>;
+        if (decl.type === 'VariableDeclaration' && Array.isArray(decl.declarations)) {
+          for (const d of decl.declarations) {
+            exportedDeclarators.add(d);
+          }
+        }
+      }
+    } else if (node.type === 'VariableDeclarator' && node.init) {
+      registerAliasEdge({ kind: 'decl', node, parent, lhs: node.id, rhs: node.init, resolved: false });
+    } else if (node.type === 'AssignmentExpression' && node.right) {
+      registerAliasEdge({ kind: 'assign', node, parent, lhs: node.left, rhs: node.right, resolved: false });
+    } else if (node.type === 'AssignmentPattern' && node.right) {
+      registerAliasEdge({ kind: 'pattern', node, parent, lhs: node.left, rhs: node.right, resolved: false });
+    }
+  });
 
-    if (cpModuleAliases.size === prevModSize && cpFnAliases.size === prevFnSize) {
-      break;
+  for (let qi = 0; qi < aliasQueue.length && !hasUnsafeConstruct; qi++) {
+    const key = aliasQueue[qi];
+    const edges = dependentsByKey.get(key);
+    if (!edges) continue;
+    for (const edge of edges) {
+      applyAliasEdge(edge);
+      if (hasUnsafeConstruct) break;
     }
   }
 
@@ -1299,7 +1401,7 @@ function isCompChildProcessBenign(
     hasUnsafeConstruct = true;
   };
 
-  walkAst(compAst, (node, parent) => {
+  walkAst(compAst, (node, parent, _grandparent, ctx) => {
     if (hasUnsafeConstruct) return;
     if (node.type === 'WithStatement') {
       hasUnsafeConstruct = true;
@@ -1327,6 +1429,7 @@ function isCompChildProcessBenign(
       if (
         mod === null ||
         NODE_MODULE_MOD_RE.test(mod) ||
+        NODE_PROCESS_MOD_RE.test(mod) ||
         DANGEROUS_EXEC_MOD_RE.test(mod) ||
         URL_MODULE_SPEC_RE.test(mod) ||
         (CHILD_PROCESS_MOD_RE.test(mod) && !allowedAliasNodes.has(node))
@@ -1372,8 +1475,12 @@ function isCompChildProcessBenign(
         }
       }
       if (node.computed && prop === null && objNode) {
+        const isUnsafeThisComputed =
+          objNode.type === 'ThisExpression' &&
+          !ctx.inClassOrMethod &&
+          !(parent?.type === 'AssignmentExpression' && parent.left === node);
         if (
-          objNode.type === 'ThisExpression' ||
+          isUnsafeThisComputed ||
           objKey === 'global:process' ||
           objKey === 'global:module' ||
           objKey === 'global:globalThis' ||
@@ -1409,6 +1516,7 @@ function isCompChildProcessBenign(
         if (
           mod === null ||
           NODE_MODULE_MOD_RE.test(mod) ||
+          NODE_PROCESS_MOD_RE.test(mod) ||
           DANGEROUS_EXEC_MOD_RE.test(mod) ||
           URL_MODULE_SPEC_RE.test(mod)
         ) {
@@ -1434,10 +1542,15 @@ function isCompChildProcessBenign(
         return;
       }
 
-      // Non-whitelisted callee passing 'child_process' or 'node:module' string literal
+      // Non-whitelisted callee passing 'child_process', 'node:module', or 'node:process' string literal
       for (const arg of args) {
         const argMod = extractStaticStringArg(arg);
-        if (argMod !== null && (CHILD_PROCESS_MOD_RE.test(argMod) || NODE_MODULE_MOD_RE.test(argMod))) {
+        if (
+          argMod !== null &&
+          (CHILD_PROCESS_MOD_RE.test(argMod) ||
+            NODE_MODULE_MOD_RE.test(argMod) ||
+            NODE_PROCESS_MOD_RE.test(argMod))
+        ) {
           hasUnsafeConstruct = true;
           return;
         }
@@ -1648,15 +1761,16 @@ export function scanScriptBundle(
     });
 
     const entryIdentKeyMap = buildLexicalScopeResolver(ast);
-    const systemAliases = new Set<string>([
-      'system',
-      '$.global.system',
-      'this.system',
-      'globalThis.system',
-      'global.system',
-      'window.system',
-      'self.system',
-    ]);
+    const systemAliasBindings = new Set<BindingKey>(['global:system']);
+    const isSystemObjectExpr = (expr: unknown): boolean => {
+      if (!expr || typeof expr !== 'object') return false;
+      const obj = expr as Record<string, unknown>;
+      if (obj.type === 'Identifier') {
+        const k = entryIdentKeyMap.get(obj);
+        return Boolean(k && systemAliasBindings.has(k));
+      }
+      return ENTRY_SYSTEM_MEMBER_RE.test(memberPath(obj));
+    };
     const callSystemAliases = new Set<string>();
     const fileVarBindings = new Set<BindingKey>();
     const isFileOrFolderHandleExpr = (expr: unknown): boolean => {
@@ -1694,7 +1808,10 @@ export function scanScriptBundle(
       if (n.type === 'VariableDeclarator' && n.id && (n.id as Record<string, unknown>).type === 'Identifier' && n.init) {
         const name = String((n.id as Record<string, unknown>).name ?? '');
         const target = memberPath(n.init);
-        if (systemAliases.has(target) || ENTRY_SYSTEM_MEMBER_RE.test(target)) systemAliases.add(name);
+        if (isSystemObjectExpr(n.init)) {
+          const k = entryIdentKeyMap.get(n.id);
+          if (k) systemAliasBindings.add(k);
+        }
         if (/(^|\.)callSystem$/i.test(target) || callSystemAliases.has(target)) callSystemAliases.add(name);
         if (isFileOrFolderHandleExpr(n.init)) {
           const k = entryIdentKeyMap.get(n.id);
@@ -1708,7 +1825,10 @@ export function scanScriptBundle(
       ) {
         const name = String((n.left as Record<string, unknown>).name ?? '');
         const target = memberPath(n.right);
-        if (systemAliases.has(target) || ENTRY_SYSTEM_MEMBER_RE.test(target)) systemAliases.add(name);
+        if (isSystemObjectExpr(n.right)) {
+          const k = entryIdentKeyMap.get(n.left);
+          if (k) systemAliasBindings.add(k);
+        }
         if (/(^|\.)callSystem$/i.test(target) || callSystemAliases.has(target)) callSystemAliases.add(name);
         if (isFileOrFolderHandleExpr(n.right)) {
           const k = entryIdentKeyMap.get(n.left);
@@ -1717,14 +1837,12 @@ export function scanScriptBundle(
       }
     });
 
-    walkAst(ast, (node, parent) => {
+    walkAst(ast, (node, parent, _grandparent, ctx) => {
       const loc = node.loc as { start?: { line?: number } } | undefined;
       const line = loc?.start?.line ?? 1;
 
       if (node.type === 'WithStatement') {
-        const objPath = memberPath(node.object);
-        const objKey = node.object && typeof node.object === 'object' ? entryIdentKeyMap.get(node.object) : undefined;
-        if (objKey === 'global:system' || systemAliases.has(objPath)) {
+        if (isSystemObjectExpr(node.object)) {
           hasDangerousShell = true;
           pushFinding(
             entryFilename,
@@ -1785,7 +1903,7 @@ export function scanScriptBundle(
               line,
             );
           }
-        } else if (isComputedMemberCallee && computedPropResolved === null && systemAliases.has(computedCalleeObj)) {
+        } else if (isComputedMemberCallee && computedPropResolved === null && isSystemObjectExpr(calleeNode?.object)) {
           hasDangerousShell = true;
           pushFinding(
             entryFilename,
@@ -2075,7 +2193,8 @@ export function scanScriptBundle(
         }
         if (node.computed && prop === null) {
           const objPath = memberPath(node.object);
-          if (systemAliases.has(objPath)) {
+          const objNode = node.object as Record<string, unknown> | undefined;
+          if (isSystemObjectExpr(node.object)) {
             hasDangerousShell = true;
             pushFinding(
               entryFilename,
@@ -2086,7 +2205,10 @@ export function scanScriptBundle(
               '检测到通过动态计算属性访问 system 对象，疑似刻意绕过静态安全审计。',
               line,
             );
-          } else if (['$', '$.global', 'globalThis', 'global', 'window', 'self'].includes(objPath)) {
+          } else if (
+            ['$', '$.global', 'globalThis', 'global', 'window', 'self'].includes(objPath) ||
+            (objNode?.type === 'ThisExpression' && !ctx.inNonArrowFunction)
+          ) {
             pushFinding(
               entryFilename,
               entryLines,
@@ -2212,6 +2334,24 @@ export function scanScriptBundle(
               'critical',
               '疑似别名/间接传递 system 对象',
               '检测到将全局 system 对象赋值给变量或作为参数传递，存在隐藏调用 system.callSystem 风险。',
+              line,
+            );
+          }
+        } else if (
+          key === 'global:$' ||
+          key === 'global:globalThis' ||
+          key === 'global:global'
+        ) {
+          const isMemberObj = parent?.type === 'MemberExpression' && parent.object === node;
+          const isWithObj = parent?.type === 'WithStatement' && parent.object === node;
+          if (!isMemberObj && !isWithObj && !isSafeGuard) {
+            pushFinding(
+              entryFilename,
+              entryLines,
+              'dynamic_eval',
+              'high',
+              `间接引用全局对象 (${key.slice(7)})`,
+              '检测到将 $ / globalThis / global 赋值给变量或作为参数传递，可能用于隐匿访问 system / evalFile / Socket。',
               line,
             );
           }
@@ -2433,6 +2573,16 @@ export function scanScriptBundle(
               '检测到引入 node:module / module，可用于动态构造 require 绕过安全检查。',
               line,
             );
+          } else if (NODE_PROCESS_MOD_RE.test(mod)) {
+            pushFinding(
+              comp.name,
+              compLines,
+              'dynamic_eval',
+              'high',
+              `配套 JS 引入进程对象模块 ${via}("${mod}")`,
+              '检测到引入 node:process / process，可能通过别名间接访问 getBuiltinModule / binding / dlopen 绕过审查。',
+              line,
+            );
           } else if (DANGEROUS_EXEC_MOD_RE.test(mod)) {
             pushFinding(
               comp.name,
@@ -2456,7 +2606,7 @@ export function scanScriptBundle(
           }
         };
 
-        walkAst(compAst, (node, parent, grandparent) => {
+        walkAst(compAst, (node, parent, grandparent, ctx) => {
           const loc = node.loc as { start?: { line?: number } } | undefined;
           const line = loc?.start?.line ?? 1;
 
@@ -2604,8 +2754,12 @@ export function scanScriptBundle(
                 );
               }
             } else if (node.computed && prop === null && objNode) {
+              const isUnsafeThisComputed =
+                objNode.type === 'ThisExpression' &&
+                !ctx.inClassOrMethod &&
+                !(parent?.type === 'AssignmentExpression' && parent.left === node);
               if (
-                objNode.type === 'ThisExpression' ||
+                isUnsafeThisComputed ||
                 objKey === 'global:process' ||
                 objKey === 'global:module' ||
                 objKey === 'global:globalThis' ||
@@ -2909,7 +3063,7 @@ export function scanScriptBundle(
       );
       scanRegexMatches(
         comp.source,
-        /\b(createRequire|mainModule|getBuiltinModule|_linkedBinding|dlopen|_load)\b|process\s*\.\s*binding\b|(?:require|import)\s*\(\s*['"`](node:)?module['"`]\s*\)|\bfrom\s+['"`](node:)?module['"`]/i,
+        /\b(createRequire|mainModule|getBuiltinModule|_linkedBinding|dlopen|_load)\b|process\s*\.\s*binding\b|(?:require|import)\s*\(\s*['"`](node:)?(module|process)['"`]\s*\)|\bfrom\s+['"`](node:)?(module|process)['"`]/i,
         (_m, line) => {
           hasDangerousShell = true;
           pushFinding(

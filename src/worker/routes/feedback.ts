@@ -41,15 +41,18 @@ async function canModerateFeedback(
   req: Request,
   env: Bindings,
   scriptRow: DbScriptRow | null,
-): Promise<boolean> {
+): Promise<{ allowed: boolean; isAdmin: boolean }> {
+  const admin = await checkAdminAuth(req, env);
+  if (admin.ok) {
+    return { allowed: true, isAdmin: true };
+  }
   const manageToken = req.headers.get('x-manage-token')?.trim();
-  if (manageToken && scriptRow?.manage_token_hash) {
+  if (manageToken && scriptRow?.manage_token_hash && scriptRow.status !== 'rejected') {
     if (await constantTimeEqual(await sha256Hex(manageToken), scriptRow.manage_token_hash)) {
-      return true;
+      return { allowed: true, isAdmin: false };
     }
   }
-  const admin = await checkAdminAuth(req, env);
-  return admin.ok;
+  return { allowed: false, isAdmin: false };
 }
 
 export const feedbackRoutes = new Hono<{ Bindings: Bindings }>();
@@ -58,14 +61,34 @@ feedbackRoutes.get('/:id/feedback', async (c) => {
   const id = c.req.param('id');
   await ensureSchema(c.env.DB);
 
-  const { results } = await c.env.DB.prepare(
-    `SELECT * FROM script_feedback
-     WHERE script_id = ?
-     ORDER BY is_pinned DESC, created_at DESC
-     LIMIT 80`,
-  )
-    .bind(id)
-    .all<DbScriptFeedbackRow>();
+  const isSample = SAMPLE_SCRIPTS.some((s) => s.id === id);
+  if (!isSample) {
+    const scriptRow = await c.env.DB.prepare('SELECT id, status FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ id: string; status: string }>();
+    if (!scriptRow || scriptRow.status === 'rejected') {
+      return c.json({ error: '脚本不存在或已被下架' }, 404);
+    }
+  }
+
+  const { results } = isSample
+    ? await c.env.DB.prepare(
+        `SELECT * FROM script_feedback
+         WHERE script_id = ?
+         ORDER BY is_pinned DESC, created_at DESC
+         LIMIT 80`,
+      )
+        .bind(id)
+        .all<DbScriptFeedbackRow>()
+    : await c.env.DB.prepare(
+        `SELECT f.* FROM script_feedback f
+         INNER JOIN scripts s ON s.id = f.script_id
+         WHERE f.script_id = ? AND s.status != 'rejected'
+         ORDER BY f.is_pinned DESC, f.created_at DESC
+         LIMIT 80`,
+      )
+        .bind(id)
+        .all<DbScriptFeedbackRow>();
 
   const items = (results ?? []).map(feedbackRowToRecord);
   let worksCount = 0;
@@ -195,7 +218,8 @@ feedbackRoutes.patch('/:id/feedback/:feedbackId', async (c) => {
   const scriptRow = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
     .bind(id)
     .first<DbScriptRow>();
-  if (!(await canModerateFeedback(c.req.raw, c.env, scriptRow))) {
+  const auth = await canModerateFeedback(c.req.raw, c.env, scriptRow);
+  if (!auth.allowed) {
     return c.json({ error: '需要作者管理口令或管理员权限' }, 403);
   }
 
@@ -232,13 +256,32 @@ feedbackRoutes.patch('/:id/feedback/:feedbackId', async (c) => {
       : null
     : existing.author_replied_at;
 
-  await c.env.DB.prepare(
-    `UPDATE script_feedback
-     SET is_pinned = ?, author_reply = ?, author_replied_at = ?
-     WHERE id = ? AND script_id = ?`,
-  )
-    .bind(nextPinned, nextReply, nextRepliedAt, feedbackId, id)
-    .run();
+  const updateRes = auth.isAdmin
+    ? await c.env.DB.prepare(
+        `UPDATE script_feedback
+         SET is_pinned = ?, author_reply = ?, author_replied_at = ?
+         WHERE id = ? AND script_id = ?`,
+      )
+        .bind(nextPinned, nextReply, nextRepliedAt, feedbackId, id)
+        .run()
+    : await c.env.DB.prepare(
+        `UPDATE script_feedback
+         SET is_pinned = ?, author_reply = ?, author_replied_at = ?
+         WHERE id = ? AND script_id = ?
+           AND EXISTS (SELECT 1 FROM scripts WHERE id = ? AND status != 'rejected')`,
+      )
+        .bind(nextPinned, nextReply, nextRepliedAt, feedbackId, id, id)
+        .run();
+
+  if (!auth.isAdmin && Number(updateRes.meta?.changes ?? 0) === 0) {
+    const latestScript = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ status: string }>();
+    if (!latestScript || latestScript.status === 'rejected') {
+      return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
+    }
+    return c.json({ error: '反馈记录不存在' }, 404);
+  }
 
   return c.json({
     item: feedbackRowToRecord({
@@ -258,13 +301,31 @@ feedbackRoutes.delete('/:id/feedback/:feedbackId', async (c) => {
   const scriptRow = await c.env.DB.prepare('SELECT * FROM scripts WHERE id = ?')
     .bind(id)
     .first<DbScriptRow>();
-  if (!(await canModerateFeedback(c.req.raw, c.env, scriptRow))) {
+  const auth = await canModerateFeedback(c.req.raw, c.env, scriptRow);
+  if (!auth.allowed) {
     return c.json({ error: '需要作者管理口令或管理员权限' }, 403);
   }
 
-  await c.env.DB.prepare('DELETE FROM script_feedback WHERE id = ? AND script_id = ?')
-    .bind(feedbackId, id)
-    .run();
+  const delRes = auth.isAdmin
+    ? await c.env.DB.prepare('DELETE FROM script_feedback WHERE id = ? AND script_id = ?')
+        .bind(feedbackId, id)
+        .run()
+    : await c.env.DB.prepare(
+        `DELETE FROM script_feedback
+         WHERE id = ? AND script_id = ?
+           AND EXISTS (SELECT 1 FROM scripts WHERE id = ? AND status != 'rejected')`,
+      )
+        .bind(feedbackId, id, id)
+        .run();
+
+  if (!auth.isAdmin && Number(delRes.meta?.changes ?? 0) === 0) {
+    const latestScript = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
+      .bind(id)
+      .first<{ status: string }>();
+    if (!latestScript || latestScript.status === 'rejected') {
+      return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
+    }
+  }
 
   return c.json({ ok: true, deletedId: feedbackId });
 });

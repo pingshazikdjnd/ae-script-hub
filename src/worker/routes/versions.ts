@@ -14,7 +14,7 @@ import {
   type DbScriptRow,
   type DbScriptVersionRow,
 } from '../db.ts';
-import { constantTimeEqual, sha256Hex } from '../security.ts';
+import { checkRateLimit, constantTimeEqual, getClientIp, sha256Hex } from '../security.ts';
 
 export const versionsRoutes = new Hono<{ Bindings: Bindings }>();
 
@@ -172,6 +172,16 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
     return c.json({ error: '脚本已被管理员下架，无法操作' }, 403);
   }
 
+  const ip = getClientIp(c.req.raw);
+  const rl = await checkRateLimit(c.env.DB, ip, 'script_rollback', 12, 600);
+  if (!rl.allowed) {
+    return c.json(
+      { error: `版本回滚过于频繁，请 ${rl.retryAfterSec} 秒后再试。` },
+      429,
+      { 'Retry-After': String(rl.retryAfterSec) },
+    );
+  }
+
   const vRow = await c.env.DB.prepare(
     'SELECT * FROM script_versions WHERE id = ? AND script_id = ?',
   )
@@ -284,38 +294,32 @@ versionsRoutes.post('/:id/versions/:versionId/rollback', async (c) => {
     ];
   }
 
-  let updateResult: D1Result;
-  try {
-    updateResult = await c.env.DB.prepare(
-      `UPDATE scripts
-       SET r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
-           static_report_json = ?, ai_audit_json = ?, files_json = ?,
-           has_script_ui = ?, has_comp_preview = ?, updated_at = ?
-       WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
+  const updateResult = await c.env.DB.prepare(
+    `UPDATE scripts
+     SET r2_key = ?, byte_size = ?, status = ?, risk_level = ?,
+         static_report_json = ?, ai_audit_json = ?, files_json = ?,
+         has_script_ui = ?, has_comp_preview = ?, updated_at = ?
+     WHERE id = ? AND status != 'rejected' AND (SELECT MAX(version_number) FROM script_versions WHERE script_id = ?) = ?`,
+  )
+    .bind(
+      nextVerKey,
+      nextByteSize,
+      nextStatus,
+      staticReport.riskLevel,
+      JSON.stringify(staticReport),
+      JSON.stringify(aiAudit),
+      JSON.stringify(nextFiles),
+      nextHasScriptUI ? 1 : 0,
+      nextHasCompPreview ? 1 : 0,
+      now,
+      id,
+      id,
+      assignedVerNum,
     )
-      .bind(
-        nextVerKey,
-        nextByteSize,
-        nextStatus,
-        staticReport.riskLevel,
-        JSON.stringify(staticReport),
-        JSON.stringify(aiAudit),
-        JSON.stringify(nextFiles),
-        nextHasScriptUI ? 1 : 0,
-        nextHasCompPreview ? 1 : 0,
-        now,
-        id,
-        id,
-        assignedVerNum,
-      )
-      .run();
-  } catch (err) {
-    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
-    throw err;
-  }
+    .run();
 
   if (Number(updateResult.meta?.changes ?? 0) === 0) {
-    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey);
+    await cleanupPendingVersionSnapshot(c.env, nextVerId, nextVerKey, id);
     const latestRow = await c.env.DB.prepare('SELECT status FROM scripts WHERE id = ?')
       .bind(id)
       .first<{ status: string }>();

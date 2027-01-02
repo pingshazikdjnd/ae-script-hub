@@ -378,7 +378,7 @@ export async function checkAdminAuth(
   // 3. Localhost-only dev convenience (fail-closed on any non-localhost domain!)
   try {
     const host = new URL(req.url).hostname;
-    const isLocalhost = host === 'localhost' || host === '127.0.0.1' || host === '::1';
+    const isLocalhost = host === 'localhost' || host === '127.0.0.1' || host === '::1' || host === '[::1]';
     if (isLocalhost && env.ALLOW_LOCAL_ADMIN === 'true' && !expectedSecret && !teamDomain && !aud) {
       return { ok: true, actor: 'localhost-dev', method: 'local-dev' };
     }
@@ -477,20 +477,23 @@ export async function readMultipartFormDataWithLimit(
   const boundedStream = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
-        const { done, value } = await reader.read();
-        if (done) {
-          controller.close();
-          return;
-        }
-        if (value && value.byteLength > 0) {
-          totalBytes += value.byteLength;
-          if (totalBytes > maxBytes) {
-            overflowed = true;
-            await reader.cancel().catch(() => {});
-            controller.error(new PayloadTooLargeError(`请求体超过 ${maxBytes} 字节上限`));
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            controller.close();
             return;
           }
-          controller.enqueue(value);
+          if (value && value.byteLength > 0) {
+            totalBytes += value.byteLength;
+            if (totalBytes > maxBytes) {
+              overflowed = true;
+              await reader.cancel().catch(() => {});
+              controller.error(new PayloadTooLargeError(`请求体超过 ${maxBytes} 字节上限`));
+              return;
+            }
+            controller.enqueue(value);
+            return;
+          }
         }
       } catch (err) {
         controller.error(err);
